@@ -14,6 +14,8 @@ mod interaction_overlay;
 mod shape_canvas;
 // Native text input is isolated from existing toolbar and transform gestures.
 mod text_editor;
+// Plain table-cell editing stays separate from standalone text.
+mod table_editor;
 // Reuse the approved shape picker without changing toolbar dimensions.
 mod shape_picker;
 use icons::paint_icon;
@@ -391,13 +393,17 @@ impl eframe::App for DrawCraft {
             popup.unwrap_or(Rect::NOTHING),
         ];
         // Text clicks and keyboard editing take priority over drawing or selecting beneath them.
-        if self.shape_canvas.interact_text(
-            ui,
-            screen,
-            &occupied,
-            self.active == Icon::Text,
-            self.active == Icon::Select,
-        ) {
+        if self
+            .shape_canvas
+            .interact_table(ui, screen, &occupied, self.active == Icon::Select)
+            || self.shape_canvas.interact_text(
+                ui,
+                screen,
+                &occupied,
+                self.active == Icon::Text,
+                self.active == Icon::Select,
+            )
+        {
             self.active = Icon::Select;
         } else if self
             .shape_canvas
@@ -415,6 +421,8 @@ impl eframe::App for DrawCraft {
                     Icon::Arrow => Some(drawcraft_scene::ShapeKind::Arrow),
                     // Connect the existing Pen button without adding or redesigning controls.
                     Icon::Pen => Some(drawcraft_scene::ShapeKind::Pen),
+                    // Table placement uses the shared shape gesture and scene.
+                    Icon::Table => Some(drawcraft_scene::ShapeKind::Table),
                     // Other tools must not begin a drawing gesture.
                     _ => None,
                 },
@@ -432,8 +440,12 @@ impl eframe::App for DrawCraft {
             );
         }
         self.shape_canvas.paint(ui, screen, colors.text);
+        // Hover feedback stays separate from the saved rasterized grid.
+        self.shape_canvas.paint_table_guide(ui, screen, colors.text);
         // Overlay native text editing on the canvas before painting the unchanged floating panels.
         self.shape_canvas.paint_text_editor(ui, screen, colors.text);
+        self.shape_canvas
+            .paint_table_editor(ui, screen, colors.text);
 
         // Reuse the width calculated for popup hit testing above.
         self.paint_title_panel(ui, title_rect, colors, scale);

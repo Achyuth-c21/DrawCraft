@@ -10,10 +10,13 @@ pub mod segment;
 mod pen;
 // Store decoded images in a focused module, with no file-picker or renderer dependency.
 mod image;
+// Table content is independent of the desktop and renderer.
+pub mod table;
 pub use image::ImageAsset;
 use pen::PenStroke;
 use segment::Segment;
 use std::collections::HashMap;
+use table::Table;
 
 /// Shape geometry determines the outline and interior hit test, not the transform math.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,6 +33,8 @@ pub enum ShapeKind {
     Text,
     // Images share the existing rectangular selection and transform geometry.
     Image,
+    // A table owns a rectangular grid of independently editable cells.
+    Table,
 }
 
 impl ShapeKind {
@@ -64,6 +69,8 @@ pub struct Scene {
     texts: HashMap<u64, String>,
     // Store each image once under its scene ID; bounds changes do not duplicate pixel data.
     images: HashMap<u64, ImageAsset>,
+    // Table data shares the scene ID and stacking order.
+    tables: HashMap<u64, Table>,
     next_id: u64,
 }
 
@@ -83,7 +90,7 @@ impl Shape {
         let x = (p.x - self.bounds.x0) / self.bounds.width();
         let y = (p.y - self.bounds.y0) / self.bounds.height();
         match self.kind {
-            ShapeKind::Rectangle | ShapeKind::Text | ShapeKind::Image => true,
+            ShapeKind::Rectangle | ShapeKind::Text | ShapeKind::Image | ShapeKind::Table => true,
             // Apex at the top center; the allowed width grows linearly toward the base.
             ShapeKind::Triangle => (x - 0.5).abs() <= y * 0.5,
             // The circle tool uses the original free-width/height resize behavior.
@@ -133,6 +140,66 @@ impl Scene {
                 }
             })
             .copied()
+    }
+
+    /// Read the cells for a table in scene order.
+    pub fn table(&self, id: u64) -> Option<&Table> {
+        self.tables.get(&id)
+    }
+
+    /// Insert a grid as a single object with its own scene identifier.
+    pub fn add_table(&mut self, mut table: Table, bounds: Rect) -> Option<Shape> {
+        if !bounds.is_finite() || bounds.width() <= 0. || bounds.height() <= 0. {
+            return None;
+        }
+        table.initialize(bounds);
+        let extent = table.dimensions();
+        let bounds = Rect::from_origin_size(Point::new(bounds.x0, bounds.y0), extent);
+        let shape = self.add_geometry(ShapeKind::Table, bounds, 0.)?;
+        self.tables.insert(shape.id, table);
+        Some(shape)
+    }
+
+    /// Replace only the addressed cell, preserving all geometry and other content.
+    pub fn set_cell(&mut self, id: u64, row: usize, col: usize, text: String) -> bool {
+        self.tables
+            .get_mut(&id)
+            .is_some_and(|table| table.set_cell(row, col, text))
+    }
+
+    /// Apply a content or track change and keep the original rotated top-left corner fixed.
+    pub fn update_table(&mut self, id: u64, change: impl FnOnce(&mut Table) -> bool) -> bool {
+        let Some(shape) = self
+            .shapes
+            .iter_mut()
+            .find(|s| s.id == id && s.kind == ShapeKind::Table)
+        else {
+            return false;
+        };
+        let Some(table) = self.tables.get_mut(&id) else {
+            return false;
+        };
+        if !change(table) {
+            return false;
+        }
+        let b = shape.bounds;
+        let (w, h) = table.dimensions();
+        let desired = Rect::from_origin_size(Point::new(b.x0, b.y0), (w, h));
+        // Rotation makes the local top-left move when the center changes; compensate in world space.
+        let center = transform::rotate_point(desired.center(), b.center(), shape.angle);
+        shape.bounds = desired + (center - desired.center());
+        true
+    }
+
+    /// Restore a complete table gesture snapshot (including manual widths).
+    pub fn restore_table(&mut self, original: Shape, table: Table) -> bool {
+        let Some(shape) = self.shapes.iter_mut().find(|s| s.id == original.id) else {
+            return false;
+        };
+        let changed = *shape != original || self.tables.get(&original.id) != Some(&table);
+        *shape = original;
+        self.tables.insert(original.id, table);
+        changed
     }
 
     /// Borrow an image with its original resolution and alpha channel.
@@ -326,9 +393,13 @@ impl Scene {
     /// Store a valid shape; reject non-finite or zero-area geometry.
     pub fn add_shape(&mut self, kind: ShapeKind, bounds: Rect) -> Option<Shape> {
         // Keep area shape creation unchanged; directed tools must provide both endpoints.
-        if kind.is_segment() || matches!(kind, ShapeKind::Pen | ShapeKind::Text | ShapeKind::Image)
+        if kind.is_segment()
+            || matches!(
+                kind,
+                ShapeKind::Pen | ShapeKind::Text | ShapeKind::Image | ShapeKind::Table
+            )
         {
-            // Pen, Text and Image must provide content, not just rectangular bounds.
+            // Pen, Text, Image and Table must provide content, not just rectangular bounds.
             return None;
         }
         self.add_geometry(kind, bounds, 0.)

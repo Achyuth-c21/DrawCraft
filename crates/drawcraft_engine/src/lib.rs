@@ -13,6 +13,10 @@ use path_edit::VertexDrag;
 use pen::PenDraft;
 
 mod resize;
+// Table-specific track resize logic stays out of the ordinary shape dispatcher.
+mod table_edit;
+use drawcraft_scene::table::{Divider, MeasureText};
+use table_edit::{TableDrag, TableDragKind};
 // Keep rotation calculation separate from the existing move and resize code.
 mod rotate;
 use resize::ResizeDrag;
@@ -60,6 +64,8 @@ pub struct Engine {
     rotating: Option<RotationDrag>,
     // Open paths edit a single real vertex at a time, separate from area resizing.
     vertex: Option<VertexDrag>,
+    // Snapshot a table at the beginning of a divider or extent resize.
+    table_drag: Option<TableDrag>,
 }
 
 impl Engine {
@@ -115,6 +121,43 @@ impl Engine {
         self.selected = Some(shape.id);
         self.revision = self.revision.wrapping_add(1);
         Some(shape)
+    }
+
+    /// Insert a table via the same scene used by desktop and headless editing.
+    pub fn add_table(&mut self, rows: usize, columns: usize, bounds: Rect) -> Option<Shape> {
+        self.cancel_selection_drag();
+        let shape = self
+            .scene
+            .add_table(drawcraft_scene::table::Table::new(rows, columns)?, bounds)?;
+        self.selected = Some(shape.id);
+        self.revision = self.revision.wrapping_add(1);
+        Some(shape)
+    }
+
+    /// Edit one cell and reflow its column and affected row heights without changing adjacent content.
+    pub fn edit_table_cell(
+        &mut self,
+        id: u64,
+        row: usize,
+        col: usize,
+        text: String,
+        measure: MeasureText,
+    ) -> bool {
+        if !self
+            .scene
+            .update_table(id, |table| table.edit(row, col, text, measure))
+        {
+            return false;
+        }
+        self.revision = self.revision.wrapping_add(1);
+        true
+    }
+
+    /// Cancel a live table edit by restoring its full press-time geometry and sizing policy.
+    pub fn restore_table_edit(&mut self, shape: Shape, table: drawcraft_scene::table::Table) {
+        if self.scene.restore_table(shape, table) {
+            self.revision = self.revision.wrapping_add(1);
+        }
     }
 
     /// Create text through the shared scene, using measured bounds from the text layout engine.
@@ -206,6 +249,18 @@ impl Engine {
                     end: drag.end,
                 },
             )?
+        } else if drag.kind == ShapeKind::Table {
+            // A single click places a usable default grid; a drag chooses its extent.
+            use drawcraft_scene::table::Table;
+            let bounds = if drag.start.distance(drag.end) < 4. {
+                Rect::from_origin_size(drag.start, (240., 105.))
+            } else {
+                drag.bounds()
+            };
+            self.scene.add_table(
+                Table::new(Table::DEFAULT_ROWS, Table::DEFAULT_COLUMNS)?,
+                bounds,
+            )?
         } else {
             self.scene.add_shape(drag.kind, drag.bounds())?
         };
@@ -247,6 +302,20 @@ impl Engine {
         {
             // Hit-test handles in the shape's local axes, even after rotation.
             let local = transform::rotate_point(point, original.bounds.center(), -original.angle);
+            // An interior table divider consumes the gesture before whole-object movement.
+            if original.kind == ShapeKind::Table
+                && transform::hit_resize_handle(original.bounds, local).is_none()
+                && let Some(table) = self.scene.table(original.id)
+                && let Some(divider) = table.divider_at(original, point)
+            {
+                self.table_drag = Some(TableDrag::new(
+                    original,
+                    table.clone(),
+                    point,
+                    TableDragKind::Divider(divider),
+                ));
+                return;
+            }
             // Both vertices and midpoints can be grabbed; moving a midpoint inserts a new vertex.
             if original.kind.is_segment() {
                 let points = self.scene.segment_points(original);
@@ -263,11 +332,23 @@ impl Engine {
                     return;
                 }
             } else if let Some(target) = transform::hit_resize_target(original.bounds, local) {
-                self.resizing = Some(ResizeDrag {
+                let resize = ResizeDrag {
                     original,
                     target,
                     anchor: point,
-                });
+                };
+                if original.kind == ShapeKind::Table
+                    && let Some(table) = self.scene.table(original.id)
+                {
+                    self.table_drag = Some(TableDrag::new(
+                        original,
+                        table.clone(),
+                        point,
+                        TableDragKind::Outer(resize),
+                    ));
+                } else {
+                    self.resizing = Some(resize);
+                }
                 return;
             }
             // The previously inactive circle now starts a center-pivot rotation gesture.
@@ -279,6 +360,22 @@ impl Engine {
                 self.rotating = Some(RotationDrag::new(original, point));
                 return;
             }
+        }
+        // A border just outside an unselected table can be grabbed directly as well.
+        if let Some((original, divider)) = self.table_divider_hit(point)
+            && let Some(table) = self.scene.table(original.id)
+        {
+            if self.selected != Some(original.id) {
+                self.selected = Some(original.id);
+                self.revision = self.revision.wrapping_add(1);
+            }
+            self.table_drag = Some(TableDrag::new(
+                original,
+                table.clone(),
+                point,
+                TableDragKind::Divider(divider),
+            ));
+            return;
         }
         // Use the scene's shape-aware hit test; stacking order is still last drawn wins.
         let hit = self.scene.shape_at(point);
@@ -424,6 +521,79 @@ impl Engine {
             .map_or(0., |r| r.angle)
     }
 
+    /// Resolve the active divider or the hovered topmost table using the same hit test as pointer-down.
+    fn table_divider_hit(&self, point: Point) -> Option<(Shape, Divider)> {
+        if let Some(drag) = &self.table_drag
+            && let TableDragKind::Divider(divider) = drag.kind
+        {
+            let shape = *self
+                .scene
+                .shapes()
+                .iter()
+                .find(|s| s.id == drag.original.id)?;
+            return Some((shape, divider));
+        }
+        let selected = self
+            .scene
+            .shapes()
+            .iter()
+            .find(|s| Some(s.id) == self.selected && s.kind == ShapeKind::Table)
+            .copied();
+        if let Some(shape) = selected {
+            let local = transform::rotate_point(point, shape.bounds.center(), -shape.angle);
+            if transform::hit_resize_handle(shape.bounds, local).is_some() {
+                return None;
+            }
+            if let Some(divider) = self.scene.table(shape.id)?.divider_at(shape, point) {
+                return Some((shape, divider));
+            }
+        }
+        if let Some(shape) = self.scene.shape_at(point) {
+            if shape.kind != ShapeKind::Table {
+                return None;
+            }
+            return Some((shape, self.scene.table(shape.id)?.divider_at(shape, point)?));
+        }
+        // If no object covers the point, allow the border's small outside grab area.
+        self.scene
+            .shapes()
+            .iter()
+            .rev()
+            .filter(|s| s.kind == ShapeKind::Table)
+            .find_map(|shape| {
+                self.scene
+                    .table(shape.id)?
+                    .divider_at(*shape, point)
+                    .map(|d| (*shape, d))
+            })
+    }
+
+    /// Return the active or hovered divider for hit routing.
+    pub fn table_divider_at(&self, point: Point) -> Option<Divider> {
+        self.table_divider_hit(point).map(|(_, d)| d)
+    }
+
+    /// One geometry source supplies both the hover highlight and correctly rotated cursor.
+    pub fn table_divider_guide(&self, point: Point) -> Option<(Divider, [Point; 2], f64)> {
+        let (shape, divider) = self.table_divider_hit(point)?;
+        let segment = self
+            .scene
+            .table(shape.id)?
+            .divider_segment(shape, divider)?;
+        Some((divider, segment, shape.angle))
+    }
+
+    /// Route table resize through the same font measurement used by the renderer; other kinds retain existing behavior.
+    pub fn update_selection_with_table(&mut self, point: Point, measure: MeasureText) {
+        if let Some(drag) = &mut self.table_drag {
+            if drag.update(&mut self.scene, point, measure) {
+                self.revision = self.revision.wrapping_add(1);
+            }
+        } else {
+            self.update_selection_drag(point);
+        }
+    }
+
     /// Dispatch pointer movement to the active editing gesture without mixing move and resize.
     pub fn update_selection_drag(&mut self, point: Point) {
         // Vertex edits change the path; area shapes keep their existing dispatch.
@@ -462,6 +632,7 @@ impl Engine {
     pub fn finish_selection_drag(&mut self) {
         self.finish_move();
         self.resizing = None;
+        self.table_drag = None;
         // End the vertex drag on release, preserving the selected ID.
         self.vertex = None;
         // End rotation on the same pointer release as the other transforms.
@@ -471,6 +642,11 @@ impl Engine {
     /// Restore the original bounds if the resize is canceled, just as with movement.
     pub fn cancel_selection_drag(&mut self) {
         self.cancel_move();
+        if let Some(drag) = self.table_drag.take()
+            && self.scene.restore_table(drag.original, drag.snapshot)
+        {
+            self.revision = self.revision.wrapping_add(1);
+        }
         // Canceling vertex movement restores the original path, including all bends.
         if let Some(drag) = self.vertex.take()
             && self.scene.restore_polyline(drag.original, &drag.points)

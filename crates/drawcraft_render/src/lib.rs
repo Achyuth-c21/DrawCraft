@@ -8,7 +8,9 @@ mod image_import;
 pub use image_import::{ImportedImage, SUPPORTED_EXTENSIONS, decode_image, load_image};
 // Shape Unicode text with Parley and fill its glyph outlines with Skrifa.
 mod text_render;
-pub use text_render::{TEXT_SIZE, text_size};
+// Grid and cell ink share the saved table geometry.
+mod table_render;
+pub use text_render::{TEXT_SIZE, measure_text, text_size};
 // Draw line/arrow paths and their two endpoint handles in a focused module.
 mod segment_render;
 use tiny_skia::{Paint, PathBuilder, Pixmap, Stroke, Transform};
@@ -20,6 +22,8 @@ pub enum Preview<'a> {
     Pen(&'a [Point]),
     // When editing saved text, temporarily omit it so the native input editor can replace it visually.
     HideText(u64),
+    // Hide only the cell whose native editor is visible, leaving other cells and lines intact.
+    HideCell { id: u64, row: usize, col: usize },
     // Desktop live interaction caches objects before and after the selected object separately.
     InteractionLayer { id: u64, above: bool },
 }
@@ -103,7 +107,10 @@ pub fn render_scene(
                 angle,
             }),
             // The transient pen path is drawn after saved objects below.
-            Preview::Pen(_) | Preview::HideText(_) | Preview::InteractionLayer { .. } => None,
+            Preview::Pen(_)
+            | Preview::HideText(_)
+            | Preview::HideCell { .. }
+            | Preview::InteractionLayer { .. } => None,
         }))
     {
         let bounds = shape.bounds;
@@ -112,6 +119,22 @@ pub fn render_scene(
             if let Some(asset) = scene.image(shape.id) {
                 image_import::paint(&mut pixmap, asset, shape, pixels_per_point);
             }
+            continue;
+        }
+        // A grid is a single scene object; draft grids use the default dimensions.
+        if shape.kind == ShapeKind::Table {
+            let hidden = match preview {
+                Some(Preview::HideCell { id, row, col }) if id == shape.id => Some((row, col)),
+                _ => None,
+            };
+            table_render::paint(
+                &mut pixmap,
+                scene.table(shape.id),
+                shape,
+                &paint,
+                pixels_per_point,
+                hidden,
+            );
             continue;
         }
         // Text uses shared layout and outlined glyphs, keeping its stacking order and transform.
@@ -232,7 +255,8 @@ fn shape_path(kind: ShapeKind, rect: tiny_skia::Rect) -> Option<tiny_skia::Path>
         | ShapeKind::Arrow
         | ShapeKind::Pen
         | ShapeKind::Text
-        | ShapeKind::Image => None,
+        | ShapeKind::Image
+        | ShapeKind::Table => None,
         ShapeKind::Triangle => {
             let mut path = PathBuilder::new();
             path.move_to((rect.left() + rect.right()) / 2., rect.top());

@@ -2,6 +2,7 @@
 //! Renamed from rectangle_canvas because all three shapes share this adapter.
 
 use super::interaction_overlay::{InteractionOverlay, paint_segment};
+use super::table_editor::TableEditor;
 use super::text_editor::{EditAction, TextEditor};
 use drawcraft_engine::Engine;
 use drawcraft_scene::{Point, ShapeKind};
@@ -18,6 +19,8 @@ struct RasterKey {
     color: Color32,
     // Rebuild once when saved text is temporarily hidden for native editing.
     hidden_text: Option<u64>,
+    // Only the edited table cell is hidden under the native widget.
+    hidden_cell: Option<(u64, usize, usize)>,
 }
 
 /// Owns the shared engine and the desktop-only GPU texture for the canvas.
@@ -30,6 +33,9 @@ pub(super) struct ShapeCanvas {
     interaction_overlay: InteractionOverlay,
     // The editor holds only a draft; saved text remains in the shared scene.
     text_editor: Option<TextEditor>,
+    table_editor: Option<TableEditor>,
+    // Hover-only geometry is painted by egui, without rebuilding the cached raster.
+    table_guide: Option<[Point; 2]>,
 }
 
 impl ShapeCanvas {
@@ -41,6 +47,89 @@ impl ShapeCanvas {
     ) {
         self.engine.cancel_shape();
         self.engine.add_image(asset, bounds);
+    }
+
+    /// A double click in Select opens exactly the addressed table cell.
+    pub(super) fn interact_table(
+        &mut self,
+        ui: &egui::Ui,
+        screen: Rect,
+        occupied: &[Rect],
+        enabled: bool,
+    ) -> bool {
+        self.table_guide = None;
+        if self.table_editor.is_some() {
+            // The editor lets presses on dividers finish the text session and start a drag.
+            if let Some(pos) = ui.input(|i| i.pointer.hover_pos())
+                && !occupied.iter().any(|r| r.contains(pos))
+            {
+                self.update_table_guide(ui, canvas_point(pos, screen));
+            }
+            return true;
+        }
+        if !enabled || self.text_editor.is_some() {
+            return false;
+        }
+        let Some(pos) = ui.input(|i| {
+            i.pointer
+                .button_double_clicked(egui::PointerButton::Primary)
+                .then(|| i.pointer.interact_pos())
+                .flatten()
+        }) else {
+            return false;
+        };
+        if !screen.contains(pos) || occupied.iter().any(|r| r.contains(pos)) {
+            return false;
+        }
+        let point = canvas_point(pos, screen);
+        // A double-click on a divider should not unexpectedly enter a cell editor.
+        if self.engine.table_divider_at(point).is_some() {
+            return false;
+        }
+        let Some(shape) = self
+            .engine
+            .scene()
+            .shape_at(point)
+            .filter(|s| s.kind == ShapeKind::Table)
+        else {
+            return false;
+        };
+        self.engine.cancel_selection_drag();
+        self.table_editor = TableEditor::new(&self.engine, shape, point, screen);
+        self.table_editor.is_some()
+    }
+
+    /// Finish or draw the single-cell input overlay.
+    pub(super) fn paint_table_editor(&mut self, ui: &mut egui::Ui, screen: Rect, color: Color32) {
+        let Some(editor) = &mut self.table_editor else {
+            return;
+        };
+        // The widened divider target must also win over the text editor when it overlaps the cell interior.
+        let divider_press = ui
+            .input(|i| {
+                i.pointer
+                    .button_pressed(egui::PointerButton::Primary)
+                    .then(|| i.pointer.interact_pos())
+                    .flatten()
+            })
+            .map(|p| canvas_point(p, screen))
+            .filter(|p| self.engine.table_divider_at(*p).is_some());
+        if let Some(save) = if divider_press.is_some() {
+            Some(true)
+        } else {
+            editor.finish(&self.engine, ui, screen)
+        } {
+            if let Some(editor) = self.table_editor.take() {
+                editor.close(&mut self.engine, save);
+            }
+            // Pass the same press into the resize engine rather than requiring a second click.
+            if save && let Some(point) = divider_press {
+                self.engine.begin_selection(point);
+            }
+            ui.ctx().request_repaint();
+        } else {
+            editor.paint(&mut self.engine, ui, color);
+        }
     }
 
     /// Route a Text-tool click or a double-click on existing text before normal canvas gestures.
@@ -230,17 +319,20 @@ impl ShapeCanvas {
                         self.engine.begin_selection(canvas_point(*pos, screen));
                     }
                     // Use the shared selection dispatcher instead of movement alone.
-                    egui::Event::PointerMoved(pos) => self
-                        .engine
-                        .update_selection_drag(canvas_point(*pos, screen)),
+                    egui::Event::PointerMoved(pos) => self.engine.update_selection_with_table(
+                        canvas_point(*pos, screen),
+                        drawcraft_render::measure_text,
+                    ),
                     egui::Event::PointerButton {
                         pos,
                         button: egui::PointerButton::Primary,
                         pressed: false,
                         ..
                     } => {
-                        self.engine
-                            .update_selection_drag(canvas_point(*pos, screen));
+                        self.engine.update_selection_with_table(
+                            canvas_point(*pos, screen),
+                            drawcraft_render::measure_text,
+                        );
                         // Finish the active gesture, whether it moves or resizes the shape.
                         self.engine.finish_selection_drag();
                     }
@@ -271,7 +363,9 @@ impl ShapeCanvas {
         {
             let point = canvas_point(pos, screen);
             // Path vertices and midpoint insertion handles do not use rectangular resize axes.
-            if self.engine.endpoint_handle_at(point) {
+            if self.update_table_guide(ui, point) {
+                // The highlighted line and native cursor both identify the actual drag target.
+            } else if self.engine.endpoint_handle_at(point) {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Move);
             } else if self.engine.rotation_handle_at(point) {
                 // The formerly inactive top dot now shows a grab cursor while rotating.
@@ -286,6 +380,37 @@ impl ShapeCanvas {
                 ui.ctx()
                     .set_cursor_icon(resize_cursor(target, self.engine.selected_angle()));
             }
+        }
+    }
+
+    /// Cache only ephemeral line endpoints, and choose the native resize cursor at that angle.
+    fn update_table_guide(&mut self, ui: &egui::Ui, point: Point) -> bool {
+        let Some((divider, segment, angle)) = self.engine.table_divider_guide(point) else {
+            return false;
+        };
+        self.table_guide = Some(segment);
+        let edge = match divider {
+            drawcraft_scene::table::Divider::Left | drawcraft_scene::table::Divider::Column(_) => {
+                drawcraft_scene::transform::Edge::Right
+            }
+            drawcraft_scene::table::Divider::Top | drawcraft_scene::table::Divider::Row(_) => {
+                drawcraft_scene::transform::Edge::Bottom
+            }
+        };
+        ui.ctx().set_cursor_icon(resize_cursor(
+            drawcraft_scene::transform::ResizeTarget::Edge(edge),
+            angle,
+        ));
+        true
+    }
+
+    /// Paint the hovered or dragged line without modifying the saved grid or raster cache.
+    pub(super) fn paint_table_guide(&self, ui: &egui::Ui, screen: Rect, color: Color32) {
+        if let Some(segment) = self.table_guide {
+            let points = segment.map(|p| screen.min + egui::vec2(p.x as f32, p.y as f32));
+            let painter = ui.painter().with_clip_rect(screen);
+            painter.line_segment(points, egui::Stroke::new(8., color.gamma_multiply(0.24)));
+            painter.line_segment(points, egui::Stroke::new(3., color));
         }
     }
 
@@ -331,6 +456,7 @@ impl ShapeCanvas {
             color,
             // The original remains in the scene but is omitted from the texture during editing.
             hidden_text: self.text_editor.as_ref().and_then(TextEditor::hidden_id),
+            hidden_cell: self.table_editor.as_ref().map(|e| (e.id, e.row, e.col)),
         };
         // Re-render only if the scene revision (including selection), viewport size,
         // display density, or theme color changed; otherwise reuse the previous texture.
@@ -338,46 +464,52 @@ impl ShapeCanvas {
             // Render all three shape kinds through the existing cached drawing layer.
             // Cache only committed ink and ordinary shape drafts; the pen overlay below
             // avoids clearing, rasterizing and uploading the whole canvas per pointer sample.
-            self.texture = drawcraft_render::render_scene(
-                self.engine.scene(),
-                // Hide only the text currently being edited; all other cached objects stay visible.
-                key.hidden_text
-                    .map(drawcraft_render::Preview::HideText)
-                    .or_else(|| {
-                        // Omit the live segment draft from the cached raster layer.
-                        self.engine
-                            .preview()
-                            .filter(|(kind, _, _)| !kind.is_segment())
-                            .map(|(kind, bounds, angle)| {
-                                drawcraft_render::Preview::Shape(kind, bounds, angle)
+            self.texture =
+                drawcraft_render::render_scene(
+                    self.engine.scene(),
+                    // Hide only the text currently being edited; all other cached objects stay visible.
+                    key.hidden_text
+                        .map(drawcraft_render::Preview::HideText)
+                        .or_else(|| {
+                            key.hidden_cell.map(|(id, row, col)| {
+                                drawcraft_render::Preview::HideCell { id, row, col }
                             })
-                    }),
-                // Tell the renderer which shape needs its selection outline.
-                self.engine.selected(),
-                size[0],
-                size[1],
-                density,
-                color.to_array(),
-            )
-            .map(|pixmap| {
-                // tiny-skia returns premultiplied RGBA; preserve alpha when composing in egui.
-                let image = egui::ColorImage::from_rgba_premultiplied(
-                    [size[0] as usize, size[1] as usize],
-                    pixmap.data(),
-                );
-                match self.texture.take() {
-                    Some(mut texture) => {
-                        texture.set(image, egui::TextureOptions::LINEAR);
-                        texture
+                        })
+                        .or_else(|| {
+                            // Omit the live segment draft from the cached raster layer.
+                            self.engine
+                                .preview()
+                                .filter(|(kind, _, _)| !kind.is_segment())
+                                .map(|(kind, bounds, angle)| {
+                                    drawcraft_render::Preview::Shape(kind, bounds, angle)
+                                })
+                        }),
+                    // Tell the renderer which shape needs its selection outline.
+                    self.engine.selected(),
+                    size[0],
+                    size[1],
+                    density,
+                    color.to_array(),
+                )
+                .map(|pixmap| {
+                    // tiny-skia returns premultiplied RGBA; preserve alpha when composing in egui.
+                    let image = egui::ColorImage::from_rgba_premultiplied(
+                        [size[0] as usize, size[1] as usize],
+                        pixmap.data(),
+                    );
+                    match self.texture.take() {
+                        Some(mut texture) => {
+                            texture.set(image, egui::TextureOptions::LINEAR);
+                            texture
+                        }
+                        None => ui.ctx().load_texture(
+                            // The same texture now contains every shape, not only rectangles.
+                            "drawcraft.canvas.shapes",
+                            image,
+                            egui::TextureOptions::LINEAR,
+                        ),
                     }
-                    None => ui.ctx().load_texture(
-                        // The same texture now contains every shape, not only rectangles.
-                        "drawcraft.canvas.shapes",
-                        image,
-                        egui::TextureOptions::LINEAR,
-                    ),
-                }
-            });
+                });
             self.key = Some(key);
         }
         if let Some(texture) = &self.texture {
@@ -497,6 +629,258 @@ mod tests {
         assert_eq!(canvas.engine.scene().shapes().len(), 2);
         // A release from a press on a toolbar or no active draft must not exit Pen.
         assert!(!canvas.finish_pointer_gesture(ShapeKind::Pen));
+    }
+
+    /// Exercise placement and independent cell input through actual native pointer and text events.
+    #[test]
+    fn table_place_and_type_in_two_cells() {
+        let ctx = egui::Context::default();
+        let mut canvas = ShapeCanvas::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(800., 600.));
+        let mut placing = true;
+        let click = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut time = 0.;
+        let mut frame = |mut events: Vec<egui::Event>| {
+            time += 0.05;
+            let modifiers = events
+                .iter()
+                .find_map(|e| match e {
+                    egui::Event::Key { modifiers, .. } => Some(*modifiers),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            events.insert(0, egui::Event::ModifiersChanged(modifiers));
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    focused: true,
+                    events,
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |ui| {
+                    if !canvas.interact_table(ui, screen, &[], !placing) {
+                        if placing {
+                            if canvas.interact(ui, screen, &[], Some(ShapeKind::Table)) {
+                                placing = false;
+                            }
+                        } else {
+                            canvas.interact_selection(ui, screen, &[], true);
+                        }
+                    }
+                    canvas.paint(ui, screen, Color32::BLACK);
+                    canvas.paint_table_editor(ui, screen, Color32::BLACK);
+                },
+            );
+            output.textures_delta.clear();
+            canvas.table_editor.is_some()
+        };
+        let start = Pos2::new(100., 100.);
+        frame(vec![egui::Event::PointerMoved(start), click(start, true)]);
+        frame(vec![click(start, false)]);
+        let first = Pos2::new(130., 120.);
+        let second = Pos2::new(210., 120.);
+        let enter = egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        };
+        for (point, text) in [(first, "Alpha"), (second, "Beta")] {
+            // Separate the placement and previous editing session from this double click.
+            for _ in 0..10 {
+                frame(vec![]);
+            }
+            frame(vec![egui::Event::PointerMoved(point), click(point, true)]);
+            frame(vec![click(point, false)]);
+            frame(vec![click(point, true)]);
+            assert!(
+                frame(vec![click(point, false)]),
+                "double-click opens the cell editor for {text}"
+            );
+            frame(vec![egui::Event::Text(text.into())]);
+            if text == "Alpha" {
+                let newline = egui::Event::Key {
+                    key: egui::Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                };
+                assert!(frame(vec![newline]), "plain Enter stays in the cell editor");
+                frame(vec![egui::Event::Key {
+                    key: egui::Key::Enter,
+                    physical_key: None,
+                    pressed: false,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }]);
+                frame(vec![egui::Event::Text("Next".into())]);
+            }
+            assert!(!frame(vec![enter.clone()]));
+            frame(vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: false,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+        let shape = canvas.engine.scene().shapes()[0];
+        let table = canvas.engine.scene().table(shape.id).unwrap();
+        assert_eq!(table.cell(0, 0), Some("Alpha\nNext"));
+        assert_eq!(table.cell(0, 1), Some("Beta"));
+        assert_eq!(table.cell(0, 2), Some(""));
+        assert_eq!(shape.bounds.width(), 240.);
+        // Use the real engine with renderer metrics to verify the same selected column divider drag.
+        let id = shape.id;
+        canvas.engine.edit_table_cell(
+            id,
+            0,
+            0,
+            "Very long text that should grow its column".into(),
+            drawcraft_render::measure_text,
+        );
+        let grown = canvas.engine.scene().shapes()[0];
+        assert!(grown.bounds.width() > shape.bounds.width());
+        let cell = canvas
+            .engine
+            .scene()
+            .table(id)
+            .unwrap()
+            .cell_bounds(grown.bounds, 0, 0)
+            .unwrap();
+        let divider = Point::new(cell.x1, cell.center().y);
+        canvas.engine.begin_selection(divider);
+        canvas.engine.update_selection_with_table(
+            Point::new(divider.x - cell.width() + 50., divider.y),
+            drawcraft_render::measure_text,
+        );
+        canvas.engine.finish_selection_drag();
+        let narrowed = canvas.engine.scene().shapes()[0];
+        assert!(narrowed.bounds.width() < grown.bounds.width());
+        assert!(narrowed.bounds.height() > grown.bounds.height());
+        canvas
+            .engine
+            .edit_table_cell(id, 0, 0, "Short".into(), drawcraft_render::measure_text);
+        assert!(canvas.engine.scene().shapes()[0].bounds.height() < narrowed.bounds.height());
+    }
+
+    /// A real mouse can grab either divider several points away from the visible line.
+    #[test]
+    fn table_divider_mouse_grab_is_forgiving() {
+        let ctx = egui::Context::default();
+        let mut canvas = ShapeCanvas::default();
+        let shape = canvas
+            .engine
+            .add_table(3, 3, drawcraft_scene::Rect::new(100., 100., 340., 205.))
+            .unwrap();
+        canvas.engine.clear_selection();
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(800., 600.));
+        let click = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut frame = |events: Vec<egui::Event>| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    focused: true,
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    if !canvas.interact_table(ui, screen, &[], true) {
+                        canvas.interact_selection(ui, screen, &[], true);
+                    }
+                    canvas.paint(ui, screen, Color32::BLACK);
+                    canvas.paint_table_guide(ui, screen, Color32::BLACK);
+                },
+            );
+            output.textures_delta.clear();
+            (
+                canvas.engine.scene().shapes()[0].bounds,
+                canvas.table_guide.is_some(),
+            )
+        };
+        let start = Pos2::new(189., 117.); // Nine points to the right of x=180.
+        let end = Pos2::new(219., 117.);
+        assert!(frame(vec![egui::Event::PointerMoved(start)]).1);
+        frame(vec![click(start, true)]);
+        frame(vec![egui::Event::PointerMoved(end)]);
+        let (b, _) = frame(vec![click(end, false)]);
+        assert_eq!(b.x0, shape.bounds.x0);
+        assert_eq!(b.width(), 270.);
+        let start = Pos2::new(130., 144.); // Nine points below y=135.
+        let end = Pos2::new(130., 164.);
+        assert!(frame(vec![egui::Event::PointerMoved(start)]).1);
+        frame(vec![click(start, true)]);
+        frame(vec![egui::Event::PointerMoved(end)]);
+        let (b, _) = frame(vec![click(end, false)]);
+        assert_eq!(b.y0, shape.bounds.y0);
+        assert_eq!(b.height(), 125.);
+    }
+
+    /// The four outer grid lines resize just their adjacent tracks, not the entire grid.
+    #[test]
+    fn table_outer_borders_keep_other_grid_lines_fixed() {
+        let ctx = egui::Context::default();
+        let mut canvas = ShapeCanvas::default();
+        let shape = canvas
+            .engine
+            .add_table(3, 3, drawcraft_scene::Rect::new(100., 100., 340., 205.))
+            .unwrap();
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(800., 600.));
+        let click = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut frame = |events: Vec<egui::Event>| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    focused: true,
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    if !canvas.interact_table(ui, screen, &[], true) {
+                        canvas.interact_selection(ui, screen, &[], true);
+                    }
+                    canvas.paint(ui, screen, Color32::BLACK);
+                    canvas.paint_table_guide(ui, screen, Color32::BLACK);
+                },
+            );
+            output.textures_delta.clear();
+            let b = canvas.engine.scene().shapes()[0].bounds;
+            let t = canvas.engine.scene().table(shape.id).unwrap();
+            (b, t.cell_bounds(b, 1, 1).unwrap())
+        };
+        let (_, middle) = frame(vec![]);
+        // Drag each outer border sequentially; the central cell should never move or resize.
+        for (start, end) in [
+            (Pos2::new(100., 117.), Pos2::new(120., 117.)),
+            (Pos2::new(340., 117.), Pos2::new(360., 117.)),
+            (Pos2::new(150., 100.), Pos2::new(150., 80.)),
+            (Pos2::new(150., 205.), Pos2::new(150., 225.)),
+        ] {
+            frame(vec![egui::Event::PointerMoved(start), click(start, true)]);
+            frame(vec![egui::Event::PointerMoved(end)]);
+            let (_, current) = frame(vec![click(end, false)]);
+            assert_eq!(current, middle);
+        }
+        let (b, _) = frame(vec![]);
+        assert_eq!(b, drawcraft_scene::Rect::new(120., 80., 360., 225.));
     }
 
     /// Exercise real egui pointer and text events through the desktop canvas and editor.

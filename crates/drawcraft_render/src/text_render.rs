@@ -8,7 +8,7 @@ use skrifa::{
     outline::{DrawSettings, OutlinePen},
 };
 use std::{borrow::Cow, cell::RefCell, sync::Arc};
-use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, Transform};
+use tiny_skia::{FillRule, Mask, Paint, PathBuilder, Pixmap, Transform};
 
 /// Default canvas text size in logical points, also used by the desktop editor.
 pub const TEXT_SIZE: f32 = 20.;
@@ -36,14 +36,18 @@ impl TextLayout {
     }
 
     /// Layout at a stable base size; the object's bounds later scale the glyphs like other shapes.
-    fn layout(&mut self, text: &str) -> Layout<()> {
+    fn layout(&mut self, text: &str, wrap: Option<f64>) -> Layout<()> {
         let mut builder = self.context.ranged_builder(&mut self.fonts, text, 1., true);
         builder.push_default(StyleProperty::FontFamily(parley::FontFamily::Source(
             Cow::Borrowed("Inter, sans-serif"),
         )));
         builder.push_default(StyleProperty::FontSize(TEXT_SIZE));
+        // Use emergency line breaks for long unbroken words when a table column is constrained.
+        if wrap.is_some() {
+            builder.push_default(StyleProperty::OverflowWrap(parley::OverflowWrap::Anywhere));
+        }
         let mut layout = builder.build(text);
-        layout.break_all_lines(None);
+        layout.break_all_lines(wrap.map(|w| w.max(1.) as f32));
         layout
     }
 }
@@ -55,8 +59,13 @@ thread_local! {
 
 /// Measure the natural text extent in the same layout used for drawing and selection.
 pub fn text_size(text: &str) -> (f64, f64) {
+    measure_text(text, None)
+}
+
+/// Measure natural or wrapped text with the exact same font and shaping as rasterization.
+pub fn measure_text(text: &str, wrap: Option<f64>) -> (f64, f64) {
     LAYOUT.with(|ctx| {
-        let layout = ctx.borrow_mut().layout(text);
+        let layout = ctx.borrow_mut().layout(text, wrap);
         (
             f64::from(layout.width().max(2.)),
             f64::from(layout.height().max(TEXT_SIZE)),
@@ -109,8 +118,21 @@ pub(super) fn paint(
     paint: &Paint<'_>,
     density: f32,
 ) {
+    paint_with_clip(pixmap, text, shape, paint, density, None, None);
+}
+
+/// Draw fixed-size cell text, optionally clipping ink to the rotated cell.
+pub(super) fn paint_with_clip(
+    pixmap: &mut Pixmap,
+    text: &str,
+    shape: Shape,
+    paint: &Paint<'_>,
+    density: f32,
+    mask: Option<&Mask>,
+    wrap: Option<f64>,
+) {
     LAYOUT.with(|ctx| {
-        let layout = ctx.borrow_mut().layout(text);
+        let layout = ctx.borrow_mut().layout(text, wrap);
         let width = layout.width().max(2.);
         let height = layout.height().max(TEXT_SIZE);
         let mut path = PathBuilder::new();
@@ -156,7 +178,7 @@ pub(super) fn paint(
                 center.y as f32,
             ))
             .post_scale(density, density);
-            pixmap.fill_path(&path, paint, FillRule::Winding, transform, None);
+            pixmap.fill_path(&path, paint, FillRule::Winding, transform, mask);
         }
     });
 }
