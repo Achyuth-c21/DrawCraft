@@ -1,21 +1,22 @@
-//! Rectangle resize gesture. Keep the opposite corner fixed and the pointer offset stable.
+//! Shape resize gesture. Keep the opposite corner fixed and the pointer offset stable.
 
 use drawcraft_scene::{
-    Point, Rect, Rectangle,
+    Point, Rect, Shape,
     transform::{Edge, ResizeTarget},
 };
 
 /// Original object and pointer position are captured once per drag.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct ResizeDrag {
-    pub(super) original: Rectangle,
+    // Use the general shape snapshot instead of Rectangle; the existing bounds math is unchanged.
+    pub(super) original: Shape,
     // The target replaces a corner-only field so edges can resize a single axis.
     pub(super) target: ResizeTarget,
     pub(super) anchor: Point,
 }
 
 impl ResizeDrag {
-    /// Compute new bounds from the original rectangle, not accumulated pointer deltas.
+    /// Compute new bounds from the original shape, not accumulated pointer deltas.
     pub(super) fn bounds(self, point: Point) -> Rect {
         // Convert screen-space drag motion into local object axes before resizing.
         let center = self.original.bounds.center();

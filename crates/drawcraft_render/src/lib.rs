@@ -1,14 +1,15 @@
-//! CPU rasterization for the rectangle drawing milestone.
+//! CPU rasterization for the shared shape drawing milestone.
 
-use drawcraft_scene::{Rect, Scene, transform};
+use drawcraft_scene::{Rect, Scene, ShapeKind, transform};
 use tiny_skia::{Paint, PathBuilder, Pixmap, Stroke, Transform};
 
-/// Render committed rectangles and the transient preview into a transparent RGBA layer.
+/// Render committed shapes and the transient preview into a transparent RGBA layer.
 /// Geometry is in logical canvas points; pixels_per_point preserves display density.
 /// The color is supplied by the app's existing light/dark palette.
-pub fn render_rectangles(
+pub fn render_shapes(
     scene: &Scene,
-    preview: Option<Rect>,
+    // A draft carries its shape kind plus bounds so it uses the same outline as the final object.
+    preview: Option<(ShapeKind, Rect)>,
     // Optional selected object ID controls the outline without changing shape geometry.
     selected: Option<u64>,
     width: u32,
@@ -18,7 +19,7 @@ pub fn render_rectangles(
 ) -> Option<Pixmap> {
     if !pixels_per_point.is_finite()
         || pixels_per_point <= 0.
-        || (scene.rectangles().is_empty() && preview.is_none())
+        || (scene.shapes().is_empty() && preview.is_none())
     {
         return None;
     }
@@ -32,11 +33,11 @@ pub fn render_rectangles(
     };
     // Rasterize only valid shapes; an initial zero-area draft is harmless.
     // Include each committed object's angle; drafts retain the original unrotated rendering.
-    for (bounds, angle) in scene
-        .rectangles()
+    for (kind, bounds, angle) in scene
+        .shapes()
         .iter()
-        .map(|r| (r.bounds, r.angle))
-        .chain(preview.map(|bounds| (bounds, 0.)))
+        .map(|r| (r.kind, r.bounds, r.angle))
+        .chain(preview.map(|(kind, bounds)| (kind, bounds, 0.)))
     {
         if let Some(rect) = tiny_skia::Rect::from_ltrb(
             bounds.x0 as f32,
@@ -44,7 +45,10 @@ pub fn render_rectangles(
             bounds.x1 as f32,
             bounds.y1 as f32,
         ) {
-            let path = PathBuilder::from_rect(rect);
+            // Only the path depends on shape kind; all three use the same transforms and stroke.
+            let Some(path) = shape_path(kind, rect) else {
+                continue;
+            };
             // Rotate in logical canvas space before applying display density.
             pixmap.stroke_path(
                 &path,
@@ -56,7 +60,8 @@ pub fn render_rectangles(
         }
     }
     // Match the legacy selection: a neutral outline separate from the shape stroke.
-    if let Some(rectangle) = scene.rectangles().iter().find(|r| Some(r.id) == selected) {
+    // The selected ID may belong to any shape; its existing bounds and angle drive the same handles.
+    if let Some(rectangle) = scene.shapes().iter().find(|r| Some(r.id) == selected) {
         // Reuse shared selection geometry so the four-point gap and handle hit targets agree.
         let bounds = transform::selection_bounds(rectangle.bounds);
         // The outline and all handles rotate together with the object around the same center.
@@ -91,6 +96,23 @@ pub fn render_rectangles(
         }
     }
     Some(pixmap)
+}
+
+/// Build the outline in local bounds; the shared renderer applies rotation and scale.
+fn shape_path(kind: ShapeKind, rect: tiny_skia::Rect) -> Option<tiny_skia::Path> {
+    match kind {
+        ShapeKind::Rectangle => Some(PathBuilder::from_rect(rect)),
+        // The circle uses the same width and height controls as the other shapes.
+        ShapeKind::Circle => PathBuilder::from_oval(rect),
+        ShapeKind::Triangle => {
+            let mut path = PathBuilder::new();
+            path.move_to((rect.left() + rect.right()) / 2., rect.top());
+            path.line_to(rect.right(), rect.bottom());
+            path.line_to(rect.left(), rect.bottom());
+            path.close();
+            path.finish()
+        }
+    }
 }
 
 /// Compose local rotation (tiny-skia uses degrees) with physical display scaling.
@@ -152,15 +174,17 @@ fn paint_transform_handles(
 mod tests {
     use super::*;
 
+    // Existing rectangle tests now specify ShapeKind::Rectangle explicitly; their pixel assertions are unchanged.
     /// Confirm that the renderer puts ink on an edge and leaves the interior transparent.
     #[test]
     fn rectangle_is_rasterized() {
         let mut scene = Scene::default();
-        scene.add_rectangle(Rect::new(10., 10., 40., 30.)).unwrap();
+        scene
+            .add_shape(ShapeKind::Rectangle, Rect::new(10., 10., 40., 30.))
+            .unwrap();
         // The first None means no draft rectangle; the added second None means no
         // selected object, preserving this test of ordinary rectangle rendering.
-        let pixmap =
-            render_rectangles(&scene, None, None, 100, 100, 1., [32, 33, 36, 255]).unwrap();
+        let pixmap = render_shapes(&scene, None, None, 100, 100, 1., [32, 33, 36, 255]).unwrap();
         assert!(pixmap.pixel(10, 20).unwrap().alpha() > 0);
         assert_eq!(pixmap.pixel(25, 20).unwrap().alpha(), 0);
         assert_eq!(pixmap.pixel(0, 0).unwrap().alpha(), 0);
@@ -170,10 +194,11 @@ mod tests {
     #[test]
     fn selected_rectangle_has_outline() {
         let mut scene = Scene::default();
-        let rect = scene.add_rectangle(Rect::new(10., 10., 40., 30.)).unwrap();
+        let rect = scene
+            .add_shape(ShapeKind::Rectangle, Rect::new(10., 10., 40., 30.))
+            .unwrap();
         let pixmap =
-            render_rectangles(&scene, None, Some(rect.id), 100, 100, 1., [32, 33, 36, 255])
-                .unwrap();
+            render_shapes(&scene, None, Some(rect.id), 100, 100, 1., [32, 33, 36, 255]).unwrap();
         let outline = pixmap.pixel(6, 20).unwrap();
         // Neutral outline replaces blue; its dark stroke must still be visible.
         assert!(outline.alpha() > 0);
@@ -186,9 +211,9 @@ mod tests {
     fn five_transform_handles_are_visible() {
         let mut scene = Scene::default();
         let rectangle = scene
-            .add_rectangle(Rect::new(40., 40., 100., 100.))
+            .add_shape(ShapeKind::Rectangle, Rect::new(40., 40., 100., 100.))
             .unwrap();
-        let pixmap = render_rectangles(
+        let pixmap = render_shapes(
             &scene,
             None,
             Some(rectangle.id),
@@ -214,11 +239,38 @@ mod tests {
     #[test]
     fn rotated_rectangle_rasterizes() {
         let mut scene = Scene::default();
-        let r = scene.add_rectangle(Rect::new(20., 40., 80., 60.)).unwrap();
-        scene.set_rectangle_angle(r.id, std::f64::consts::FRAC_PI_2);
-        let pixmap =
-            render_rectangles(&scene, None, None, 100, 100, 1., [32, 33, 36, 255]).unwrap();
+        let r = scene
+            .add_shape(ShapeKind::Rectangle, Rect::new(20., 40., 80., 60.))
+            .unwrap();
+        scene.set_shape_angle(r.id, std::f64::consts::FRAC_PI_2);
+        let pixmap = render_shapes(&scene, None, None, 100, 100, 1., [32, 33, 36, 255]).unwrap();
         assert!(pixmap.pixel(40, 50).unwrap().alpha() > 0);
         assert_eq!(pixmap.pixel(20, 50).unwrap().alpha(), 0);
+    }
+}
+
+#[cfg(test)]
+mod added_shape_tests {
+    use super::*;
+
+    /// Draft and committed paths agree, and the empty bounding-box corners remain transparent.
+    #[test]
+    fn triangle_and_circle_have_distinct_outlines() {
+        let bounds = Rect::new(20., 20., 80., 80.);
+        for (kind, edge) in [
+            (ShapeKind::Triangle, (50, 20)),
+            (ShapeKind::Circle, (20, 50)),
+        ] {
+            let mut scene = Scene::default();
+            let color = [32, 33, 36, 255];
+            let draft =
+                render_shapes(&scene, Some((kind, bounds)), None, 100, 100, 1., color).unwrap();
+            scene.add_shape(kind, bounds).unwrap();
+            let committed = render_shapes(&scene, None, None, 100, 100, 1., color).unwrap();
+            assert_eq!(draft.data(), committed.data());
+            assert!(committed.pixel(edge.0, edge.1).unwrap().alpha() > 0);
+            assert_eq!(committed.pixel(20, 20).unwrap().alpha(), 0);
+            assert_eq!(committed.pixel(50, 50).unwrap().alpha(), 0);
+        }
     }
 }

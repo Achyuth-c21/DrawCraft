@@ -1,7 +1,8 @@
-//! Desktop adapter for rectangle gestures and CPU-rendered scene presentation.
+//! Desktop adapter for shape gestures and CPU-rendered scene presentation.
+//! Renamed from rectangle_canvas because all three shapes share this adapter.
 
 use drawcraft_engine::Engine;
-use drawcraft_scene::Point;
+use drawcraft_scene::{Point, ShapeKind};
 use eframe::egui::{self, Color32, Pos2, Rect};
 
 /// The raster cache is reused until drawing, size, scale, or theme changes.
@@ -15,23 +16,29 @@ struct RasterKey {
 
 /// Owns the shared engine and the desktop-only GPU texture for the canvas.
 #[derive(Default)]
-pub(super) struct RectangleCanvas {
+pub(super) struct ShapeCanvas {
     engine: Engine,
     texture: Option<egui::TextureHandle>,
     key: Option<RasterKey>,
 }
 
-impl RectangleCanvas {
-    /// Forward canvas-origin gestures; return true only after committing a rectangle.
+impl ShapeCanvas {
+    /// Forward canvas-origin gestures; return true only after committing a shape.
     pub(super) fn interact(
         &mut self,
         ui: &egui::Ui,
         screen: Rect,
         occupied: &[Rect],
-        enabled: bool,
+        // None means the selected tool is not a drawing shape.
+        kind: Option<ShapeKind>,
     ) -> bool {
-        if !enabled || !ui.input(|i| i.focused) || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-            self.engine.cancel_rectangle();
+        // Replace the rectangle-only enable flag with the chosen shape; non-shape tools cancel drafts.
+        let Some(kind) = kind else {
+            self.engine.cancel_shape();
+            return false;
+        };
+        if !ui.input(|i| i.focused) || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.engine.cancel_shape();
             return false;
         }
         ui.input(|input| {
@@ -44,10 +51,12 @@ impl RectangleCanvas {
                         pressed: true,
                         ..
                     } if screen.contains(*pos) && !occupied.iter().any(|r| r.contains(*pos)) => {
-                        self.engine.begin_rectangle(canvas_point(*pos, screen));
+                        // Forward the chosen shape kind with the same starting canvas point.
+                        self.engine.begin_shape(kind, canvas_point(*pos, screen));
                     }
+                    // The same draft update handles all three shapes, retaining original drag behavior.
                     egui::Event::PointerMoved(pos) => {
-                        self.engine.update_rectangle(canvas_point(*pos, screen))
+                        self.engine.update_shape(canvas_point(*pos, screen))
                     }
                     egui::Event::PointerButton {
                         pos,
@@ -55,9 +64,9 @@ impl RectangleCanvas {
                         pressed: false,
                         ..
                     } => {
-                        self.engine.update_rectangle(canvas_point(*pos, screen));
-                        // A valid shape finishes the one-shot rectangle tool.
-                        if self.engine.finish_rectangle().is_some() {
+                        self.engine.update_shape(canvas_point(*pos, screen));
+                        // A valid shape finishes the one-shot shape tool.
+                        if self.engine.finish_shape().is_some() {
                             return true;
                         }
                     }
@@ -66,7 +75,7 @@ impl RectangleCanvas {
             }
             // Avoid a stale draft when the window misses the release outside its surface.
             if !input.pointer.primary_down() {
-                self.engine.cancel_rectangle();
+                self.engine.cancel_shape();
             }
             false
         })
@@ -162,10 +171,12 @@ impl RectangleCanvas {
         // Re-render only if the scene revision (including selection), viewport size,
         // display density, or theme color changed; otherwise reuse the previous texture.
         if self.key != Some(key) {
-            self.texture = drawcraft_render::render_rectangles(
+            // Render all three shape kinds through the existing cached drawing layer.
+            self.texture = drawcraft_render::render_shapes(
                 self.engine.scene(),
+                // Draft now includes the shape kind, so its outline matches the chosen tool.
                 self.engine.preview(),
-                // Tell the renderer which rectangle needs its selection outline.
+                // Tell the renderer which shape needs its selection outline.
                 self.engine.selected(),
                 size[0],
                 size[1],
@@ -184,7 +195,8 @@ impl RectangleCanvas {
                         texture
                     }
                     None => ui.ctx().load_texture(
-                        "drawcraft.canvas.rectangles",
+                        // The same texture now contains every shape, not only rectangles.
+                        "drawcraft.canvas.shapes",
                         image,
                         egui::TextureOptions::LINEAR,
                     ),

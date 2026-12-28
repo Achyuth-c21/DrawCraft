@@ -1,17 +1,18 @@
-//! Rotation gesture around the rectangle's center, preserving original dimensions.
+//! Rotation gesture around the shape's center, preserving original dimensions.
 
-use drawcraft_scene::{Point, Rectangle};
+use drawcraft_scene::{Point, Shape};
 
 /// Store the starting angle and pointer bearing to avoid jumps at the first drag event.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct RotationDrag {
-    pub(super) original: Rectangle,
+    // Any shape supplies the same starting center and angle; no separate rotation algorithm.
+    pub(super) original: Shape,
     pub(super) bearing: f64,
 }
 
 impl RotationDrag {
-    /// Record the initial pointer direction relative to the object's center.
-    pub(super) fn new(original: Rectangle, point: Point) -> Self {
+    /// Record the initial pointer direction relative to any shape's center.
+    pub(super) fn new(original: Shape, point: Point) -> Self {
         let offset = point - original.bounds.center();
         Self {
             original,

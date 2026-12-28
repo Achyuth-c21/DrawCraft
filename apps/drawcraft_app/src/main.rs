@@ -1,4 +1,4 @@
-//! Native DrawCraft desktop UI with the first shared-engine rectangle drawing path.
+//! Native DrawCraft desktop UI with shared-engine shape drawing.
 
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2,
@@ -6,7 +6,10 @@ use eframe::egui::{
 use std::sync::Arc;
 
 mod icons;
-mod rectangle_canvas;
+// Renamed the rectangle-only adapter to reflect its shared shape behavior.
+mod shape_canvas;
+// Reuse the approved shape picker without changing toolbar dimensions.
+mod shape_picker;
 use icons::paint_icon;
 
 // Shared panel metrics in logical screen points, taken from the approved design.
@@ -36,6 +39,8 @@ enum Icon {
     Hand,
     Select,
     Rectangle,
+    // Identify the triangle artwork in the existing shape slot, not a new toolbar position.
+    Triangle,
     Circle,
     Arrow,
     Line,
@@ -127,10 +132,12 @@ impl Palette {
 
 /// Desktop UI state; drawing data belongs in the engine and scene.
 struct DrawCraft {
-    // Selected toolbar tool; rectangle input is forwarded to the drawing engine.
+    // Selected toolbar tool; shape input is forwarded to the shared drawing engine.
     active: Icon,
+    // The approved shared shape slot remembers the chosen shape even after Select.
+    shape_picker: shape_picker::ShapePicker,
     // Drawing state lives in the shared engine; the adapter handles desktop presentation.
-    rectangle_canvas: rectangle_canvas::RectangleCanvas,
+    shape_canvas: shape_canvas::ShapeCanvas,
     // Preview the two visual settings directly in the blank canvas.
     dark: bool,
     grid: bool,
@@ -142,7 +149,10 @@ impl Default for DrawCraft {
     fn default() -> Self {
         Self {
             active: Icon::Select,
-            rectangle_canvas: rectangle_canvas::RectangleCanvas::default(),
+            // Start with Rectangle displayed and the hover menu closed; Select remains active.
+            shape_picker: shape_picker::ShapePicker::default(),
+            // Initialize the same shared engine and raster cache under the generalized name.
+            shape_canvas: shape_canvas::ShapeCanvas::default(),
             dark: false,
             grid: false,
             zoom: 100,
@@ -231,7 +241,12 @@ fn button(
             colors.secondary,
         );
     }
-    r.on_hover_text(name).clicked() && enabled
+    // The shape popup supplies its own labels instead of a competing tooltip.
+    if shape_picker::is_shape(icon) {
+        r.clicked() && enabled
+    } else {
+        r.on_hover_text(name).clicked() && enabled
+    }
 }
 
 /// Draw one centered line without clipping into neighboring controls; truncate with an ellipsis.
@@ -339,25 +354,50 @@ impl eframe::App for DrawCraft {
         );
         // Replace the inline panel array with one shared list so drawing and selection
         // both exclude the exact same control areas from gesture starts.
-        let occupied = [title_rect, tools_rect, utility_rect, bottom_controls];
+        // A visible hover popup must also block canvas presses, so choosing a shape never
+        // starts a draft or clears an existing selection beneath the popup.
+        let button_width = toolbar_button_width(screen.width());
+        // The shape slot is the fourth toolbar button, so use its exact existing hit area.
+        let anchor = tool_button_rect(tools_rect, 3, button_width, scale);
+        let popup = self.shape_picker.occupied_rect(ui, anchor, tools_rect);
+        let occupied = [
+            title_rect,
+            tools_rect,
+            utility_rect,
+            bottom_controls,
+            // When the popup is closed, an empty rectangle blocks no canvas input.
+            popup.unwrap_or(Rect::NOTHING),
+        ];
         if self
-            .rectangle_canvas
-            .interact(ui, screen, &occupied, self.active == Icon::Rectangle)
+            .shape_canvas
+            // Map all three shape tools to the same canvas gesture handler.
+            .interact(
+                ui,
+                screen,
+                &occupied,
+                match self.active {
+                    Icon::Rectangle => Some(drawcraft_scene::ShapeKind::Rectangle),
+                    Icon::Triangle => Some(drawcraft_scene::ShapeKind::Triangle),
+                    Icon::Circle => Some(drawcraft_scene::ShapeKind::Circle),
+                    // Other tools must not begin a drawing gesture.
+                    _ => None,
+                },
+            )
         {
             // Shape tools return to Select after a successful drawing gesture.
             self.active = Icon::Select;
         } else {
             // Only Select handles movement; creating a shape consumes its release event.
-            self.rectangle_canvas.interact_selection(
+            self.shape_canvas.interact_selection(
                 ui,
                 screen,
                 &occupied,
                 self.active == Icon::Select,
             );
         }
-        self.rectangle_canvas.paint(ui, screen, colors.text);
+        self.shape_canvas.paint(ui, screen, colors.text);
 
-        let button_width = toolbar_button_width(screen.width());
+        // Reuse the width calculated for popup hit testing above.
         self.paint_title_panel(ui, title_rect, colors, scale);
         self.paint_tools_panel(ui, tools_rect, colors, button_width, scale);
         self.paint_utility_panel(ui, utility_rect, colors, button_width, scale);
@@ -457,14 +497,46 @@ impl DrawCraft {
                 colors.border,
             );
         }
+        // Record the actual shape button location for placing the popup after the toolbar.
+        let mut shape_anchor = None;
         for (i, (icon, name, key)) in TOOLS.iter().enumerate() {
             let rect = tool_button_rect(tools_rect, i, button_width, scale);
-            // Circle shares the Rectangle tool slot rather than adding an extra button.
-            let active =
-                self.active == *icon || (*icon == Icon::Rectangle && self.active == Icon::Circle);
-            if button(ui, rect, *icon, key, name, (active, true), colors) {
+            // The Rectangle slot now represents the current shape; other buttons are unchanged.
+            if *icon == Icon::Rectangle {
+                let shape = self.shape_picker.chosen;
+                shape_anchor = Some(rect);
+                // Preserve the original rectangle shortcut hint; popup rows show names only.
+                if button(
+                    ui,
+                    rect,
+                    shape,
+                    if shape == Icon::Rectangle { key } else { "" },
+                    shape_picker::shape_name(shape),
+                    // Highlight the shared slot for any active shape; keep it clickable.
+                    (shape_picker::is_shape(self.active), true),
+                    colors,
+                ) {
+                    // Clicking the displayed icon activates that shape for the next canvas drag.
+                    self.active = shape;
+                }
+            } else if button(
+                ui,
+                rect,
+                *icon,
+                key,
+                name,
+                (self.active == *icon, true),
+                colors,
+            ) {
                 self.active = *icon;
             }
+        }
+        // Append the popup beneath the original slot, without allocating any new toolbar space.
+        if let Some(anchor) = shape_anchor
+            && let Some(shape) = self.shape_picker.show(ui, anchor, tools_rect, colors)
+        {
+            // Selecting a popup row activates that shape without creating an object yet.
+            self.active = shape;
         }
     }
 

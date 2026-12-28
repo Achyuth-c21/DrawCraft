@@ -13,7 +13,7 @@ pub(super) fn paint_icon(
     color: Color32,
 ) {
     if icon == Icon::Circle {
-        // Circle is shortcut-only and has no distinct toolbar button in the design.
+        // Circle shares the shape picker slot; keep its original circular vector silhouette.
         p.circle_stroke(center, 8.0 * ui_scale, Stroke::new(1.65 * ui_scale, color));
         return;
     }
@@ -171,6 +171,11 @@ fn coverage(icon: Icon, scale: usize) -> &'static [u8] {
         Icon::Sun => (
             include_bytes!("../../../assets/icons/mask/sun@1x.alpha"),
             include_bytes!("../../../assets/icons/mask/sun@2x.alpha"),
+        ),
+        // New original geometric triangle artwork matches the approved icon stroke style.
+        Icon::Triangle => (
+            include_bytes!("../../../assets/icons/mask/triangle@1x.alpha"),
+            include_bytes!("../../../assets/icons/mask/triangle@2x.alpha"),
         ),
         Icon::Circle => (&[], &[]),
     };
