@@ -1,0 +1,141 @@
+//! UI-only hover menu for choosing a shape without expanding the existing toolbar.
+
+use super::{GAP, Icon, PAD, Palette, paint_icon, panel};
+use eframe::egui::{self, Align2, CornerRadius, FontId, Pos2, Rect, Sense, StrokeKind, Vec2};
+
+/// The approved popup has three entries and no shortcut badges.
+const SHAPES: [(Icon, &str); 3] = [
+    (Icon::Rectangle, "Rectangle"),
+    (Icon::Triangle, "Triangle"),
+    (Icon::Circle, "Circle"),
+];
+// Reduce the menu width to fit its icon and longest label, without extra empty space.
+const MENU_WIDTH: f32 = 128.;
+const ROW_HEIGHT: f32 = 36.;
+
+/// Remember the shape shown in the existing toolbar slot and whether its popup is open.
+pub(super) struct ShapePicker {
+    pub(super) chosen: Icon,
+    open: bool,
+}
+
+impl Default for ShapePicker {
+    fn default() -> Self {
+        Self {
+            chosen: Icon::Rectangle,
+            open: false,
+        }
+    }
+}
+
+/// Identify tools that share the original Rectangle slot, not additional toolbar positions.
+pub(super) fn is_shape(icon: Icon) -> bool {
+    SHAPES.iter().any(|(candidate, _)| *candidate == icon)
+}
+
+/// Label the slot with the currently chosen shape without changing existing shortcut behavior.
+pub(super) fn shape_name(icon: Icon) -> &'static str {
+    SHAPES
+        .iter()
+        .find(|(candidate, _)| *candidate == icon)
+        .map_or("Rectangle", |(_, name)| *name)
+}
+
+impl ShapePicker {
+    /// Show the popup on hover, keep it open across the narrow gap to the popup, and close on selection.
+    pub(super) fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        anchor: Rect,
+        toolbar: Rect,
+        colors: Palette,
+    ) -> Option<Icon> {
+        let screen = ui.max_rect();
+        let width = MENU_WIDTH.min(screen.width());
+        let x = anchor
+            .left()
+            .clamp(screen.left(), (screen.right() - width).max(screen.left()));
+        let menu = Rect::from_min_size(
+            Pos2::new(x, toolbar.bottom() + GAP),
+            Vec2::new(
+                width,
+                2. * PAD + SHAPES.len() as f32 * ROW_HEIGHT + (SHAPES.len() - 1) as f32 * GAP,
+            ),
+        );
+        // The bridge prevents the menu disappearing when the mouse moves from the slot through its padding.
+        let bridge = Rect::from_min_max(
+            Pos2::new(anchor.left(), anchor.bottom()),
+            Pos2::new(anchor.right(), menu.top()),
+        );
+        let hover = ui.input(|i| i.pointer.hover_pos());
+        self.open = hover.is_some_and(|point| {
+            anchor.contains(point)
+                || (self.open && (menu.contains(point) || bridge.contains(point)))
+        });
+        if !self.open {
+            return None;
+        }
+        // Use the existing palette and floating-panel style; no toolbar position or size changes.
+        let painter = ui.painter().clone();
+        panel(&painter, menu, colors, 1.);
+        for (index, (icon, label)) in SHAPES.into_iter().enumerate() {
+            let row = Rect::from_min_size(
+                menu.min + Vec2::new(PAD, PAD + index as f32 * (ROW_HEIGHT + GAP)),
+                Vec2::new(width - 2. * PAD, ROW_HEIGHT),
+            );
+            let response = ui.interact(
+                row,
+                ui.scope_id().with(("shape-picker", icon)),
+                Sense::click(),
+            );
+            let fill = if response.hovered() {
+                colors.active
+            } else {
+                colors.button
+            };
+            painter.rect(
+                row,
+                CornerRadius::same(8),
+                fill,
+                egui::Stroke::NONE,
+                StrokeKind::Inside,
+            );
+            paint_icon(
+                &painter,
+                Pos2::new(row.left() + 20., row.center().y),
+                icon,
+                0.85,
+                colors.text,
+            );
+            painter.text(
+                Pos2::new(row.left() + 38., row.center().y),
+                Align2::LEFT_CENTER,
+                label,
+                FontId::proportional(14.),
+                colors.text,
+            );
+            if response.clicked() {
+                // Choosing a shape only changes the UI's selected tool; no engine is wired on this branch.
+                self.chosen = icon;
+                self.open = false;
+                return Some(icon);
+            }
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// The picker adds precisely the three requested shapes, sharing one toolbar slot.
+    #[test]
+    fn only_requested_shapes_share_slot() {
+        assert_eq!(
+            SHAPES.map(|(_, label)| label),
+            ["Rectangle", "Triangle", "Circle"]
+        );
+        assert!(is_shape(Icon::Circle));
+        assert!(!is_shape(Icon::Arrow));
+    }
+}

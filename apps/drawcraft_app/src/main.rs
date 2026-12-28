@@ -6,6 +6,8 @@ use eframe::egui::{
 use std::sync::Arc;
 
 mod icons;
+// Keep the new hover-only shape menu independent of the existing toolbar implementation.
+mod shape_picker;
 use icons::paint_icon;
 
 // Shared panel metrics in logical screen points, taken from the approved design.
@@ -35,6 +37,7 @@ enum Icon {
     Hand,
     Select,
     Rectangle,
+    Triangle,
     Circle,
     Arrow,
     Line,
@@ -128,6 +131,8 @@ impl Palette {
 struct DrawCraft {
     // Highlight the selected tool without creating or changing drawing objects.
     active: Icon,
+    // Additional shapes share one slot so the approved toolbar dimensions do not change.
+    shape_picker: shape_picker::ShapePicker,
     // Preview the two visual settings directly in the blank canvas.
     dark: bool,
     grid: bool,
@@ -139,6 +144,7 @@ impl Default for DrawCraft {
     fn default() -> Self {
         Self {
             active: Icon::Select,
+            shape_picker: shape_picker::ShapePicker::default(),
             dark: false,
             grid: false,
             zoom: 100,
@@ -227,7 +233,12 @@ fn button(
             colors.secondary,
         );
     }
-    r.on_hover_text(name).clicked() && enabled
+    // Shape tools show a labeled hover menu instead of a competing tooltip.
+    if shape_picker::is_shape(icon) {
+        r.clicked() && enabled
+    } else {
+        r.on_hover_text(name).clicked() && enabled
+    }
 }
 
 /// Draw one centered line without clipping into neighboring controls; truncate with an ellipsis.
@@ -428,14 +439,42 @@ impl DrawCraft {
                 colors.border,
             );
         }
+        let mut shape_anchor = None;
         for (i, (icon, name, key)) in TOOLS.iter().enumerate() {
             let rect = tool_button_rect(tools_rect, i, button_width, scale);
-            // Circle shares the Rectangle tool slot rather than adding an extra button.
-            let active =
-                self.active == *icon || (*icon == Icon::Rectangle && self.active == Icon::Circle);
-            if button(ui, rect, *icon, key, name, (active, true), colors) {
+            // The Rectangle slot now represents the current shape; other buttons are unchanged.
+            if *icon == Icon::Rectangle {
+                let shape = self.shape_picker.chosen;
+                shape_anchor = Some(rect);
+                // Preserve the original rectangle shortcut hint; popup rows show names only.
+                if button(
+                    ui,
+                    rect,
+                    shape,
+                    if shape == Icon::Rectangle { key } else { "" },
+                    shape_picker::shape_name(shape),
+                    (shape_picker::is_shape(self.active), true),
+                    colors,
+                ) {
+                    self.active = shape;
+                }
+            } else if button(
+                ui,
+                rect,
+                *icon,
+                key,
+                name,
+                (self.active == *icon, true),
+                colors,
+            ) {
                 self.active = *icon;
             }
+        }
+        // Append the popup beneath the original slot, without allocating any new toolbar space.
+        if let Some(anchor) = shape_anchor
+            && let Some(shape) = self.shape_picker.show(ui, anchor, tools_rect, colors)
+        {
+            self.active = shape;
         }
     }
 
