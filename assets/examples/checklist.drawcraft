@@ -1,0 +1,120 @@
+{
+  "type": "excalidraw",
+  "version": 2,
+  "source": "drawcraft",
+  "elements": [
+    {
+      "id": "j6qaOez-IfqjsASo",
+      "type": "text",
+      "x": 0.0,
+      "y": 0.0,
+      "width": 231.1875,
+      "height": 36.8,
+      "angle": 0.0,
+      "strokeColor": "#262a32",
+      "backgroundColor": "transparent",
+      "fillStyle": "solid",
+      "strokeWidth": 2.0,
+      "strokeStyle": "solid",
+      "roughness": 1,
+      "opacity": 100,
+      "roundness": null,
+      "seed": 1479977735,
+      "version": 1,
+      "versionNonce": 48271,
+      "index": null,
+      "isDeleted": false,
+      "groupIds": [],
+      "frameId": null,
+      "boundElements": null,
+      "updated": 1798437051643,
+      "created": 1798437051643,
+      "link": null,
+      "locked": false,
+      "text": "Project checklist",
+      "fontSize": 32.0,
+      "fontFamily": 2,
+      "textAlign": "left",
+      "verticalAlign": "top",
+      "originalText": "Project checklist",
+      "autoResize": true,
+      "lineHeight": 1.15
+    },
+    {
+      "id": "xHK21Kh6hpLC4M12",
+      "type": "table",
+      "x": 0.0,
+      "y": 70.0,
+      "width": 480.0,
+      "height": 120.0,
+      "angle": 0.0,
+      "strokeColor": "#46546a",
+      "backgroundColor": "#e4efff",
+      "fillStyle": "solid",
+      "strokeWidth": 2.0,
+      "strokeStyle": "solid",
+      "roughness": 0,
+      "opacity": 100,
+      "roundness": null,
+      "seed": 985369565,
+      "version": 1,
+      "versionNonce": 182605793,
+      "index": null,
+      "isDeleted": false,
+      "groupIds": [],
+      "frameId": null,
+      "boundElements": null,
+      "updated": 1798437051646,
+      "created": 1798437051646,
+      "link": null,
+      "locked": false,
+      "fontSize": 16.0,
+      "fontFamily": 5,
+      "textAlign": "left",
+      "lineHeight": 1.25,
+      "table": {
+        "colWidths": [
+          120.0,
+          120.0,
+          120.0,
+          120.0
+        ],
+        "rowHeights": [
+          40.0,
+          40.0,
+          40.0
+        ],
+        "cells": [
+          [
+            "Task",
+            "Owner",
+            "Status",
+            "Due"
+          ],
+          [
+            "Design",
+            "Ananya",
+            "Done",
+            "Dec 28"
+          ],
+          [
+            "Prototype",
+            "Ravi",
+            "Next",
+            "Jan 05"
+          ]
+        ],
+        "headerRow": true,
+        "headerCol": false
+      }
+    }
+  ],
+  "appState": {
+    "viewBackgroundColor": "#ffffff",
+    "gridSize": 20,
+    "gridStep": 5,
+    "gridModeEnabled": false,
+    "theme": "light"
+  },
+  "files": {}
+}
