@@ -1,0 +1,97 @@
+# DrawCraft architecture
+
+**Status:** Design and architecture planning. The new application has not been implemented yet.
+
+DrawCraft will be a native desktop application written in Rust, with a Cargo workspace organized around a reusable drawing engine. The interface design is available in [DrawCraft.figcraft](Design/DrawCraft.figcraft). The architecture is inspired by the modular, command-driven approach of the [Craft applications](https://github.com/storytold/gridcraft), without copying their implementation.
+
+## Design decisions
+
+- Native desktop Rust application, with no browser-based UI required.
+- Maintain a small set of independent crates, all named with the `drawcraft_` prefix and underscores.
+- Keep scene data, editing logic, rendering, storage, and export separate from the desktop UI.
+- Desktop interactions and CLI operations must use the same engine commands.
+- Prefer CPU rendering of canvas content; use the available GPU for presenting the interface through eframe. A dedicated GPU is not required.
+- Keep external dependencies behind their corresponding crate boundaries so a dependency can be replaced without rewriting the engine.
+
+## Workspace structure
+
+| Crate | Responsibility | External dependencies |
+| --- | --- | --- |
+| `drawcraft_app` | Native desktop window, toolbar, panels, dialogs, input, shortcuts, and display of the canvas. | **eframe, egui, wgpu** |
+| `drawcraft_scene` | Drawing data: object IDs, shapes, lines/arrows, text, images, tables, style, positions, transforms, and stacking order. | **kurbo** for 2D geometry and path calculations |
+| `drawcraft_engine` | Shared editing commands; pointer gestures; canvas coordinate conversion; selection, resizing, movement, grouping, and undo/redo. | Our own Rust code, using the scene |
+| `drawcraft_render` | Render visible objects into canvas pixels, with regular text shaping, alignment, wrapping and inline layout. | **tiny-skia, Parley**; math layout via `drawcraft_math` |
+| `drawcraft_math` | LaTeX parsing, mathematical layout, baseline metrics, and equation placement for canvas rendering and export. | **RaTeX** (`ratex-parser`, `ratex-layout` and supporting crates as required) |
+| `drawcraft_storage` | Native `.drawcraft` save/open, regular and collaboration autosave, preferences, recent drawings, and persistent Library. | Proposed: `serde`, `serde_json` |
+| `drawcraft_export` | Export drawings using the same scene and rendering logic. | Proposed: `image` for PNG/JPEG/WebP, `svg` for SVG, `krilla` for PDF |
+| `drawcraft_cli` | Headless drawing creation, editing, inspection, command execution, and export, usable by people and AI agents. | **clap** |
+| `drawcraft_room` | Host/join rooms, synchronize scene edits and named cursors, and handle disconnect/reconnect. | Networking approach deferred; Tokio/WebSocket transport is a candidate |
+
+Bold dependencies are confirmed choices. Proposed dependencies are candidates, not final commitments.
+
+## Runtime flow
+
+```mermaid
+flowchart TD
+    User[User sees canvas and clicks or drags] --> App[drawcraft_app: eframe + egui]
+    AI[User / AI / automation] --> CLI[drawcraft_cli: clap]
+    App --> Engine[drawcraft_engine: shared commands]
+    CLI --> Engine
+    Engine --> Scene[drawcraft_scene: kurbo]
+    Scene --> Render[drawcraft_render: tiny-skia + Parley]
+    Math[drawcraft_math: RaTeX] --> Render
+    Render --> GPU[wgpu: display composition]
+    GPU --> Screen[Updated canvas on screen]
+    Screen --> User
+    Engine --> Storage[drawcraft_storage]
+    Scene --> Export[drawcraft_export]
+    Render --> Export
+    Math --> Export
+    Room[drawcraft_room] <--> Engine
+```
+
+For example, when a user selects Rectangle and drags, eframe receives the operating-system input, egui forwards the gesture, and the engine translates screen positions into canvas coordinates. The engine creates an object in the scene. Tiny-skia rasterizes the visible canvas; eframe uses wgpu to display it alongside the interface. The CLI can make the same change without opening a window.
+
+## Text and mathematics
+
+Parley provides ordinary text shaping, wrapping, alignment, and inline boxes. RaTeX parses LaTeX and calculates mathematical layout. The two must work together so equations match the surrounding text's size and baseline, large operators remain correctly sized, and line height adapts to tall symbols. Resizing a text box reflows its contents instead of scaling letters. Shapes expand as their text grows. The editor should offer math-command suggestions with rendered symbol previews.
+
+The exact glyph rendering bridge, font selection, and behavior of advanced expressions should be verified with targeted tests.
+
+## Files, exports and Library
+
+- The native drawing format is `.drawcraft`. Its final versioned schema and embedded image representation remain to be defined.
+- Regular-canvas and collaboration-canvas autosave are separate preferences.
+- Use a single persistent Library file in the fixed `~/.drawcraft/` directory; load it automatically, save updates on add/delete, and insert independent copies.
+- PNG and SVG are available by default. JPEG, WebP and PDF may be enabled in Export settings.
+- Keep file-format and export implementations behind dedicated crates rather than mixing them into the UI.
+
+## Collaboration
+
+The preferred design is host-owned rooms: the host's laptop acts as the session hub, with no central DrawCraft server. Participants see live color-coded cursors and named join/leave notifications. Ending the room disconnects all participants; temporary network drops may allow reconnection. Remote reachability, authentication, security, synchronization protocol, and transport dependencies must be decided later. Direct LAN hosting is the initial candidate, not a final networking limitation.
+
+## Prototype sequence
+
+1. Create the Rust workspace and crate boundaries.
+2. Open a native eframe/egui window with the approved toolbar and blank canvas.
+3. Build the scene, geometry, and command engine; draw a rectangle.
+4. Implement rendering, editing/selection, pan, zoom, grouping and undo/redo.
+5. Add native save/open and CLI commands using the same engine.
+6. Implement the remaining drawing tools, text and math, and exports.
+7. Add the room feature after the local drawing workflow works end to end.
+
+Each stage should be tested before building the next. No framework selection implies that performance has been benchmarked; measure the representative canvas on the target hardware.
+
+## References
+
+- [eframe](https://docs.rs/eframe/) and [egui](https://docs.rs/egui/)
+- [wgpu](https://wgpu.rs/)
+- [kurbo](https://docs.rs/kurbo/)
+- [tiny-skia](https://docs.rs/tiny-skia/)
+- [Parley](https://docs.rs/parley/)
+- [RaTeX](https://github.com/erweixin/RaTeX)
+- [clap](https://docs.rs/clap/)
+- [Serde](https://serde.rs/) and [serde_json](https://docs.rs/serde_json/)
+- [image](https://docs.rs/image/), [svg](https://docs.rs/svg/), and [krilla](https://docs.rs/krilla/)
+- [FigCraft architecture](https://github.com/storytold/figcraft/blob/main/docs/architecture.md)
+- [GridCraft architecture](https://github.com/storytold/gridcraft/blob/main/docs/architecture.md)
