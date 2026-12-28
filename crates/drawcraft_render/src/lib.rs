@@ -24,6 +24,8 @@ pub enum Preview<'a> {
     HideText(u64),
     // Hide only the cell whose native editor is visible, leaving other cells and lines intact.
     HideCell { id: u64, row: usize, col: usize },
+    // Marked eraser targets remain in the scene at reduced opacity until release.
+    Erase(&'a std::collections::HashSet<u64>),
     // Desktop live interaction caches objects before and after the selected object separately.
     InteractionLayer { id: u64, above: bool },
 }
@@ -110,14 +112,36 @@ pub fn render_scene(
             Preview::Pen(_)
             | Preview::HideText(_)
             | Preview::HideCell { .. }
+            | Preview::Erase(_)
             | Preview::InteractionLayer { .. } => None,
         }))
     {
         let bounds = shape.bounds;
+        // Fade only targets marked in this erasing stroke; other scene objects remain unchanged.
+        let faded = matches!(preview,Some(Preview::Erase(ids)) if ids.contains(&shape.id));
+        let mut faded_paint = Paint::default();
+        let paint = if faded {
+            faded_paint.set_color_rgba8(
+                color[0],
+                color[1],
+                color[2],
+                ((u16::from(color[3]) * 30) / 100) as u8,
+            );
+            faded_paint.anti_alias = true;
+            &faded_paint
+        } else {
+            &paint
+        };
         // Composite original image pixels in the same scene order with the existing transform.
         if shape.kind == ShapeKind::Image {
             if let Some(asset) = scene.image(shape.id) {
-                image_import::paint(&mut pixmap, asset, shape, pixels_per_point);
+                image_import::paint(
+                    &mut pixmap,
+                    asset,
+                    shape,
+                    pixels_per_point,
+                    if faded { 0.3 } else { 1. },
+                );
             }
             continue;
         }
@@ -131,7 +155,7 @@ pub fn render_scene(
                 &mut pixmap,
                 scene.table(shape.id),
                 shape,
-                &paint,
+                paint,
                 pixels_per_point,
                 hidden,
             );
@@ -142,7 +166,7 @@ pub fn render_scene(
             if !matches!(preview, Some(Preview::HideText(id)) if id == shape.id)
                 && let Some(text) = scene.text(shape.id)
             {
-                text_render::paint(&mut pixmap, text, shape, &paint, pixels_per_point);
+                text_render::paint(&mut pixmap, text, shape, paint, pixels_per_point);
             }
             continue;
         }
@@ -151,7 +175,7 @@ pub fn render_scene(
             pen_render::paint(
                 &mut pixmap,
                 scene.pen_points(shape),
-                &paint,
+                paint,
                 pixels_per_point,
             );
             continue;
@@ -162,7 +186,7 @@ pub fn render_scene(
             if let Some(path) = segment_render::path(shape.kind, &points) {
                 pixmap.stroke_path(
                     &path,
-                    &paint,
+                    paint,
                     &stroke,
                     Transform::from_scale(pixels_per_point, pixels_per_point),
                     None,
@@ -180,7 +204,7 @@ pub fn render_scene(
         {
             pixmap.stroke_path(
                 &path,
-                &paint,
+                paint,
                 &stroke,
                 object_transform(bounds, shape.angle, pixels_per_point),
                 None,
@@ -325,6 +349,42 @@ fn paint_transform_handles(
 
 #[cfg(test)]
 mod tests {
+    /// Eraser preview reduces the opacity of both vector and raster objects without deleting them.
+    #[test]
+    fn marked_eraser_objects_fade_without_touching_neighbors() {
+        use drawcraft_scene::ImageAsset;
+        let mut scene = Scene::default();
+        let rect = scene
+            .add_shape(ShapeKind::Rectangle, Rect::new(10., 10., 50., 40.))
+            .unwrap();
+        let other = scene
+            .add_shape(ShapeKind::Rectangle, Rect::new(60., 10., 100., 40.))
+            .unwrap();
+        let image = scene
+            .add_image(
+                ImageAsset::from_rgba(1, 1, vec![255, 0, 0, 255]).unwrap(),
+                Rect::new(110., 10., 150., 40.),
+            )
+            .unwrap();
+        let marked = std::collections::HashSet::from([rect.id, image.id]);
+        let normal = render_scene(&scene, None, None, 170, 60, 1., [0, 0, 0, 255]).unwrap();
+        let faded = render_scene(
+            &scene,
+            Some(Preview::Erase(&marked)),
+            None,
+            170,
+            60,
+            1.,
+            [0, 0, 0, 255],
+        )
+        .unwrap();
+        assert!(faded.pixel(30, 10).unwrap().alpha() < normal.pixel(30, 10).unwrap().alpha());
+        assert!(faded.pixel(130, 25).unwrap().alpha() < normal.pixel(130, 25).unwrap().alpha());
+        assert_eq!(faded.pixel(80, 10), normal.pixel(80, 10));
+        assert_eq!(scene.shapes().len(), 3);
+        assert!(!marked.contains(&other.id));
+    }
+
     use super::*;
 
     // Existing rectangle tests now specify ShapeKind::Rectangle explicitly; their pixel assertions are unchanged.

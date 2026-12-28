@@ -106,7 +106,13 @@ fn decode_svg(bytes: &[u8]) -> Result<ImportedImage, String> {
 }
 
 /// Composite image pixels using the exact shared bounds, rotation and DPI; transparency survives.
-pub(super) fn paint(pixmap: &mut Pixmap, asset: &ImageAsset, shape: Shape, density: f32) {
+pub(super) fn paint(
+    pixmap: &mut Pixmap,
+    asset: &ImageAsset,
+    shape: Shape,
+    density: f32,
+    opacity: f32,
+) {
     let Some(source) = PixmapRef::from_bytes(asset.pixels(), asset.width(), asset.height()) else {
         return;
     };
@@ -125,6 +131,8 @@ pub(super) fn paint(pixmap: &mut Pixmap, asset: &ImageAsset, shape: Shape, densi
     .post_scale(density, density);
     let paint = PixmapPaint {
         quality: FilterQuality::Bilinear,
+        // Match vector objects when the eraser marks an image.
+        opacity,
         ..Default::default()
     };
     pixmap.draw_pixmap(0, 0, source, &paint, transform, None);

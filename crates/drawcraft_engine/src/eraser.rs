@@ -1,0 +1,190 @@
+//! Whole-object eraser commands shared by desktop and headless callers.
+use super::Engine;
+use drawcraft_scene::Point;
+use std::collections::HashSet;
+
+impl Engine {
+    /// Direct headless deletion removes the topmost selected object.
+    pub fn erase_at(&mut self, point: Point) -> bool {
+        if !point.is_finite() {
+            return false;
+        }
+        self.cancel_selection_drag();
+        let Some(shape) = self.scene.shape_at(point) else {
+            return false;
+        };
+        if !self.scene.remove_shape(shape.id) {
+            return false;
+        }
+        if self.selected == Some(shape.id) {
+            self.selected = None;
+        }
+        self.revision = self.revision.wrapping_add(1);
+        true
+    }
+
+    /// Read the marked objects for visual fading without cloning scene content.
+    pub fn erase_marks(&self) -> &HashSet<u64> {
+        &self.erase_marks
+    }
+
+    /// Begin a reversible stroke: the object remains alive, but its visual opacity changes.
+    pub fn begin_erase(&mut self, point: Point) {
+        self.cancel_erase();
+        if !point.is_finite() {
+            return;
+        }
+        self.cancel_shape();
+        self.clear_selection();
+        self.erase_active = true;
+        self.erase_anchor = Some(point);
+        if self.mark_erase(point) {
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
+    /// Fill gaps between mouse events without deleting objects until release.
+    pub fn erase_to(&mut self, point: Point) {
+        if !point.is_finite() || !self.erase_active {
+            return;
+        }
+        let Some(start) = self.erase_anchor.replace(point) else {
+            if self.mark_erase(point) {
+                self.revision = self.revision.wrapping_add(1);
+            }
+            return;
+        };
+        if start == point {
+            return;
+        }
+        let steps = (start.distance(point) / 2.).ceil().clamp(1., 4096.) as usize;
+        let mut changed = false;
+        for step in 1..=steps {
+            if self.erase_marks.len() == self.scene.shapes().len() {
+                break;
+            }
+            changed |= self.mark_erase(start.lerp(point, step as f64 / steps as f64));
+        }
+        // Only a newly marked object changes the raster layer.
+        if changed {
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
+    /// Avoid drawing a synthetic eraser path across floating controls.
+    pub fn pause_erase(&mut self) {
+        self.erase_anchor = None;
+    }
+
+    /// Release commits every marked object in one gesture.
+    pub fn finish_erase(&mut self) {
+        self.erase_active = false;
+        self.erase_anchor = None;
+        if self.erase_marks.is_empty() {
+            return;
+        }
+        for id in self.erase_marks.drain() {
+            self.scene.remove_shape(id);
+            if self.selected == Some(id) {
+                self.selected = None;
+            }
+        }
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    /// Escape, tool change or loss of focus restores all faded objects.
+    pub fn cancel_erase(&mut self) {
+        self.erase_active = false;
+        self.erase_anchor = None;
+        if !self.erase_marks.is_empty() {
+            self.erase_marks.clear();
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
+    /// The exact same selection test determines which object is faded and removed.
+    fn mark_erase(&mut self, point: Point) -> bool {
+        self.scene
+            .shape_at(point)
+            .is_some_and(|shape| self.erase_marks.insert(shape.id))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use drawcraft_scene::{ImageAsset, Rect, ShapeKind};
+
+    /// A sweep erases selected objects without touching distant artwork; one click removes only the topmost.
+    #[test]
+    fn whole_object_erase_click_and_fast_sweep() {
+        let mut engine = Engine::default();
+        for x in [20., 60., 100.] {
+            engine.begin_shape(ShapeKind::Rectangle, Point::new(x, 20.));
+            engine.update_shape(Point::new(x + 10., 40.));
+            engine.finish_shape();
+        }
+        engine.begin_shape(ShapeKind::Rectangle, Point::new(20., 20.));
+        engine.update_shape(Point::new(30., 40.));
+        let top = engine.finish_shape().unwrap();
+        assert!(engine.erase_at(Point::new(25., 30.)));
+        assert!(
+            engine
+                .scene()
+                .shapes()
+                .iter()
+                .all(|shape| shape.id != top.id)
+        );
+        assert_eq!(engine.scene().shapes().len(), 3);
+        engine.begin_erase(Point::new(10., 30.));
+        engine.erase_to(Point::new(85., 30.));
+        assert_eq!(engine.scene().shapes().len(), 3);
+        assert_eq!(engine.erase_marks().len(), 2);
+        engine.finish_erase();
+        assert_eq!(engine.scene().shapes().len(), 1);
+        assert_eq!(engine.scene().shapes()[0].bounds.x0, 100.);
+        let revision = engine.revision();
+        engine.erase_to(Point::new(105., 30.));
+        assert_eq!(engine.revision(), revision);
+        engine.begin_erase(Point::new(105., 30.));
+        assert_eq!(engine.erase_marks().len(), 1);
+        engine.cancel_erase();
+        assert_eq!(engine.scene().shapes().len(), 1);
+        assert!(engine.erase_marks().is_empty());
+    }
+
+    /// Erasing payload-bearing objects releases their scene-owned data and selection.
+    #[test]
+    fn erase_content_and_freehand() {
+        let mut engine = Engine::default();
+        let text = engine
+            .add_text("hello".into(), Rect::new(20., 20., 60., 40.))
+            .unwrap();
+        let table = engine
+            .add_table(2, 2, Rect::new(80., 80., 240., 150.))
+            .unwrap();
+        let image = engine
+            .add_image(
+                ImageAsset::from_rgba(1, 1, vec![0, 0, 0, 255]).unwrap(),
+                Rect::new(260., 20., 300., 60.),
+            )
+            .unwrap();
+        engine.begin_shape(ShapeKind::Pen, Point::new(350., 20.));
+        engine.update_shape(Point::new(390., 40.));
+        let pen = engine.finish_shape().unwrap();
+        for point in [
+            text.bounds.center(),
+            table.bounds.center(),
+            image.bounds.center(),
+            Point::new(370., 30.),
+        ] {
+            assert!(engine.erase_at(point));
+        }
+        assert!(engine.scene().shapes().is_empty());
+        assert!(engine.scene().text(text.id).is_none());
+        assert!(engine.scene().image(image.id).is_none());
+        assert!(engine.scene().table(table.id).is_none());
+        assert_eq!(engine.scene().pen_points(pen).count(), 0);
+        assert!(engine.selected().is_none());
+    }
+}

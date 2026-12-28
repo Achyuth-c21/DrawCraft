@@ -107,6 +107,21 @@ impl Scene {
         &self.shapes
     }
 
+    /// Remove an entire object and all of its associated content, retaining order and stable IDs for survivors.
+    pub fn remove_shape(&mut self, id: u64) -> bool {
+        let Some(index) = self.shapes.iter().position(|shape| shape.id == id) else {
+            return false;
+        };
+        // Remove the main record before releasing any associated geometry or payload.
+        self.shapes.remove(index);
+        self.bends.remove(&id);
+        self.pen_strokes.remove(&id);
+        self.texts.remove(&id);
+        self.images.remove(&id);
+        self.tables.remove(&id);
+        true
+    }
+
     /// Return the topmost shape containing a canvas point (last drawn wins).
     pub fn shape_at(&self, point: Point) -> Option<Shape> {
         self.shapes

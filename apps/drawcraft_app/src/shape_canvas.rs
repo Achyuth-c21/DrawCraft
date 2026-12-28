@@ -36,6 +36,8 @@ pub(super) struct ShapeCanvas {
     table_editor: Option<TableEditor>,
     // Hover-only geometry is painted by egui, without rebuilding the cached raster.
     table_guide: Option<[Point; 2]>,
+    // Desktop-only eraser cursor geometry, independent of the raster cache.
+    eraser_cursor: Option<(Pos2, bool)>,
 }
 
 impl ShapeCanvas {
@@ -211,6 +213,90 @@ impl ShapeCanvas {
                 // Invalidate the hidden-text cache and show the saved result on the next frame.
                 ui.ctx().request_repaint();
             }
+        }
+    }
+
+    /// Consume pointer events for the Eraser tool only, using the shared whole-object engine commands.
+    pub(super) fn interact_eraser(
+        &mut self,
+        ui: &egui::Ui,
+        screen: Rect,
+        occupied: &[Rect],
+        enabled: bool,
+    ) -> bool {
+        self.eraser_cursor = None;
+        if !enabled {
+            self.engine.cancel_erase();
+            return false;
+        }
+        self.table_guide = None;
+        // Finish an open editor before allowing its backing scene object to be erased.
+        if self.text_editor.is_some() || self.table_editor.is_some() {
+            return false;
+        }
+        if !ui.input(|input| input.focused)
+            || ui.input(|input| input.key_pressed(egui::Key::Escape))
+        {
+            self.engine.cancel_erase();
+            return true;
+        }
+        let allowed = |p: Pos2| screen.contains(p) && !occupied.iter().any(|rect| rect.contains(p));
+        ui.input(|input| {
+            for event in &input.events {
+                match event {
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        ..
+                    } if allowed(*pos) => self.engine.begin_erase(canvas_point(*pos, screen)),
+                    egui::Event::PointerMoved(pos) if allowed(*pos) => {
+                        self.engine.erase_to(canvas_point(*pos, screen))
+                    }
+                    egui::Event::PointerMoved(_) => self.engine.pause_erase(),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        ..
+                    } => {
+                        if allowed(*pos) {
+                            self.engine.erase_to(canvas_point(*pos, screen));
+                        }
+                        self.engine.finish_erase();
+                    }
+                    _ => {}
+                }
+            }
+            if !input.pointer.primary_down() {
+                self.engine.cancel_erase();
+            }
+        });
+        // Set the cursor outside the input read to avoid nested context locking.
+        self.eraser_cursor = ui.input(|input| {
+            input
+                .pointer
+                .hover_pos()
+                .filter(|p| allowed(*p))
+                .map(|p| (p, input.pointer.primary_down()))
+        });
+        if self.eraser_cursor.is_some() {
+            // Use only the small eraser ball over the canvas; panels keep their own cursors.
+            ui.ctx().set_cursor_icon(egui::CursorIcon::None);
+        }
+        true
+    }
+
+    /// The eraser's visible contact ring is drawn independently of scene rendering.
+    pub(super) fn paint_eraser_cursor(&self, ui: &egui::Ui, screen: Rect, color: Color32) {
+        if let Some((pos, pressed)) = self.eraser_cursor {
+            let painter = ui.painter().with_clip_rect(screen);
+            let fill = if pressed {
+                color.gamma_multiply(0.20)
+            } else {
+                Color32::TRANSPARENT
+            };
+            painter.circle(pos, 10., fill, egui::Stroke::new(1.5, color));
         }
     }
 
@@ -474,6 +560,11 @@ impl ShapeCanvas {
                             key.hidden_cell.map(|(id, row, col)| {
                                 drawcraft_render::Preview::HideCell { id, row, col }
                             })
+                        })
+                        .or_else(|| {
+                            (!self.engine.erase_marks().is_empty()).then_some(
+                                drawcraft_render::Preview::Erase(self.engine.erase_marks()),
+                            )
                         })
                         .or_else(|| {
                             // Omit the live segment draft from the cached raster layer.
@@ -881,6 +972,75 @@ mod tests {
         }
         let (b, _) = frame(vec![]);
         assert_eq!(b, drawcraft_scene::Rect::new(120., 80., 360., 225.));
+    }
+
+    /// Actual canvas mouse events erase objects on a drag, not on hover or a toolbar press.
+    #[test]
+    fn eraser_tool_click_and_sweep_via_pointer_events() {
+        let ctx = egui::Context::default();
+        let mut canvas = ShapeCanvas::default();
+        for x in [120., 160., 200., 400.] {
+            canvas
+                .engine
+                .begin_shape(ShapeKind::Rectangle, Point::new(x, 100.));
+            canvas.engine.update_shape(Point::new(x + 20., 140.));
+            canvas.engine.finish_shape();
+        }
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(800., 600.));
+        let occupied = [Rect::from_min_max(Pos2::new(0., 0.), Pos2::new(100., 60.))];
+        let click = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut frame = |events: Vec<egui::Event>, enabled| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    focused: true,
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    canvas.interact_eraser(ui, screen, &occupied, enabled);
+                    canvas.paint(ui, screen, Color32::BLACK);
+                },
+            );
+            output.textures_delta.clear();
+            (
+                canvas.engine.scene().shapes().len(),
+                canvas.engine.erase_marks().len(),
+            )
+        };
+        let top = Pos2::new(40., 20.);
+        let a = Pos2::new(130., 120.);
+        assert_eq!(frame(vec![egui::Event::PointerMoved(a)], true), (4, 0));
+        // A press that began on a floating panel cannot erase on a later drag over the canvas.
+        frame(vec![egui::Event::PointerMoved(top), click(top, true)], true);
+        assert_eq!(
+            frame(vec![egui::Event::PointerMoved(a), click(a, false)], true),
+            (4, 0)
+        );
+        assert_eq!(frame(vec![click(a, true)], true), (4, 1));
+        assert_eq!(frame(vec![click(a, false)], true), (3, 0));
+        let start = Pos2::new(150., 120.);
+        let end = Pos2::new(230., 120.);
+        frame(
+            vec![egui::Event::PointerMoved(start), click(start, true)],
+            true,
+        );
+        assert_eq!(frame(vec![egui::Event::PointerMoved(end)], true), (3, 2));
+        assert_eq!(frame(vec![click(end, false)], true), (1, 0));
+        assert_eq!(
+            frame(vec![egui::Event::PointerMoved(Pos2::new(410., 120.))], true),
+            (1, 0)
+        );
+        // Switching away from the eraser cannot leave a live gesture.
+        assert_eq!(
+            frame(vec![click(Pos2::new(410., 120.), true)], false),
+            (1, 0)
+        );
     }
 
     /// Exercise real egui pointer and text events through the desktop canvas and editor.

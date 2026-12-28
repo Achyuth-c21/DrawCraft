@@ -112,3 +112,7 @@ Each stage should be tested before building the next. No framework selection imp
 ## Table placement milestone (branch 08)
 
 Tables are scene objects with a row-major grid of UTF-8 cells. The scene supplies cell geometry and hit testing, the shared engine inserts and edits cells, and the renderer draws the grid and clips overflow. The desktop uses a native multiline cell editor: Enter inserts a newline, Ctrl+Enter or an outside click finishes, Escape restores the prior cell content. Cell metrics are cached; the affected column measures natural widths and recomputes wrapped height only at changed widths. Each track stores its manual baseline separately from its derived size. Grid-line drags constrain a column or set the minimum row height; outer sides resize only the edge track. Further horizontal typing can expand a manually constrained column again while keeping its manual width as a baseline. Row heights always follow the tallest cell. Shared scene bounds anchor the table while it grows or shrinks.
+
+## Object eraser milestone (branch 09)
+
+The eraser uses the shared scene hit test to remove whole objects, including their associated content. A press marks the topmost object and fades it; a drag samples between pointer events to mark further objects. Release deletes the marked objects together, while Escape cancels and restores their normal opacity. The cursor ring is a desktop-only overlay. No partial stroke cutting or global undo is introduced here.

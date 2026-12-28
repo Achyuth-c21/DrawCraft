@@ -392,18 +392,25 @@ impl eframe::App for DrawCraft {
             // When the popup is closed, an empty rectangle blocks no canvas input.
             popup.unwrap_or(Rect::NOTHING),
         ];
-        // Text clicks and keyboard editing take priority over drawing or selecting beneath them.
+        // Erasing consumes its own canvas gesture and stays active for consecutive objects.
         if self
             .shape_canvas
-            .interact_table(ui, screen, &occupied, self.active == Icon::Select)
-            || self.shape_canvas.interact_text(
-                ui,
-                screen,
-                &occupied,
-                self.active == Icon::Text,
-                self.active == Icon::Select,
-            )
+            .interact_eraser(ui, screen, &occupied, self.active == Icon::Eraser)
         {
+            // The eraser remains selected until the user chooses another tool.
+            // Text clicks and keyboard editing take priority over drawing or selecting beneath them.
+        } else if self.shape_canvas.interact_table(
+            ui,
+            screen,
+            &occupied,
+            self.active == Icon::Select,
+        ) || self.shape_canvas.interact_text(
+            ui,
+            screen,
+            &occupied,
+            self.active == Icon::Text,
+            self.active == Icon::Select,
+        ) {
             self.active = Icon::Select;
         } else if self
             .shape_canvas
@@ -442,6 +449,8 @@ impl eframe::App for DrawCraft {
         self.shape_canvas.paint(ui, screen, colors.text);
         // Hover feedback stays separate from the saved rasterized grid.
         self.shape_canvas.paint_table_guide(ui, screen, colors.text);
+        self.shape_canvas
+            .paint_eraser_cursor(ui, screen, colors.text);
         // Overlay native text editing on the canvas before painting the unchanged floating panels.
         self.shape_canvas.paint_text_editor(ui, screen, colors.text);
         self.shape_canvas

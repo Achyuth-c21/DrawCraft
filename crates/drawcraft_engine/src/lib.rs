@@ -15,6 +15,8 @@ use pen::PenDraft;
 mod resize;
 // Table-specific track resize logic stays out of the ordinary shape dispatcher.
 mod table_edit;
+// Whole-object erasure reuses scene hit testing and deletion, not UI-owned geometry.
+mod eraser;
 use drawcraft_scene::table::{Divider, MeasureText};
 use table_edit::{TableDrag, TableDragKind};
 // Keep rotation calculation separate from the existing move and resize code.
@@ -66,6 +68,11 @@ pub struct Engine {
     vertex: Option<VertexDrag>,
     // Snapshot a table at the beginning of a divider or extent resize.
     table_drag: Option<TableDrag>,
+    // Last pressed eraser sample bridges gaps between fast pointer events.
+    erase_anchor: Option<Point>,
+    // Keep a reversible set of marked objects until the eraser stroke is released.
+    erase_active: bool,
+    erase_marks: std::collections::HashSet<u64>,
 }
 
 impl Engine {
