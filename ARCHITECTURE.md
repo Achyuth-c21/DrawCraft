@@ -116,3 +116,7 @@ Tables are scene objects with a row-major grid of UTF-8 cells. The scene supplie
 ## Object eraser milestone (branch 09)
 
 The eraser uses the shared scene hit test to remove whole objects, including their associated content. A press marks the topmost object and fades it; a drag samples between pointer events to mark further objects. Release deletes the marked objects together, while Escape cancels and restores their normal opacity. The cursor ring is a desktop-only overlay. No partial stroke cutting or global undo is introduced here.
+
+## Presentation laser milestone (branch 10)
+
+The laser is a desktop-only presentation overlay. It shows a red glowing pointer and draws a short, fading trail during a held mouse gesture; samples expire independently after 0.85 seconds. It never creates or changes a scene object, invalidates the permanent raster cache, or enters document history.

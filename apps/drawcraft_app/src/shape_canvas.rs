@@ -38,6 +38,8 @@ pub(super) struct ShapeCanvas {
     table_guide: Option<[Point; 2]>,
     // Desktop-only eraser cursor geometry, independent of the raster cache.
     eraser_cursor: Option<(Pos2, bool)>,
+    // Presentation laser overlay is separate from permanent canvas objects.
+    laser: super::laser::LaserTrail,
 }
 
 impl ShapeCanvas {
@@ -214,6 +216,29 @@ impl ShapeCanvas {
                 ui.ctx().request_repaint();
             }
         }
+    }
+
+    /// Route the laser tool without touching the shared scene or raster revision.
+    pub(super) fn interact_laser(
+        &mut self,
+        ui: &egui::Ui,
+        screen: Rect,
+        occupied: &[Rect],
+        enabled: bool,
+    ) -> bool {
+        if enabled && self.text_editor.is_none() && self.table_editor.is_none() {
+            self.engine.cancel_erase();
+            self.eraser_cursor = None;
+            self.table_guide = None;
+            return self.laser.interact(ui, screen, occupied, true);
+        }
+        self.laser.interact(ui, screen, occupied, false);
+        false
+    }
+
+    /// Paint the temporary light above the permanent drawing but below floating controls.
+    pub(super) fn paint_laser(&self, ui: &egui::Ui, screen: Rect) {
+        self.laser.paint(ui, screen);
     }
 
     /// Consume pointer events for the Eraser tool only, using the shared whole-object engine commands.

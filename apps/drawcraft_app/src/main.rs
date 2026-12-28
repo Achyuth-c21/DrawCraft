@@ -6,6 +6,8 @@ use eframe::egui::{
 use std::sync::Arc;
 
 mod icons;
+// The presentation laser is a temporary, non-document overlay.
+mod laser;
 // Native file-picker state remains independent of all existing toolbar controls.
 mod image_import;
 // Keep selected-image and path live rendering independent of the existing shape raster cache.
@@ -392,11 +394,19 @@ impl eframe::App for DrawCraft {
             // When the popup is closed, an empty rectangle blocks no canvas input.
             popup.unwrap_or(Rect::NOTHING),
         ];
-        // Erasing consumes its own canvas gesture and stays active for consecutive objects.
+        // Laser traces are presentation-only and never pass input to saved drawing tools.
         if self
             .shape_canvas
-            .interact_eraser(ui, screen, &occupied, self.active == Icon::Eraser)
+            .interact_laser(ui, screen, &occupied, self.active == Icon::Laser)
         {
+            // Keep the presentation tool active.
+            // Erasing consumes its own canvas gesture and stays active for consecutive objects.
+        } else if self.shape_canvas.interact_eraser(
+            ui,
+            screen,
+            &occupied,
+            self.active == Icon::Eraser,
+        ) {
             // The eraser remains selected until the user chooses another tool.
             // Text clicks and keyboard editing take priority over drawing or selecting beneath them.
         } else if self.shape_canvas.interact_table(
@@ -451,6 +461,7 @@ impl eframe::App for DrawCraft {
         self.shape_canvas.paint_table_guide(ui, screen, colors.text);
         self.shape_canvas
             .paint_eraser_cursor(ui, screen, colors.text);
+        self.shape_canvas.paint_laser(ui, screen);
         // Overlay native text editing on the canvas before painting the unchanged floating panels.
         self.shape_canvas.paint_text_editor(ui, screen, colors.text);
         self.shape_canvas
