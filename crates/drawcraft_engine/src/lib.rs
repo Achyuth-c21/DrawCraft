@@ -50,8 +50,8 @@ pub struct Engine {
     // One live pen stroke accumulates points until release.
     pen: Option<PenDraft>,
     revision: u64,
-    // Count image-only transform updates separately so static layers can stay cached.
-    image_motion_revision: u64,
+    // Count live-preview geometry updates separately so static layers can stay cached.
+    live_motion_revision: u64,
     selected: Option<u64>,
     movement: Option<MoveDrag>,
     // Resize is a separate gesture so it never competes with dragging the whole object.
@@ -73,18 +73,23 @@ impl Engine {
         self.revision
     }
 
-    /// Revision for the layers around the currently selected image.
-    /// Selection changes still invalidate this key; image-only transforms do not.
-    pub fn image_layer_revision(&self) -> u64 {
-        self.revision.wrapping_sub(self.image_motion_revision)
+    /// Revision for cached layers around a live selected object or segment draft.
+    /// Selection changes still invalidate this key; live image/segment transforms do not.
+    pub fn interaction_layer_revision(&self) -> u64 {
+        self.revision.wrapping_sub(self.live_motion_revision)
     }
 
-    /// An image transform still invalidates the full renderer, but not the layers around it.
+    /// Live image and segment transforms still invalidate the full renderer, but not their surrounding layers.
     fn transform_changed(&mut self, kind: ShapeKind) {
         self.revision = self.revision.wrapping_add(1);
-        if kind == ShapeKind::Image {
-            self.image_motion_revision = self.image_motion_revision.wrapping_add(1);
+        if kind == ShapeKind::Image || kind.is_segment() {
+            self.live_motion_revision = self.live_motion_revision.wrapping_add(1);
         }
+    }
+
+    /// Report a segment draft before it has enough length for a drawable preview.
+    pub fn is_segment_drawing(&self) -> bool {
+        self.drag.is_some_and(|drag| drag.kind.is_segment())
     }
 
     /// The preview includes the directed angle so open shapes face the drag direction.
@@ -176,7 +181,9 @@ impl Engine {
             && drag.end != point
         {
             drag.end = point;
-            self.revision = self.revision.wrapping_add(1);
+            // A live directed draft is painted directly; area shape drafts keep the original raster path.
+            let kind = drag.kind;
+            self.transform_changed(kind);
         }
     }
 
@@ -295,7 +302,7 @@ impl Engine {
                 drag.original.bounds + (point - drag.anchor),
             )
         {
-            // Only image geometry changed; the other objects keep their cached layers.
+            // Live object geometry changed; the other objects keep their cached layers.
             self.transform_changed(drag.original.kind);
         }
     }
@@ -312,7 +319,7 @@ impl Engine {
                 .scene
                 .set_shape_bounds(drag.original.id, drag.original.bounds)
         {
-            // Only image geometry changed; the other objects keep their cached layers.
+            // Live object geometry changed; the other objects keep their cached layers.
             self.transform_changed(drag.original.kind);
         }
     }
@@ -381,7 +388,8 @@ impl Engine {
         let midpoint = points[index].midpoint(points[index + 1]);
         points.insert(index + 1, midpoint);
         if self.scene.set_polyline(shape.id, &points) {
-            self.revision = self.revision.wrapping_add(1);
+            // Inserting a midpoint changes only the selected path, not its surrounding layers.
+            self.transform_changed(shape.kind);
             true
         } else {
             false
@@ -425,13 +433,15 @@ impl Engine {
                 && let Some(points) = drag.points(point)
                 && self.scene.set_polyline(drag.original.id, &points)
             {
-                self.revision = self.revision.wrapping_add(1);
+                let kind = drag.original.kind;
+                // The live path mesh changes without rebuilding the stationary canvas layers.
+                self.transform_changed(kind);
             }
         } else if let Some(drag) = self.rotating {
             if let Some(angle) = drag.angle(point)
                 && self.scene.set_shape_angle(drag.original.id, angle)
             {
-                // Preserve the image-only cache while updating its transform.
+                // Preserve the live object cache while updating its transform.
                 self.transform_changed(drag.original.kind);
             }
         } else if let Some(drag) = self.resizing {
@@ -440,7 +450,7 @@ impl Engine {
                     .scene
                     .set_shape_bounds(drag.original.id, drag.bounds(point))
             {
-                // Preserve the image-only cache while updating its transform.
+                // Preserve the live object cache while updating its transform.
                 self.transform_changed(drag.original.kind);
             }
         } else {
@@ -465,7 +475,8 @@ impl Engine {
         if let Some(drag) = self.vertex.take()
             && self.scene.restore_polyline(drag.original, &drag.points)
         {
-            self.revision = self.revision.wrapping_add(1);
+            // Canceling a vertex edit changes only the active path.
+            self.transform_changed(drag.original.kind);
         }
         // Escape or lost focus restores the original angle as well as canceling geometry edits.
         if let Some(drag) = self.rotating.take()
@@ -473,7 +484,7 @@ impl Engine {
                 .scene
                 .set_shape_angle(drag.original.id, drag.original.angle)
         {
-            // Canceling an image transform also leaves the other layers unchanged.
+            // Canceling a live object transform also leaves the other layers unchanged.
             self.transform_changed(drag.original.kind);
         }
         if let Some(drag) = self.resizing.take()
@@ -481,7 +492,7 @@ impl Engine {
                 .scene
                 .set_shape_bounds(drag.original.id, drag.original.bounds)
         {
-            // Canceling an image transform also leaves the other layers unchanged.
+            // Canceling a live object transform also leaves the other layers unchanged.
             self.transform_changed(drag.original.kind);
         }
     }
@@ -810,12 +821,12 @@ mod image_tests {
             .unwrap();
         assert_eq!(engine.selected(), Some(original.id));
         // Selected-image motion changes its geometry but must not invalidate the surrounding layers.
-        let layers = engine.image_layer_revision();
+        let layers = engine.interaction_layer_revision();
         let revision = engine.revision();
         engine.begin_selection(original.bounds.center());
         engine.update_selection_drag(Point::new(200., 175.));
         assert_ne!(engine.revision(), revision);
-        assert_eq!(engine.image_layer_revision(), layers);
+        assert_eq!(engine.interaction_layer_revision(), layers);
         engine.finish_selection_drag();
         let moved = engine.scene().shapes()[0];
         assert_eq!(moved.bounds, Rect::new(150., 150., 250., 200.));
@@ -837,7 +848,7 @@ mod image_tests {
         assert_eq!(rotated.id, original.id);
         assert!((rotated.angle - std::f64::consts::FRAC_PI_2).abs() < 1e-9);
         // Resize and rotation also reuse the same static layers until another object changes.
-        assert_eq!(engine.image_layer_revision(), layers);
+        assert_eq!(engine.interaction_layer_revision(), layers);
         assert_eq!(
             engine.scene().image(original.id).unwrap().pixels(),
             &[255; 16]

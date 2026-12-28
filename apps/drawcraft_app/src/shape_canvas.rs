@@ -1,7 +1,7 @@
 //! Desktop adapter for shape gestures and CPU-rendered scene presentation.
 //! Renamed from rectangle_canvas because all three shapes share this adapter.
 
-use super::image_overlay::ImageOverlay;
+use super::interaction_overlay::{InteractionOverlay, paint_segment};
 use super::text_editor::{EditAction, TextEditor};
 use drawcraft_engine::Engine;
 use drawcraft_scene::{Point, ShapeKind};
@@ -11,6 +11,8 @@ use eframe::egui::{self, Color32, Pos2, Rect};
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct RasterKey {
     revision: u64,
+    // Live path drafts use a different revision domain; do not confuse them with ordinary cached selections.
+    live_segment: bool,
     size: [u32; 2],
     density: u32,
     color: Color32,
@@ -24,8 +26,8 @@ pub(super) struct ShapeCanvas {
     engine: Engine,
     texture: Option<egui::TextureHandle>,
     key: Option<RasterKey>,
-    // The selected image has its own reusable texture and cached surrounding scene layers.
-    image_overlay: ImageOverlay,
+    // Selected images and paths share cached surrounding scene layers.
+    interaction_overlay: InteractionOverlay,
     // The editor holds only a draft; saved text remains in the shared scene.
     text_editor: Option<TextEditor>,
 }
@@ -289,32 +291,41 @@ impl ShapeCanvas {
 
     /// Paint the transparent drawing layer between the background and floating panels.
     pub(super) fn paint(&mut self, ui: &egui::Ui, screen: Rect, color: Color32) {
-        // Keep a selected image on the GPU throughout move, resize and rotate. Its neighboring
-        // layers remain cached, preserving stacking order without re-rasterizing the whole canvas.
+        // Selected images and paths use live rendering; neighboring layers retain their stacking
+        // order without re-rasterizing the whole canvas on each transform.
         if let Some(shape) = self
             .engine
             .scene()
             .shapes()
             .iter()
             .find(|shape| {
-                Some(shape.id) == self.engine.selected() && shape.kind == ShapeKind::Image
+                Some(shape.id) == self.engine.selected()
+                    && (shape.kind == ShapeKind::Image || shape.kind.is_segment())
             })
             .copied()
             && self.text_editor.is_none()
         {
-            self.image_overlay
+            self.interaction_overlay
                 .paint(ui, screen, color, &self.engine, shape);
             return;
         }
-        // Drop the interaction caches when leaving image selection; ordinary rendering is unchanged.
-        self.image_overlay.clear();
+        // Drop the interaction caches when leaving live object selection; ordinary rendering is unchanged.
+        self.interaction_overlay.clear();
+        // Cache the committed scene while drawing a line/arrow; its transient geometry is painted below.
+        let live_segment = self.engine.is_segment_drawing();
         let density = ui.ctx().pixels_per_point();
         let size = [
             (screen.width() * density).ceil() as u32,
             (screen.height() * density).ceil() as u32,
         ];
         let key = RasterKey {
-            revision: self.engine.revision(),
+            // Directed drafts advance only the live revision, preserving the background texture.
+            revision: if live_segment {
+                self.engine.interaction_layer_revision()
+            } else {
+                self.engine.revision()
+            },
+            live_segment,
             size,
             density: density.to_bits(),
             color,
@@ -333,9 +344,13 @@ impl ShapeCanvas {
                 key.hidden_text
                     .map(drawcraft_render::Preview::HideText)
                     .or_else(|| {
-                        self.engine.preview().map(|(kind, bounds, angle)| {
-                            drawcraft_render::Preview::Shape(kind, bounds, angle)
-                        })
+                        // Omit the live segment draft from the cached raster layer.
+                        self.engine
+                            .preview()
+                            .filter(|(kind, _, _)| !kind.is_segment())
+                            .map(|(kind, bounds, angle)| {
+                                drawcraft_render::Preview::Shape(kind, bounds, angle)
+                            })
                     }),
                 // Tell the renderer which shape needs its selection outline.
                 self.engine.selected(),
@@ -371,6 +386,26 @@ impl ShapeCanvas {
                 screen,
                 Rect::from_min_max(Pos2::ZERO, Pos2::new(1., 1.)),
                 Color32::WHITE,
+            );
+        }
+        // Paint a directed draft immediately using the same shared endpoint/arrowhead geometry.
+        if let Some((kind, bounds, angle)) = self
+            .engine
+            .preview()
+            .filter(|(kind, _, _)| kind.is_segment())
+        {
+            let segment = drawcraft_scene::segment::Segment::from_shape(drawcraft_scene::Shape {
+                id: 0,
+                kind,
+                bounds,
+                angle,
+            });
+            paint_segment(
+                &ui.painter().with_clip_rect(screen),
+                screen,
+                kind,
+                &[segment.start, segment.end],
+                color,
             );
         }
         // Paint the current stroke directly over the cached scene and beneath the floating panels.
@@ -553,5 +588,44 @@ mod tests {
         let border_x = (shape.bounds.x0 - drawcraft_scene::transform::SELECTION_PADDING) as u32;
         let border_y = shape.bounds.center().y as u32;
         assert!(image.pixel(border_x, border_y).unwrap().alpha() > 0);
+    }
+
+    /// Drawing a line over an existing image must leave the stationary canvas texture untouched.
+    #[test]
+    fn live_segment_drawing_reuses_canvas_texture() {
+        let ctx = egui::Context::default();
+        let mut canvas = ShapeCanvas::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(800., 600.));
+        canvas.add_image(
+            drawcraft_scene::ImageAsset::from_rgba(2, 2, vec![255; 16]).unwrap(),
+            drawcraft_scene::Rect::new(20., 20., 300., 250.),
+        );
+        canvas
+            .engine
+            .begin_shape(ShapeKind::Arrow, Point::new(100., 100.));
+        let draw = |canvas: &mut ShapeCanvas| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| canvas.paint(ui, screen, Color32::BLACK),
+            );
+            let uploads = output.textures_delta.set.len();
+            output.textures_delta.clear();
+            uploads
+        };
+        assert!(draw(&mut canvas) > 0);
+        for offset in 1..=100 {
+            canvas
+                .engine
+                .update_shape(Point::new(100. + f64::from(offset), 160.));
+            assert_eq!(
+                draw(&mut canvas),
+                0,
+                "draft path must not upload a new canvas texture"
+            );
+        }
+        assert!(canvas.engine.finish_shape().is_some());
     }
 }

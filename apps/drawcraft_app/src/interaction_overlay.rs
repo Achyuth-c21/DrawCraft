@@ -1,7 +1,8 @@
-//! Low-latency selected image rendering, preserving the scene's stacking order.
+//! Low-latency selected image and path rendering, preserving scene stacking order.
+//! Generalized from the image overlay so lines/arrows reuse the same cached layers.
 
 use drawcraft_engine::Engine;
-use drawcraft_scene::{Point, Rect as CanvasRect, Shape, transform};
+use drawcraft_scene::{Point, Rect as CanvasRect, Shape, ShapeKind, segment::Segment, transform};
 use eframe::egui::{self, Color32, Pos2, Rect};
 
 /// Static layers depend on the selected identity, other scene edits, viewport and theme.
@@ -14,24 +15,24 @@ struct LayerKey {
     color: Color32,
 }
 
-/// A selected image is uploaded once; its transforms only change a four-vertex mesh.
+/// Reuse stationary layers for a selected object; an image additionally retains its pixel texture.
 #[derive(Default)]
-pub(super) struct ImageOverlay {
+pub(super) struct InteractionOverlay {
     key: Option<LayerKey>,
     image: Option<(u64, egui::TextureHandle)>,
     below: Option<egui::TextureHandle>,
     above: Option<egui::TextureHandle>,
 }
 
-impl ImageOverlay {
-    /// Release interaction-only textures when the image is deselected.
+impl InteractionOverlay {
+    /// Release interaction-only textures when the live object is deselected.
     pub(super) fn clear(&mut self) {
         if self.key.is_some() {
             *self = Self::default();
         }
     }
 
-    /// Composite static lower layers, the transformed GPU image, upper layers, and handles.
+    /// Composite lower layers, the live object, upper layers, and selection handles.
     pub(super) fn paint(
         &mut self,
         ui: &egui::Ui,
@@ -47,13 +48,14 @@ impl ImageOverlay {
         ];
         let key = LayerKey {
             id: shape.id,
-            revision: engine.image_layer_revision(),
+            revision: engine.interaction_layer_revision(),
             size,
             density: density.to_bits(),
             color,
         };
         // Keep the selected image's pixels at their decoded resolution; never upload on geometry changes.
-        if !self.image.as_ref().is_some_and(|(id, _)| *id == shape.id)
+        if shape.kind == ShapeKind::Image
+            && !self.image.as_ref().is_some_and(|(id, _)| *id == shape.id)
             && let Some(asset) = engine.scene().image(shape.id)
         {
             let image = egui::ColorImage::from_rgba_premultiplied(
@@ -74,7 +76,7 @@ impl ImageOverlay {
             let layer = |above| {
                 drawcraft_render::render_scene(
                     engine.scene(),
-                    Some(drawcraft_render::Preview::ImageLayer {
+                    Some(drawcraft_render::Preview::InteractionLayer {
                         id: shape.id,
                         above,
                     }),
@@ -91,9 +93,9 @@ impl ImageOverlay {
                     );
                     ui.ctx().load_texture(
                         if above {
-                            "drawcraft.image-above"
+                            "drawcraft.live-above"
                         } else {
-                            "drawcraft.image-below"
+                            "drawcraft.live-below"
                         },
                         image,
                         egui::TextureOptions::LINEAR,
@@ -116,11 +118,68 @@ impl ImageOverlay {
             }
         };
         draw_layer(&self.below);
-        if let Some((_, texture)) = &self.image {
-            painter.add(image_mesh(shape, screen, texture.id()));
+        // A path is drawn directly as a vector stroke; the image still uses the original texture mesh.
+        if shape.kind.is_segment() {
+            self.image = None;
+            let points = engine.scene().segment_points(shape);
+            paint_segment(&painter, screen, shape.kind, &points, color);
+            draw_layer(&self.above);
+            paint_segment_handles(&painter, screen, &points, color);
+        } else {
+            if let Some((_, texture)) = &self.image {
+                painter.add(image_mesh(shape, screen, texture.id()));
+            }
+            draw_layer(&self.above);
+            paint_handles(&painter, shape, screen, color);
         }
-        draw_layer(&self.above);
-        paint_handles(&painter, shape, screen, color);
+    }
+}
+
+/// Paint a live line/arrow using the same ordered points and final arrowhead as the CPU renderer.
+pub(super) fn paint_segment(
+    painter: &egui::Painter,
+    screen: Rect,
+    kind: ShapeKind,
+    points: &[Point],
+    color: Color32,
+) {
+    let project = |point: Point| screen.min + egui::vec2(point.x as f32, point.y as f32);
+    let stroke = egui::Stroke::new(2., color);
+    if points.len() >= 2 {
+        painter.add(egui::Shape::line(
+            points.iter().copied().map(project).collect(),
+            stroke,
+        ));
+        if kind == ShapeKind::Arrow {
+            let segment = Segment {
+                start: points[points.len() - 2],
+                end: points[points.len() - 1],
+            };
+            let [a, b] = segment.arrow_wings();
+            painter.add(egui::Shape::line(
+                vec![project(a), project(segment.end), project(b)],
+                stroke,
+            ));
+        }
+    }
+}
+
+/// Midpoint and vertex dots follow the real path, retaining the approved hollow handle style.
+fn paint_segment_handles(painter: &egui::Painter, screen: Rect, points: &[Point], color: Color32) {
+    let project = |point: Point| screen.min + egui::vec2(point.x as f32, point.y as f32);
+    let stroke = egui::Stroke::new(1., color);
+    let fill = Color32::from_gray(if color.r() > 128 { 23 } else { 255 });
+    // Draw small midpoints first, then actual vertices so they remain visually distinct.
+    for pair in points.windows(2) {
+        painter.circle(project(pair[0].midpoint(pair[1])), 3., fill, stroke);
+    }
+    for point in points {
+        painter.circle(
+            project(*point),
+            transform::HANDLE_RADIUS as f32,
+            fill,
+            stroke,
+        );
     }
 }
 
@@ -208,7 +267,7 @@ mod tests {
     fn image_drag_reuses_gpu_textures() {
         let ctx = egui::Context::default();
         let mut engine = Engine::default();
-        let mut overlay = ImageOverlay::default();
+        let mut overlay = InteractionOverlay::default();
         let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(800., 600.));
         // Add an earlier shape so a real surrounding layer must be cached too.
         engine.begin_shape(ShapeKind::Rectangle, Point::new(20., 20.));
@@ -220,7 +279,7 @@ mod tests {
                 CanvasRect::new(100., 100., 300., 200.),
             )
             .unwrap();
-        let paint = |overlay: &mut ImageOverlay, engine: &Engine, shape: Shape| {
+        let paint = |overlay: &mut InteractionOverlay, engine: &Engine, shape: Shape| {
             let mut output = ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(screen),
@@ -269,5 +328,54 @@ mod tests {
         assert_eq!(mesh.vertices[0].uv, Pos2::ZERO);
         assert_eq!(mesh.vertices[2].uv, Pos2::new(1., 1.));
         assert_eq!(mesh.indices.len(), 6);
+    }
+
+    /// Reshaping a selected arrow above an imported image does not rebuild either static layer.
+    #[test]
+    fn selected_path_reshaping_reuses_layers() {
+        let ctx = egui::Context::default();
+        let mut engine = Engine::default();
+        let mut overlay = InteractionOverlay::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(800., 600.));
+        engine
+            .add_image(
+                ImageAsset::from_rgba(2, 2, vec![255; 16]).unwrap(),
+                CanvasRect::new(20., 20., 300., 240.),
+            )
+            .unwrap();
+        engine.begin_shape(ShapeKind::Arrow, Point::new(100., 100.));
+        engine.update_shape(Point::new(500., 100.));
+        let arrow = engine.finish_shape().unwrap();
+        let draw = |overlay: &mut InteractionOverlay, engine: &Engine, shape: Shape| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| overlay.paint(ui, screen, Color32::BLACK, engine, shape),
+            );
+            let uploads = output.textures_delta.set.len();
+            output.textures_delta.clear();
+            uploads
+        };
+        assert!(draw(&mut overlay, &engine, arrow) > 0);
+        let key = overlay.key;
+        let layer = overlay.below.as_ref().unwrap().id();
+        engine.begin_selection(Point::new(300., 100.));
+        for offset in 1..=100 {
+            engine.update_selection_drag(Point::new(300., 100. + f64::from(offset)));
+            let shape = engine.scene().shapes()[1];
+            assert_eq!(draw(&mut overlay, &engine, shape), 0);
+            assert!(overlay.key == key);
+            assert_eq!(overlay.below.as_ref().unwrap().id(), layer);
+        }
+        engine.finish_selection_drag();
+        assert_eq!(
+            engine
+                .scene()
+                .segment_points(engine.scene().shapes()[1])
+                .len(),
+            3
+        );
     }
 }

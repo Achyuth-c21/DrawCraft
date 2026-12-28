@@ -244,7 +244,7 @@ mod image_layer_tests {
         let color = [32, 33, 36, 255];
         let below = render_scene(
             &scene,
-            Some(Preview::ImageLayer {
+            Some(Preview::InteractionLayer {
                 id: image.id,
                 above: false,
             }),
@@ -257,7 +257,7 @@ mod image_layer_tests {
         .unwrap();
         let above = render_scene(
             &scene,
-            Some(Preview::ImageLayer {
+            Some(Preview::InteractionLayer {
                 id: image.id,
                 above: true,
             }),

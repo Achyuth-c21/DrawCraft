@@ -20,8 +20,8 @@ pub enum Preview<'a> {
     Pen(&'a [Point]),
     // When editing saved text, temporarily omit it so the native input editor can replace it visually.
     HideText(u64),
-    // Desktop image interaction caches the objects before and after the selected object separately.
-    ImageLayer { id: u64, above: bool },
+    // Desktop live interaction caches objects before and after the selected object separately.
+    InteractionLayer { id: u64, above: bool },
 }
 
 /// Preserve the original shape rendering entry point for existing callers and tests.
@@ -66,9 +66,9 @@ pub fn render_scene(
     {
         return None;
     }
-    // A layer request omits the moving image and includes only the original stacking-order side.
+    // A layer request omits the moving object and includes only the original stacking-order side.
     // Empty layers require no canvas-sized allocation or upload.
-    let objects = if let Some(Preview::ImageLayer { id, above }) = preview {
+    let objects = if let Some(Preview::InteractionLayer { id, above }) = preview {
         let index = scene.shapes().iter().position(|shape| shape.id == id)?;
         let shapes = if above {
             &scene.shapes()[index + 1..]
@@ -103,7 +103,7 @@ pub fn render_scene(
                 angle,
             }),
             // The transient pen path is drawn after saved objects below.
-            Preview::Pen(_) | Preview::HideText(_) | Preview::ImageLayer { .. } => None,
+            Preview::Pen(_) | Preview::HideText(_) | Preview::InteractionLayer { .. } => None,
         }))
     {
         let bounds = shape.bounds;

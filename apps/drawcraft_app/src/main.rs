@@ -8,8 +8,8 @@ use std::sync::Arc;
 mod icons;
 // Native file-picker state remains independent of all existing toolbar controls.
 mod image_import;
-// Keep selected-image live rendering independent of the existing shape raster cache.
-mod image_overlay;
+// Keep selected-image and path live rendering independent of the existing shape raster cache.
+mod interaction_overlay;
 // Renamed the rectangle-only adapter to reflect its shared shape behavior.
 mod shape_canvas;
 // Native text input is isolated from existing toolbar and transform gestures.
