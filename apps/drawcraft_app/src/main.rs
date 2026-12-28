@@ -1,0 +1,668 @@
+//! Native DrawCraft UI preview. The scene and editing engine are intentionally not wired in yet.
+
+use eframe::egui::{
+    self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2,
+};
+use std::sync::Arc;
+
+mod icons;
+use icons::paint_icon;
+
+// Shared panel metrics in logical screen points, taken from the approved design.
+const BUTTON_W: f32 = 56.0;
+const BUTTON_H: f32 = 48.0;
+const GAP: f32 = 5.0;
+const PAD: f32 = 6.0;
+const MARGIN: f32 = 24.0;
+// At the full-title threshold the filename can collapse to a single menu button.
+const TOOLS_WIDTH: f32 = 2.0 * PAD + 12.0 * BUTTON_W + 11.0 * GAP + 12.0;
+const TITLE_WIDTH: f32 = 252.0;
+const MENU_WIDTH: f32 = 48.0 + 2.0 * PAD;
+const UTILITY_WIDTH: f32 = 2.0 * PAD + 4.0 * BUTTON_W + 3.0 * GAP;
+// Hide the title only when there is too little room for a useful text fragment.
+const MIN_TITLE_WITH_TEXT: f32 = 104.0;
+// Compact only the horizontal width of the 16 top tool and utility buttons.
+// Keep their normal height and the approved gaps; compact icons only below this threshold.
+const MIN_BUTTON_W: f32 = 44.0;
+const COMPACT_THRESHOLD: f32 = 2.0 * MARGIN + MENU_WIDTH + TOOLS_WIDTH + UTILITY_WIDTH + 2.0 * GAP;
+const MIN_WINDOW_WIDTH: f32 = COMPACT_THRESHOLD - 16.0 * (BUTTON_W - MIN_BUTTON_W);
+
+/// Visual icon identifiers shared by the toolbar and other floating controls.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+enum Icon {
+    Menu,
+    Lock,
+    Hand,
+    Select,
+    Rectangle,
+    Circle,
+    Arrow,
+    Line,
+    Pen,
+    Text,
+    Image,
+    Table,
+    Eraser,
+    Laser,
+    Grid,
+    Library,
+    Moon,
+    Sun,
+    Export,
+    Minus,
+    Plus,
+    Undo,
+    Redo,
+}
+
+// Display order and shortcut hints; tool behavior will be supplied by the engine later.
+const TOOLS: [(Icon, &str, &str); 12] = [
+    (Icon::Lock, "Lock", "Q"),
+    (Icon::Hand, "Hand", "H"),
+    (Icon::Select, "Select", "S"),
+    (Icon::Rectangle, "Rectangle", "R"),
+    (Icon::Arrow, "Arrow", "A"),
+    (Icon::Line, "Line", "L"),
+    (Icon::Pen, "Pen", "7"),
+    (Icon::Text, "Text", "T"),
+    (Icon::Image, "Image", "I"),
+    (Icon::Table, "Table", "3"),
+    (Icon::Eraser, "Eraser", "E"),
+    (Icon::Laser, "Laser", "8"),
+];
+
+/// The theme tokens shared by canvas, panels, buttons, and labels.
+#[derive(Clone, Copy)]
+struct Palette {
+    // Base drawing surface and the floating panel background.
+    canvas: Color32,
+    panel: Color32,
+    // Normal and selected control treatments.
+    border: Color32,
+    button: Color32,
+    active: Color32,
+    active_border: Color32,
+    // Primary labels, hints, and unavailable controls.
+    text: Color32,
+    secondary: Color32,
+    disabled: Color32,
+    // Subtle canvas guide lines.
+    grid: Color32,
+}
+
+impl Palette {
+    /// Select a complete, consistent palette for the current theme.
+    fn new(dark: bool) -> Self {
+        let c = Color32::from_rgb;
+        if dark {
+            Self {
+                canvas: c(23, 24, 27),
+                panel: c(36, 38, 42),
+                border: c(61, 64, 71),
+                button: c(48, 50, 55),
+                active: c(69, 74, 82),
+                active_border: c(125, 137, 152),
+                text: c(236, 238, 242),
+                secondary: c(172, 176, 186),
+                disabled: c(99, 103, 115),
+                grid: c(46, 49, 55),
+            }
+        } else {
+            Self {
+                canvas: Color32::WHITE,
+                panel: Color32::WHITE,
+                border: c(227, 228, 233),
+                button: c(239, 239, 243),
+                active: c(233, 236, 239),
+                active_border: c(133, 142, 153),
+                text: c(32, 33, 36),
+                secondary: c(117, 119, 128),
+                disabled: c(165, 167, 173),
+                grid: c(233, 234, 237),
+            }
+        }
+    }
+}
+
+/// Temporary UI-only state; persistent drawing data belongs in the engine and scene.
+struct DrawCraft {
+    // Highlight the selected tool without creating or changing drawing objects.
+    active: Icon,
+    // Preview the two visual settings directly in the blank canvas.
+    dark: bool,
+    grid: bool,
+    // Displayed zoom percentage only; there is no scene transform in this preview.
+    zoom: i32,
+}
+// Start from the same empty, light-mode canvas shown in the base design.
+impl Default for DrawCraft {
+    fn default() -> Self {
+        Self {
+            active: Icon::Select,
+            dark: false,
+            grid: false,
+            zoom: 100,
+        }
+    }
+}
+
+/// Draw the consistent outer border and rounded background of a floating panel.
+fn panel(p: &egui::Painter, rect: Rect, colors: Palette, scale: f32) {
+    // Scale panel chrome consistently with its controls at narrow window widths.
+    p.rect(
+        rect,
+        CornerRadius::same((12.0 * scale).round() as u8),
+        colors.panel,
+        Stroke::new(scale, colors.border),
+        StrokeKind::Inside,
+    );
+}
+
+/// Paint a shared icon button and return whether the enabled control was clicked.
+fn button(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    icon: Icon,
+    key: &str,
+    name: &str,
+    state: (bool, bool),
+    colors: Palette,
+) -> bool {
+    // The pair contains selected and enabled state.
+    let (active, enabled) = state;
+    // All of a button's visual geometry follows the same scale as its hit area.
+    let scale = rect.height() / BUTTON_H;
+    // Register the hit area independently of the icon painting. Disabled controls only hover.
+    let r = ui.interact(
+        rect,
+        ui.scope_id().with(name),
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
+    // Use the selected and hover theme tokens consistently across the toolbar.
+    let fill = if active || (enabled && r.hovered()) {
+        colors.active
+    } else {
+        colors.button
+    };
+    ui.painter().rect(
+        rect,
+        CornerRadius::same((8.0 * scale).round() as u8),
+        fill,
+        if active {
+            Stroke::new(scale, colors.active_border)
+        } else {
+            Stroke::NONE
+        },
+        StrokeKind::Inside,
+    );
+    // Middle and utility icons retain their original size until their button width
+    // begins compacting. The hamburger has a distinct 48-point design width.
+    let icon_scale = if icon == Icon::Menu {
+        scale
+    } else {
+        scale.min(rect.width() / BUTTON_W)
+    };
+    paint_icon(
+        ui.painter(),
+        rect.center(),
+        icon,
+        icon_scale,
+        if enabled {
+            colors.text
+        } else {
+            colors.disabled
+        },
+    );
+    // Shortcut badges are optional on the main drawing tools only.
+    if !key.is_empty() {
+        ui.painter().text(
+            Pos2::new(rect.right() - 13.0 * scale, rect.top() + 40.5 * scale),
+            Align2::LEFT_CENTER,
+            key,
+            FontId::proportional(9.0 * scale),
+            colors.secondary,
+        );
+    }
+    r.on_hover_text(name).clicked() && enabled
+}
+
+/// Draw one centered line without clipping into neighboring controls; truncate with an ellipsis.
+fn title_label(
+    p: &egui::Painter,
+    at: Pos2,
+    text: &str,
+    font: FontId,
+    color: Color32,
+    max_width: f32,
+) {
+    let fits = |value: &str| {
+        p.layout_no_wrap(value.to_owned(), font.clone(), color)
+            .size()
+            .x
+            <= max_width
+    };
+    let mut label = text.to_owned();
+    if !fits(&label) {
+        // Pop whole Unicode characters, so truncated filenames remain valid UTF-8.
+        while !label.is_empty() && !fits(&format!("{label}…")) {
+            label.pop();
+        }
+        label.push('…');
+    }
+    if fits(&label) {
+        p.text(at, Align2::CENTER_CENTER, label, font, color);
+    }
+}
+
+/// Use normal button widths until the left panel and the inter-panel gaps run out of room.
+fn toolbar_button_width(width: f32) -> f32 {
+    (BUTTON_W - (COMPACT_THRESHOLD - width).max(0.0) / 16.0).max(MIN_BUTTON_W)
+}
+
+/// Compute a single top row; the middle and right buttons narrow together only when needed.
+fn toolbar_layout(screen: Rect) -> [Rect; 3] {
+    let top = screen.top() + MARGIN;
+    let button_width = toolbar_button_width(screen.width());
+    let tools_width = 2.0 * PAD + 12.0 * button_width + 11.0 * GAP + 12.0;
+    let utility_width = 2.0 * PAD + 4.0 * button_width + 3.0 * GAP;
+    // Retain the title's one-row budget so it never expands as the window shrinks.
+    let available_title = screen.width() - 2.0 * MARGIN - TOOLS_WIDTH - UTILITY_WIDTH - 2.0 * GAP;
+    let title_width = if available_title >= MIN_TITLE_WITH_TEXT {
+        available_title.min(TITLE_WIDTH)
+    } else {
+        MENU_WIDTH
+    };
+    // A compositor may force less than the native minimum; keep that fallback safe.
+    let needed = title_width + tools_width + utility_width + 2.0 * GAP;
+    let scale = ((screen.width() - 2.0 * MARGIN) / needed).min(1.0);
+    let height = 60.0 * scale;
+    let title = Rect::from_min_size(
+        Pos2::new(screen.left() + MARGIN, top),
+        Vec2::new(title_width * scale, height),
+    );
+    let utility = Rect::from_min_size(
+        Pos2::new(screen.right() - MARGIN - utility_width * scale, top),
+        Vec2::new(utility_width * scale, height),
+    );
+    // Stay centered whenever possible; slide toward the collapsed menu only as the right gap closes.
+    let width = tools_width * scale;
+    let left_min = title.right() + GAP * scale;
+    let left_max = utility.left() - GAP * scale - width;
+    let left = (screen.center().x - width / 2.0)
+        .max(left_min)
+        .min(left_max);
+    let tools = Rect::from_min_size(Pos2::new(left, top), Vec2::new(width, height));
+    [title, tools, utility]
+}
+
+/// Position a drawing tool without changing its height or the gaps between controls.
+fn tool_button_rect(panel: Rect, index: usize, button_width: f32, scale: f32) -> Rect {
+    let dividers = [1, 9].into_iter().filter(|&i| i <= index).count();
+    let x = PAD + index as f32 * (button_width + GAP) + dividers as f32 * 6.0;
+    Rect::from_min_size(
+        panel.min + Vec2::new(x, PAD) * scale,
+        Vec2::new(button_width, BUTTON_H) * scale,
+    )
+}
+
+/// Keep both separators aligned with the progressively compacted drawing tools.
+fn tool_dividers(panel: Rect, button_width: f32, scale: f32) -> impl Iterator<Item = Pos2> {
+    [1, 9].into_iter().map(move |i| {
+        let button = tool_button_rect(panel, i, button_width, scale);
+        button.min + Vec2::new(-6.0, 6.0) * scale
+    })
+}
+
+// eframe provides the window and UI frame; all drawing here is presentation only.
+impl eframe::App for DrawCraft {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let colors = Palette::new(self.dark);
+        let screen = ui.max_rect();
+        self.paint_canvas(ui, screen, colors);
+
+        // Compute panel placement together so resizing cannot make them overlap.
+        let [title_rect, tools_rect, utility_rect] = toolbar_layout(screen);
+        let scale = title_rect.height() / 60.0;
+
+        let button_width = toolbar_button_width(screen.width());
+        self.paint_title_panel(ui, title_rect, colors, scale);
+        self.paint_tools_panel(ui, tools_rect, colors, button_width, scale);
+        self.paint_utility_panel(ui, utility_rect, colors, button_width, scale);
+        self.paint_bottom_panels(ui, screen, colors);
+    }
+}
+
+impl DrawCraft {
+    /// Paint the blank preview canvas and optional visual grid.
+    fn paint_canvas(&self, ui: &egui::Ui, screen: Rect, colors: Palette) {
+        // Fill the full viewport before drawing floating controls on top.
+        ui.painter().rect_filled(screen, 0, colors.canvas);
+
+        // Draw a temporary visual grid; geometry and zoom will later come from the engine.
+        if self.grid {
+            let mut x = screen.left();
+            while x < screen.right() {
+                ui.painter().line_segment(
+                    [Pos2::new(x, screen.top()), Pos2::new(x, screen.bottom())],
+                    Stroke::new(0.5, colors.grid),
+                );
+                x += 20.;
+            }
+            let mut y = screen.top();
+            while y < screen.bottom() {
+                ui.painter().line_segment(
+                    [Pos2::new(screen.left(), y), Pos2::new(screen.right(), y)],
+                    Stroke::new(0.5, colors.grid),
+                );
+                y += 20.;
+            }
+        }
+    }
+
+    /// Paint the menu and available filename/folder text within the title panel.
+    fn paint_title_panel(&self, ui: &mut egui::Ui, title_rect: Rect, colors: Palette, scale: f32) {
+        let top = title_rect.top();
+        let p = ui.painter().clone();
+        // Title panel: hamburger menu plus the placeholder name and folder.
+        panel(&p, title_rect, colors, scale);
+        let menu = Rect::from_min_size(
+            title_rect.min + Vec2::splat(PAD) * scale,
+            Vec2::new(48., BUTTON_H) * scale,
+        );
+        button(ui, menu, Icon::Menu, "", "Menu", (false, true), colors);
+        // Show the title and folder whenever the allocated panel has space to do so.
+        if title_rect.width() / scale >= MIN_TITLE_WITH_TEXT - 0.01 {
+            let x = title_rect.left() + 78. * scale;
+            p.line_segment(
+                [
+                    Pos2::new(x - 15. * scale, top + 16. * scale),
+                    Pos2::new(x - 15. * scale, top + 44. * scale),
+                ],
+                Stroke::new(1., colors.border),
+            );
+            let label_width = title_rect.right() - x - PAD * scale;
+            // Center the two labels within the space reserved for text, not the menu.
+            let label_x = x + label_width / 2.;
+            // Center both labels as one compact text block beside the menu button.
+            let label_center = title_rect.center().y;
+            title_label(
+                &p,
+                Pos2::new(label_x, label_center - 8. * scale),
+                "Untitled",
+                FontId::new(16. * scale, egui::FontFamily::Name("Inter SemiBold".into())),
+                colors.text,
+                label_width,
+            );
+            title_label(
+                &p,
+                Pos2::new(label_x, label_center + 8. * scale),
+                "~/Folder name",
+                FontId::proportional(11.5 * scale),
+                colors.secondary,
+                label_width,
+            );
+        }
+    }
+
+    /// Paint the drawing tools and update the selected tool when clicked.
+    fn paint_tools_panel(
+        &mut self,
+        ui: &mut egui::Ui,
+        tools_rect: Rect,
+        colors: Palette,
+        button_width: f32,
+        scale: f32,
+    ) {
+        let p = ui.painter().clone();
+        // Main toolbar: maintain equal button sizes and five-point spacing.
+        panel(&p, tools_rect, colors, scale);
+        // At narrow widths, reduce only horizontal button size; never create another row.
+        for at in tool_dividers(tools_rect, button_width, scale) {
+            p.rect_filled(
+                Rect::from_min_size(at, Vec2::new(1.0, 36.0) * scale),
+                0,
+                colors.border,
+            );
+        }
+        for (i, (icon, name, key)) in TOOLS.iter().enumerate() {
+            let rect = tool_button_rect(tools_rect, i, button_width, scale);
+            // Circle shares the Rectangle tool slot rather than adding an extra button.
+            let active =
+                self.active == *icon || (*icon == Icon::Rectangle && self.active == Icon::Circle);
+            if button(ui, rect, *icon, key, name, (active, true), colors) {
+                self.active = *icon;
+            }
+        }
+    }
+
+    /// Paint the right panel and handle the preview-only grid and theme toggles.
+    fn paint_utility_panel(
+        &mut self,
+        ui: &mut egui::Ui,
+        utility_rect: Rect,
+        colors: Palette,
+        button_width: f32,
+        scale: f32,
+    ) {
+        let p = ui.painter().clone();
+        // Utilities retain their original order. Grid and theme are local preview toggles.
+        panel(&p, utility_rect, colors, scale);
+        for (i, (icon, name, active)) in [
+            (Icon::Grid, "Grid", self.grid),
+            (Icon::Library, "Library", false),
+            (
+                if self.dark { Icon::Sun } else { Icon::Moon },
+                "Dark mode",
+                self.dark,
+            ),
+            (Icon::Export, "Export", false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let rect = Rect::from_min_size(
+                utility_rect.min + Vec2::new(PAD + i as f32 * (button_width + GAP), PAD) * scale,
+                Vec2::new(button_width, BUTTON_H) * scale,
+            );
+            if button(ui, rect, icon, "", name, (active, true), colors) {
+                match icon {
+                    Icon::Grid => self.grid = !self.grid,
+                    Icon::Sun | Icon::Moon => self.dark = !self.dark,
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// Paint the zoom and disabled history controls along the bottom-left edge.
+    fn paint_bottom_panels(&mut self, ui: &mut egui::Ui, screen: Rect, colors: Palette) {
+        let p = ui.painter().clone();
+        // Bottom-left panels stay aligned with the outer canvas margin.
+        let bottom = screen.bottom() - MARGIN - 60.;
+        let zoom_rect = Rect::from_min_size(
+            Pos2::new(screen.left() + MARGIN, bottom),
+            Vec2::new(194., 60.),
+        );
+        panel(&p, zoom_rect, colors, 1.0);
+        let minus = Rect::from_min_size(
+            zoom_rect.min + Vec2::splat(PAD),
+            Vec2::new(BUTTON_W, BUTTON_H),
+        );
+        let value = Rect::from_min_size(
+            minus.min + Vec2::new(BUTTON_W + GAP, 0.),
+            Vec2::new(60., BUTTON_H),
+        );
+        let plus = Rect::from_min_size(
+            value.min + Vec2::new(60. + GAP, 0.),
+            Vec2::new(BUTTON_W, BUTTON_H),
+        );
+        // Keep preview zoom feedback within the supported 10–500% range.
+        if button(
+            ui,
+            minus,
+            Icon::Minus,
+            "",
+            "Zoom out",
+            (false, true),
+            colors,
+        ) {
+            self.zoom = (self.zoom - 10).max(10);
+        }
+        p.rect_filled(value, CornerRadius::same(8), colors.button);
+        p.text(
+            value.center(),
+            Align2::CENTER_CENTER,
+            format!("{}", self.zoom),
+            FontId::new(13., egui::FontFamily::Name("Inter Medium".into())),
+            colors.text,
+        );
+        if button(ui, plus, Icon::Plus, "", "Zoom in", (false, true), colors) {
+            self.zoom = (self.zoom + 10).min(500);
+        }
+        // Undo and redo are visibly disabled until an editing history exists.
+        let history_rect = Rect::from_min_size(
+            Pos2::new(zoom_rect.right() + 12., bottom),
+            Vec2::new(129., 60.),
+        );
+        panel(&p, history_rect, colors, 1.0);
+        for (i, (icon, name)) in [(Icon::Undo, "Undo"), (Icon::Redo, "Redo")]
+            .into_iter()
+            .enumerate()
+        {
+            let r = Rect::from_min_size(
+                history_rect.min + Vec2::new(PAD + i as f32 * (BUTTON_W + GAP), PAD),
+                Vec2::new(BUTTON_W, BUTTON_H),
+            );
+            button(ui, r, icon, "", name, (false, false), colors);
+        }
+    }
+}
+
+/// Load the approved Inter faces before the first frame is presented.
+fn configure_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    for (name, bytes) in [
+        (
+            "Inter Regular",
+            include_bytes!("../../../assets/fonts/inter/Inter-Regular.ttf").as_slice(),
+        ),
+        (
+            "Inter Medium",
+            include_bytes!("../../../assets/fonts/inter/Inter-Medium.ttf").as_slice(),
+        ),
+        (
+            "Inter SemiBold",
+            include_bytes!("../../../assets/fonts/inter/Inter-SemiBold.ttf").as_slice(),
+        ),
+    ] {
+        fonts.font_data.insert(
+            name.to_owned(),
+            Arc::new(egui::FontData::from_static(bytes)),
+        );
+        fonts
+            .families
+            .insert(egui::FontFamily::Name(name.into()), vec![name.to_owned()]);
+    }
+    // Put Inter first while keeping egui's fallback fonts for unsupported glyphs.
+    fonts
+        .families
+        .entry(egui::FontFamily::Proportional)
+        .or_default()
+        .insert(0, "Inter Regular".into());
+    ctx.set_fonts(fonts);
+}
+
+/// Launch the native preview using the approved logo and wgpu presentation backend.
+fn main() -> eframe::Result<()> {
+    // Front-end mockup only: no drawing, file, export, or networking engine.
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!(
+        "../../../assets/logo/png/app_icon_256.png"
+    ))
+    .ok()
+    .map(Arc::new);
+    // Open the preview maximized so the canvas and floating panels can be inspected.
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("DrawCraft")
+        .with_inner_size([1440., 900.])
+        // Allow shorter tiling layouts; the controls keep their original height.
+        .with_min_inner_size([MIN_WINDOW_WIDTH, 360.])
+        .with_maximized(true);
+    if let Some(icon) = icon {
+        viewport = viewport.with_icon(icon);
+    }
+    // The desktop shell handles presentation; canvas rendering is a later milestone.
+    let options = eframe::NativeOptions {
+        viewport,
+        renderer: eframe::Renderer::Wgpu,
+        ..Default::default()
+    };
+    eframe::run_native(
+        "DrawCraft",
+        options,
+        Box::new(|cc| {
+            configure_fonts(&cc.egui_ctx);
+            Ok(Box::new(DrawCraft::default()))
+        }),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Check every native width, plus a forced smaller viewport, for clipping or collisions.
+    #[test]
+    fn top_panels_never_overlap() {
+        for width in (MIN_WINDOW_WIDTH as u32..=1920).chain([800]) {
+            let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(width as f32, 360.0));
+            let panels = toolbar_layout(screen);
+            let scale = panels[0].height() / 60.0;
+            let button_width = toolbar_button_width(width as f32);
+            for (i, panel) in panels.iter().enumerate() {
+                assert!(screen.contains_rect(*panel));
+                assert!((panel.top() - panels[0].top()).abs() < 0.01);
+                assert!((panel.height() - panels[0].height()).abs() < 0.01);
+                for other in &panels[i + 1..] {
+                    assert!(!panel.intersects(*other));
+                }
+            }
+            let buttons: Vec<_> = (0..TOOLS.len())
+                .map(|i| tool_button_rect(panels[1], i, button_width, scale))
+                .collect();
+            for (i, button) in buttons.iter().enumerate() {
+                assert!(panels[1].contains_rect(*button));
+                for other in &buttons[i + 1..] {
+                    assert!(!button.intersects(*other));
+                }
+            }
+            if width >= MIN_WINDOW_WIDTH as u32 {
+                assert!((panels[0].height() - 60.0).abs() < 0.01);
+            }
+        }
+    }
+
+    /// Native button widths change monotonically; the title never expands while narrowing.
+    #[test]
+    fn compact_width_and_title_are_monotonic() {
+        let mut last_width = 0.0;
+        let mut last_title = 0.0;
+        for width in MIN_WINDOW_WIDTH as u32..=1920 {
+            let panels = toolbar_layout(Rect::from_min_size(
+                Pos2::ZERO,
+                Vec2::new(width as f32, 360.0),
+            ));
+            let button_width = toolbar_button_width(width as f32);
+            assert!(button_width >= last_width);
+            assert!(panels[0].width() + 0.01 >= last_title);
+            last_width = button_width;
+            last_title = panels[0].width();
+        }
+        assert_eq!(toolbar_button_width(960.0), 46.0);
+        assert_eq!(toolbar_button_width(COMPACT_THRESHOLD), BUTTON_W);
+        assert_eq!(toolbar_button_width(MIN_WINDOW_WIDTH), MIN_BUTTON_W);
+    }
+}

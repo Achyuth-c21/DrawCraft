@@ -1,0 +1,3 @@
+# DrawCraft toolbar icons
+
+The SVG path geometry and stroke widths are extracted from the approved `Design/DrawCraft.figcraft` UI, centered in a 32-point square. The paired 1x and 2x alpha masks are pre-rasterized from those SVGs with round caps and joins. At runtime, egui tints the masks using the current theme, avoiding overlapping path edges and preserving the original silhouette. No external icon pack is used.
