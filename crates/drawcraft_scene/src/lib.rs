@@ -4,6 +4,10 @@ pub use kurbo::{Point, Rect};
 
 // Share handle positions with both the renderer and editing engine.
 pub mod transform;
+// Keep endpoint and arrowhead geometry shared by the scene, engine and renderer.
+pub mod segment;
+use segment::Segment;
+use std::collections::HashMap;
 
 /// Shape geometry determines the outline and interior hit test, not the transform math.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -11,6 +15,16 @@ pub enum ShapeKind {
     Rectangle,
     Triangle,
     Circle,
+    // Open shapes retain direction and use endpoint handles instead of corner handles.
+    Line,
+    Arrow,
+}
+
+impl ShapeKind {
+    /// Identify shapes that use directed endpoints rather than rectangular resizing.
+    pub fn is_segment(self) -> bool {
+        matches!(self, Self::Line | Self::Arrow)
+    }
 }
 
 /// A shape with a stable scene-local identifier and normalized canvas bounds.
@@ -29,6 +43,9 @@ pub struct Shape {
 pub struct Scene {
     // One ordered collection keeps all shapes in the same stacking and selection order.
     shapes: Vec<Shape>,
+    // Only bent open shapes need extra vertices. Store offsets from the shape center so
+    // the existing movement operation translates all bends without copying the path.
+    bends: HashMap<u64, Vec<kurbo::Vec2>>,
     next_id: u64,
 }
 
@@ -37,6 +54,10 @@ impl Shape {
     /// triangle or circle must not intercept clicks on objects behind them.
     pub fn contains(self, point: Point) -> bool {
         let p = transform::rotate_point(point, self.bounds.center(), -self.angle);
+        // Open shapes use stroke proximity; their two-point local height is not a hit box.
+        if self.kind.is_segment() {
+            return Segment::local(self.bounds).contains_local(p, self.kind);
+        }
         if !self.bounds.contains(p) {
             return false;
         }
@@ -49,6 +70,8 @@ impl Shape {
             ShapeKind::Triangle => (x - 0.5).abs() <= y * 0.5,
             // The circle tool uses the original free-width/height resize behavior.
             ShapeKind::Circle => (2. * x - 1.).powi(2) + (2. * y - 1.).powi(2) <= 1.,
+            // Open shapes are handled by the stroke test above.
+            ShapeKind::Line | ShapeKind::Arrow => false,
         }
     }
 }
@@ -67,9 +90,113 @@ impl Scene {
             // Convert the pointer to the object's local axes before testing its bounds.
             .find(|r| {
                 // Shape-specific interior testing happens in the shared local axes.
-                r.contains(point)
+                // Bent segments use their actual polyline, not the straight chord.
+                if r.kind.is_segment() && self.bends.contains_key(&r.id) {
+                    let points = self.segment_points(**r);
+                    points.windows(2).enumerate().any(|(i, pair)| {
+                        let kind = if i + 2 == points.len() {
+                            r.kind
+                        } else {
+                            ShapeKind::Line
+                        };
+                        Segment {
+                            start: pair[0],
+                            end: pair[1],
+                        }
+                        .contains_local(point, kind)
+                    })
+                } else {
+                    r.contains(point)
+                }
             })
             .copied()
+    }
+
+    /// Recover the directed path in canvas coordinates, including all inserted vertices.
+    pub fn segment_points(&self, shape: Shape) -> Vec<Point> {
+        if let Some(offsets) = self.bends.get(&shape.id) {
+            let center = shape.bounds.center();
+            offsets
+                .iter()
+                .map(|offset| transform::rotate_point(center + *offset, center, shape.angle))
+                .collect()
+        } else {
+            let segment = Segment::from_shape(shape);
+            vec![segment.start, segment.end]
+        }
+    }
+
+    /// Replace a path after an insertion or vertex edit, preserving its ID and stacking order.
+    pub fn set_polyline(&mut self, id: u64, points: &[Point]) -> bool {
+        if points.len() < 2
+            || points.iter().any(|p| !p.is_finite())
+            || points.windows(2).any(|p| p[0].distance(p[1]) < 2.)
+        {
+            return false;
+        }
+        let Some(original) = self
+            .shapes
+            .iter()
+            .find(|shape| shape.id == id && shape.kind.is_segment())
+            .copied()
+        else {
+            return false;
+        };
+        if self.segment_points(original) == points {
+            return false;
+        }
+        if points.len() == 2 {
+            // Straight segments retain the original bounds-and-angle representation.
+            return self.set_segment(
+                id,
+                Segment {
+                    start: points[0],
+                    end: points[1],
+                },
+            );
+        }
+        // Enclose vertices with positive dimensions even for a horizontal or vertical path.
+        let bounds = points
+            .iter()
+            .copied()
+            .skip(1)
+            .fold(Rect::from_points(points[0], points[0]), |bounds, p| {
+                bounds.union_pt(p)
+            });
+        let center = bounds.center();
+        let bounds = Rect::from_center_size(
+            center,
+            kurbo::Size::new(bounds.width().max(2.), bounds.height().max(2.)),
+        );
+        if !bounds.is_finite() {
+            return false;
+        }
+        let Some(shape) = self.shapes.iter_mut().find(|shape| shape.id == id) else {
+            return false;
+        };
+        shape.bounds = bounds;
+        shape.angle = 0.;
+        self.bends
+            .insert(id, points.iter().map(|point| *point - center).collect());
+        true
+    }
+
+    /// Restore an original path exactly on Escape, including its original bounds and angle.
+    pub fn restore_polyline(&mut self, original: Shape, points: &[Point]) -> bool {
+        let changed = self.set_shape_bounds(original.id, original.bounds)
+            | self.set_shape_angle(original.id, original.angle);
+        if points.len() == 2 {
+            self.bends.remove(&original.id).is_some() || changed
+        } else {
+            let center = original.bounds.center();
+            let offsets: Vec<_> = points
+                .iter()
+                .map(|p| transform::rotate_point(*p, center, -original.angle) - center)
+                .collect();
+            let path_changed = self.bends.get(&original.id) != Some(&offsets);
+            self.bends.insert(original.id, offsets);
+            changed || path_changed
+        }
     }
 
     /// Update one object's bounds without changing its identifier or stacking order.
@@ -104,18 +231,58 @@ impl Scene {
 
     /// Store a valid shape; reject non-finite or zero-area geometry.
     pub fn add_shape(&mut self, kind: ShapeKind, bounds: Rect) -> Option<Shape> {
+        // Keep area shape creation unchanged; directed tools must provide both endpoints.
+        if kind.is_segment() {
+            return None;
+        }
+        self.add_geometry(kind, bounds, 0.)
+    }
+
+    /// Add a directed segment to the same stacking order as area shapes.
+    pub fn add_segment(&mut self, kind: ShapeKind, segment: Segment) -> Option<Shape> {
+        if !kind.is_segment() {
+            return None;
+        }
+        let (bounds, angle) = segment.geometry()?;
+        self.add_geometry(kind, bounds, angle)
+    }
+
+    /// Update the entire segment atomically; invalid endpoint drags leave the object intact.
+    pub fn set_segment(&mut self, id: u64, segment: Segment) -> bool {
+        let Some((bounds, angle)) = segment.geometry() else {
+            return false;
+        };
+        let Some(shape) = self
+            .shapes
+            .iter_mut()
+            .find(|shape| shape.id == id && shape.kind.is_segment())
+        else {
+            return false;
+        };
+        if shape.bounds == bounds && shape.angle == angle {
+            return false;
+        }
+        shape.bounds = bounds;
+        shape.angle = angle;
+        // A two-endpoint path has no stored intermediate vertices.
+        self.bends.remove(&id);
+        true
+    }
+
+    /// Share ID allocation and validation without duplicating scene storage.
+    fn add_geometry(&mut self, kind: ShapeKind, bounds: Rect, angle: f64) -> Option<Shape> {
         if !bounds.is_finite() || bounds.width() <= 0.0 || bounds.height() <= 0.0 {
             return None;
         }
         let id = self.next_id.checked_add(1)?;
         self.next_id = id;
-        // Newly drawn shapes start unrotated, preserving existing drawing behavior.
+        // Area shapes start unrotated; segments carry their directed angle from the drag.
         let rectangle = Shape {
             // Record the geometry kind alongside the original ID, bounds and angle.
             kind,
             id,
             bounds,
-            angle: 0.,
+            angle,
         };
         self.shapes.push(rectangle);
         Some(rectangle)

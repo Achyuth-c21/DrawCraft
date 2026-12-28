@@ -1,6 +1,8 @@
 //! CPU rasterization for the shared shape drawing milestone.
 
-use drawcraft_scene::{Rect, Scene, ShapeKind, transform};
+use drawcraft_scene::{Rect, Scene, Shape, ShapeKind, transform};
+// Draw line/arrow paths and their two endpoint handles in a focused module.
+mod segment_render;
 use tiny_skia::{Paint, PathBuilder, Pixmap, Stroke, Transform};
 
 /// Render committed shapes and the transient preview into a transparent RGBA layer.
@@ -8,8 +10,8 @@ use tiny_skia::{Paint, PathBuilder, Pixmap, Stroke, Transform};
 /// The color is supplied by the app's existing light/dark palette.
 pub fn render_shapes(
     scene: &Scene,
-    // A draft carries its shape kind plus bounds so it uses the same outline as the final object.
-    preview: Option<(ShapeKind, Rect)>,
+    // Drafts carry the angle too, so directed line/arrow previews match their final orientation.
+    preview: Option<(ShapeKind, Rect, f64)>,
     // Optional selected object ID controls the outline without changing shape geometry.
     selected: Option<u64>,
     width: u32,
@@ -31,30 +33,47 @@ pub fn render_shapes(
         width: 2.,
         ..Stroke::default()
     };
-    // Rasterize only valid shapes; an initial zero-area draft is harmless.
-    // Include each committed object's angle; drafts retain the original unrotated rendering.
-    for (kind, bounds, angle) in scene
+    // Draw draft and committed shapes in order. ID zero is reserved for the unsaved draft,
+    // so the scene can supply its straight endpoints without confusing it with saved bends.
+    for shape in scene
         .shapes()
         .iter()
-        .map(|r| (r.kind, r.bounds, r.angle))
-        .chain(preview.map(|(kind, bounds)| (kind, bounds, 0.)))
+        .copied()
+        .chain(preview.map(|(kind, bounds, angle)| Shape {
+            id: 0,
+            kind,
+            bounds,
+            angle,
+        }))
     {
+        let bounds = shape.bounds;
+        // Open paths already supply canvas-space vertices, including bends and arrow direction.
+        if shape.kind.is_segment() {
+            let points = scene.segment_points(shape);
+            if let Some(path) = segment_render::path(shape.kind, &points) {
+                pixmap.stroke_path(
+                    &path,
+                    &paint,
+                    &stroke,
+                    Transform::from_scale(pixels_per_point, pixels_per_point),
+                    None,
+                );
+            }
+            continue;
+        }
+        // Preserve the existing area shape path and rotation behavior.
         if let Some(rect) = tiny_skia::Rect::from_ltrb(
             bounds.x0 as f32,
             bounds.y0 as f32,
             bounds.x1 as f32,
             bounds.y1 as f32,
-        ) {
-            // Only the path depends on shape kind; all three use the same transforms and stroke.
-            let Some(path) = shape_path(kind, rect) else {
-                continue;
-            };
-            // Rotate in logical canvas space before applying display density.
+        ) && let Some(path) = shape_path(shape.kind, rect)
+        {
             pixmap.stroke_path(
                 &path,
                 &paint,
                 &stroke,
-                object_transform(bounds, angle, pixels_per_point),
+                object_transform(bounds, shape.angle, pixels_per_point),
                 None,
             );
         }
@@ -67,7 +86,16 @@ pub fn render_shapes(
         // The outline and all handles rotate together with the object around the same center.
         let selection_transform =
             object_transform(rectangle.bounds, rectangle.angle, pixels_per_point);
-        if let Some(rect) = tiny_skia::Rect::from_ltrb(
+        // Replace the separate segment rotation circle with real vertices and midpoint handles.
+        if rectangle.kind.is_segment() {
+            segment_render::handles(
+                &mut pixmap,
+                &scene.segment_points(*rectangle),
+                &paint,
+                Transform::from_scale(pixels_per_point, pixels_per_point),
+                color,
+            );
+        } else if let Some(rect) = tiny_skia::Rect::from_ltrb(
             bounds.x0 as f32,
             bounds.y0 as f32,
             bounds.x1 as f32,
@@ -104,6 +132,8 @@ fn shape_path(kind: ShapeKind, rect: tiny_skia::Rect) -> Option<tiny_skia::Path>
         ShapeKind::Rectangle => Some(PathBuilder::from_rect(rect)),
         // The circle uses the same width and height controls as the other shapes.
         ShapeKind::Circle => PathBuilder::from_oval(rect),
+        // Open paths are handled by the segment renderer before this area-only helper.
+        ShapeKind::Line | ShapeKind::Arrow => None,
         ShapeKind::Triangle => {
             let mut path = PathBuilder::new();
             path.move_to((rect.left() + rect.right()) / 2., rect.top());
@@ -264,7 +294,7 @@ mod added_shape_tests {
             let mut scene = Scene::default();
             let color = [32, 33, 36, 255];
             let draft =
-                render_shapes(&scene, Some((kind, bounds)), None, 100, 100, 1., color).unwrap();
+                render_shapes(&scene, Some((kind, bounds, 0.)), None, 100, 100, 1., color).unwrap();
             scene.add_shape(kind, bounds).unwrap();
             let committed = render_shapes(&scene, None, None, 100, 100, 1., color).unwrap();
             assert_eq!(draft.data(), committed.data());

@@ -379,6 +379,9 @@ impl eframe::App for DrawCraft {
                     Icon::Rectangle => Some(drawcraft_scene::ShapeKind::Rectangle),
                     Icon::Triangle => Some(drawcraft_scene::ShapeKind::Triangle),
                     Icon::Circle => Some(drawcraft_scene::ShapeKind::Circle),
+                    // Wire the existing toolbar buttons to the shared directed shape gesture.
+                    Icon::Line => Some(drawcraft_scene::ShapeKind::Line),
+                    Icon::Arrow => Some(drawcraft_scene::ShapeKind::Arrow),
                     // Other tools must not begin a drawing gesture.
                     _ => None,
                 },

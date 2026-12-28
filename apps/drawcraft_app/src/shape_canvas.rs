@@ -127,6 +127,17 @@ impl ShapeCanvas {
                     _ => {}
                 }
             }
+            // A double-click on a path midpoint inserts a vertex only after the release.
+            // Respect the same panel exclusions as ordinary drawing/selection.
+            if input
+                .pointer
+                .button_double_clicked(egui::PointerButton::Primary)
+                && let Some(pos) = input.pointer.interact_pos()
+                && screen.contains(pos)
+                && !occupied.iter().any(|r| r.contains(pos))
+            {
+                self.engine.insert_path_vertex_at(canvas_point(pos, screen));
+            }
             // Losing the release must not leave a movement gesture stuck to the pointer.
             if !input.pointer.primary_down() {
                 // Cancel either a move or resize, not just movement.
@@ -139,7 +150,10 @@ impl ShapeCanvas {
             && !occupied.iter().any(|r| r.contains(pos))
         {
             let point = canvas_point(pos, screen);
-            if self.engine.rotation_handle_at(point) {
+            // Path vertices and midpoint insertion handles do not use rectangular resize axes.
+            if self.engine.endpoint_handle_at(point) {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Move);
+            } else if self.engine.rotation_handle_at(point) {
                 // The formerly inactive top dot now shows a grab cursor while rotating.
                 ui.ctx()
                     .set_cursor_icon(if ui.input(|i| i.pointer.primary_down()) {
@@ -174,7 +188,7 @@ impl ShapeCanvas {
             // Render all three shape kinds through the existing cached drawing layer.
             self.texture = drawcraft_render::render_shapes(
                 self.engine.scene(),
-                // Draft now includes the shape kind, so its outline matches the chosen tool.
+                // Draft includes the shape kind and angle, preserving the arrow drag direction.
                 self.engine.preview(),
                 // Tell the renderer which shape needs its selection outline.
                 self.engine.selected(),

@@ -1,6 +1,13 @@
 //! Shared shape editing commands. No desktop or rendering dependency.
 
-use drawcraft_scene::{Point, Rect, Scene, Shape, ShapeKind, transform};
+use drawcraft_scene::{
+    Point, Rect, Scene, Shape, ShapeKind,
+    segment::{PathHandle, Segment, hit_handle},
+    transform,
+};
+// Isolate endpoint editing; area shape resizing remains unchanged.
+mod path_edit;
+use path_edit::VertexDrag;
 
 mod resize;
 // Keep rotation calculation separate from the existing move and resize code.
@@ -44,6 +51,8 @@ pub struct Engine {
     resizing: Option<ResizeDrag>,
     // An independent rotation gesture cannot compete with movement or resize.
     rotating: Option<RotationDrag>,
+    // Open paths edit a single real vertex at a time, separate from area resizing.
+    vertex: Option<VertexDrag>,
 }
 
 impl Engine {
@@ -57,10 +66,20 @@ impl Engine {
         self.revision
     }
 
-    /// The current preview kind and bounds, if a shape drag is underway.
-    pub fn preview(&self) -> Option<(ShapeKind, Rect)> {
-        // Include the draft kind so the renderer previews the selected tool.
-        self.drag.map(|drag| (drag.kind, drag.bounds()))
+    /// The preview includes the directed angle so open shapes face the drag direction.
+    pub fn preview(&self) -> Option<(ShapeKind, Rect, f64)> {
+        let drag = self.drag?;
+        if drag.kind.is_segment() {
+            let (bounds, angle) = Segment {
+                start: drag.start,
+                end: drag.end,
+            }
+            .geometry()?;
+            Some((drag.kind, bounds, angle))
+        } else {
+            // Preserve the original unrotated preview for the three area shapes.
+            Some((drag.kind, drag.bounds(), 0.))
+        }
     }
 
     /// A mouse press starts a transient gesture in canvas coordinates.
@@ -95,7 +114,18 @@ impl Engine {
         let drag = self.drag.take()?;
         self.revision = self.revision.wrapping_add(1);
         // Pass the recorded kind and existing normalized bounds to the shared scene constructor.
-        let rectangle = self.scene.add_shape(drag.kind, drag.bounds())?;
+        let rectangle = if drag.kind.is_segment() {
+            // Preserve endpoint order (including horizontal, vertical and reverse drags).
+            self.scene.add_segment(
+                drag.kind,
+                Segment {
+                    start: drag.start,
+                    end: drag.end,
+                },
+            )?
+        } else {
+            self.scene.add_shape(drag.kind, drag.bounds())?
+        };
         // The new object is immediately selected when the app returns to Select.
         self.selected = Some(rectangle.id);
         Some(rectangle)
@@ -132,7 +162,22 @@ impl Engine {
         {
             // Hit-test handles in the shape's local axes, even after rotation.
             let local = transform::rotate_point(point, original.bounds.center(), -original.angle);
-            if let Some(target) = transform::hit_resize_target(original.bounds, local) {
+            // Both vertices and midpoints can be grabbed; moving a midpoint inserts a new vertex.
+            if original.kind.is_segment() {
+                let points = self.scene.segment_points(original);
+                if let Some(handle) = hit_handle(&points, point) {
+                    // Capture the original path before either kind of drag. A real vertex
+                    // responds immediately; a midpoint waits for movement before inserting.
+                    self.vertex = Some(VertexDrag {
+                        original,
+                        points,
+                        target: handle,
+                        started: matches!(handle, PathHandle::Vertex(_)),
+                        anchor: point,
+                    });
+                    return;
+                }
+            } else if let Some(target) = transform::hit_resize_target(original.bounds, local) {
                 self.resizing = Some(ResizeDrag {
                     original,
                     target,
@@ -141,8 +186,10 @@ impl Engine {
                 return;
             }
             // The previously inactive circle now starts a center-pivot rotation gesture.
-            if transform::rotation_handle(original.bounds).distance(local)
-                <= transform::HANDLE_HIT_RADIUS
+            // The rotation circle remains only for closed area shapes.
+            if !original.kind.is_segment()
+                && transform::rotation_handle(original.bounds).distance(local)
+                    <= transform::HANDLE_HIT_RADIUS
             {
                 self.rotating = Some(RotationDrag::new(original, point));
                 return;
@@ -210,12 +257,55 @@ impl Engine {
                 .find(|r| Some(r.id) == self.selected)
                 .and_then(|r| {
                     // The cursor must follow the rotated handles, not the old unrotated bounds.
+                    // Segment endpoints have their own cursor; no invisible rectangular targets.
+                    if r.kind.is_segment() {
+                        return None;
+                    }
                     transform::hit_resize_target(
                         r.bounds,
                         transform::rotate_point(point, r.bounds.center(), -r.angle),
                     )
                 })
         })
+    }
+
+    /// Report whether an open path handle is hovered or a vertex is being dragged.
+    pub fn endpoint_handle_at(&self, point: Point) -> bool {
+        self.vertex.is_some()
+            || self
+                .scene
+                .shapes()
+                .iter()
+                .find(|r| Some(r.id) == self.selected)
+                .is_some_and(|r| {
+                    r.kind.is_segment()
+                        && hit_handle(&self.scene.segment_points(*r), point).is_some()
+                })
+    }
+
+    /// Double-clicking a midpoint creates a real vertex without moving either existing endpoint.
+    pub fn insert_path_vertex_at(&mut self, point: Point) -> bool {
+        let Some(shape) = self
+            .scene
+            .shapes()
+            .iter()
+            .find(|r| Some(r.id) == self.selected && r.kind.is_segment())
+            .copied()
+        else {
+            return false;
+        };
+        let mut points = self.scene.segment_points(shape);
+        let Some(PathHandle::Midpoint(index)) = hit_handle(&points, point) else {
+            return false;
+        };
+        let midpoint = points[index].midpoint(points[index + 1]);
+        points.insert(index + 1, midpoint);
+        if self.scene.set_polyline(shape.id, &points) {
+            self.revision = self.revision.wrapping_add(1);
+            true
+        } else {
+            false
+        }
     }
 
     /// Whether the rotation handle is hovered or currently being dragged.
@@ -227,6 +317,10 @@ impl Engine {
                 .iter()
                 .find(|r| Some(r.id) == self.selected)
                 .is_some_and(|r| {
+                    // Open shapes have no separate rotation handle.
+                    if r.kind.is_segment() {
+                        return false;
+                    }
                     let local = transform::rotate_point(point, r.bounds.center(), -r.angle);
                     transform::rotation_handle(r.bounds).distance(local)
                         <= transform::HANDLE_HIT_RADIUS
@@ -244,8 +338,16 @@ impl Engine {
 
     /// Dispatch pointer movement to the active editing gesture without mixing move and resize.
     pub fn update_selection_drag(&mut self, point: Point) {
-        // Rotation takes its own path before resize or ordinary movement.
-        if let Some(drag) = self.rotating {
+        // Vertex edits change the path; area shapes keep their existing dispatch.
+        if let Some(drag) = &mut self.vertex {
+            // The midpoint may return no path until the pointer has actually moved.
+            if point.is_finite()
+                && let Some(points) = drag.points(point)
+                && self.scene.set_polyline(drag.original.id, &points)
+            {
+                self.revision = self.revision.wrapping_add(1);
+            }
+        } else if let Some(drag) = self.rotating {
             if let Some(angle) = drag.angle(point)
                 && self.scene.set_shape_angle(drag.original.id, angle)
             {
@@ -268,6 +370,8 @@ impl Engine {
     pub fn finish_selection_drag(&mut self) {
         self.finish_move();
         self.resizing = None;
+        // End the vertex drag on release, preserving the selected ID.
+        self.vertex = None;
         // End rotation on the same pointer release as the other transforms.
         self.rotating = None;
     }
@@ -275,6 +379,12 @@ impl Engine {
     /// Restore the original bounds if the resize is canceled, just as with movement.
     pub fn cancel_selection_drag(&mut self) {
         self.cancel_move();
+        // Canceling vertex movement restores the original path, including all bends.
+        if let Some(drag) = self.vertex.take()
+            && self.scene.restore_polyline(drag.original, &drag.points)
+        {
+            self.revision = self.revision.wrapping_add(1);
+        }
         // Escape or lost focus restores the original angle as well as canceling geometry edits.
         if let Some(drag) = self.rotating.take()
             && self
@@ -305,8 +415,8 @@ mod tests {
         engine.begin_shape(ShapeKind::Rectangle, Point::new(100., 80.));
         engine.update_shape(Point::new(20., 30.));
         let bounds = Rect::new(20., 30., 100., 80.);
-        // The draft now carries the chosen shape kind as well as the original bounds.
-        assert_eq!(engine.preview(), Some((ShapeKind::Rectangle, bounds)));
+        // Include zero angle to preserve the original unrotated rectangle preview.
+        assert_eq!(engine.preview(), Some((ShapeKind::Rectangle, bounds, 0.)));
         assert!(engine.scene().shapes().is_empty());
         assert_eq!(engine.finish_shape().unwrap().bounds, bounds);
         assert_eq!(engine.scene().shapes().len(), 1);
@@ -517,7 +627,8 @@ mod added_shape_tests {
             let bounds = Rect::new(100., 100., 200., 200.);
             engine.begin_shape(kind, Point::new(200., 200.));
             engine.update_shape(Point::new(100., 100.));
-            assert_eq!(engine.preview(), Some((kind, bounds)));
+            // Area-shape drafts still begin unrotated after the new directed preview argument.
+            assert_eq!(engine.preview(), Some((kind, bounds, 0.)));
             let original = engine.finish_shape().unwrap();
             assert_eq!(original.kind, kind);
             assert_eq!(engine.selected(), Some(original.id));
