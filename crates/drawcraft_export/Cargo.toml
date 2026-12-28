@@ -1,0 +1,11 @@
+[package]
+name = "drawcraft_export"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[dependencies]
+image.workspace = true
+svg.workspace = true
+krilla.workspace = true

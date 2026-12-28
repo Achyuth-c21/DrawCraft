@@ -1,0 +1,38 @@
+[workspace]
+resolver = "3"
+members = [
+    "apps/drawcraft_app",
+    "apps/drawcraft_cli",
+    "crates/drawcraft_scene",
+    "crates/drawcraft_engine",
+    "crates/drawcraft_render",
+    "crates/drawcraft_storage",
+    "crates/drawcraft_export",
+    "crates/drawcraft_room",
+    "crates/drawcraft_math",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license-file = "LICENSE"
+publish = false
+
+[workspace.dependencies]
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "wgpu", "x11", "wayland"] }
+egui = "0.38"
+wgpu = "30.0"
+kurbo = "0.13"
+tiny-skia = "0.11"
+parley = "0.14"
+clap = { version = "4.6", features = ["derive"] }
+ratex-parser = "0.1.16"
+ratex-layout = "0.1.16"
+ratex-types = "0.1.16"
+ratex-render = { version = "0.1.16", features = ["embed-fonts"] }
+ratex-svg = { version = "0.1.16", features = ["embed-fonts"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+svg = "0.18"
+krilla = "0.8"

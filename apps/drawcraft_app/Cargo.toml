@@ -1,0 +1,15 @@
+[package]
+name = "drawcraft_app"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "drawcraft"
+path = "src/main.rs"
+
+[dependencies]
+eframe.workspace = true
+egui.workspace = true
+wgpu.workspace = true
