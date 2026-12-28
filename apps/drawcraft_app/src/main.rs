@@ -1,4 +1,4 @@
-//! Native DrawCraft UI preview. The scene and editing engine are intentionally not wired in yet.
+//! Native DrawCraft desktop UI with the first shared-engine rectangle drawing path.
 
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2,
@@ -6,6 +6,7 @@ use eframe::egui::{
 use std::sync::Arc;
 
 mod icons;
+mod rectangle_canvas;
 use icons::paint_icon;
 
 // Shared panel metrics in logical screen points, taken from the approved design.
@@ -124,10 +125,12 @@ impl Palette {
     }
 }
 
-/// Temporary UI-only state; persistent drawing data belongs in the engine and scene.
+/// Desktop UI state; drawing data belongs in the engine and scene.
 struct DrawCraft {
-    // Highlight the selected tool without creating or changing drawing objects.
+    // Selected toolbar tool; rectangle input is forwarded to the drawing engine.
     active: Icon,
+    // Drawing state lives in the shared engine; the adapter handles desktop presentation.
+    rectangle_canvas: rectangle_canvas::RectangleCanvas,
     // Preview the two visual settings directly in the blank canvas.
     dark: bool,
     grid: bool,
@@ -139,6 +142,7 @@ impl Default for DrawCraft {
     fn default() -> Self {
         Self {
             active: Icon::Select,
+            rectangle_canvas: rectangle_canvas::RectangleCanvas::default(),
             dark: false,
             grid: false,
             zoom: 100,
@@ -317,7 +321,7 @@ fn tool_dividers(panel: Rect, button_width: f32, scale: f32) -> impl Iterator<It
     })
 }
 
-// eframe provides the window and UI frame; all drawing here is presentation only.
+// eframe provides the window and UI frame; the engine owns editing logic.
 impl eframe::App for DrawCraft {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let colors = Palette::new(self.dark);
@@ -328,6 +332,22 @@ impl eframe::App for DrawCraft {
         let [title_rect, tools_rect, utility_rect] = toolbar_layout(screen);
         let scale = title_rect.height() / 60.0;
 
+        // The existing panels remain unchanged and are excluded from gesture starts.
+        let bottom_controls = Rect::from_min_size(
+            Pos2::new(screen.left() + MARGIN, screen.bottom() - MARGIN - 60.),
+            Vec2::new(194. + 12. + 129., 60.),
+        );
+        if self.rectangle_canvas.interact(
+            ui,
+            screen,
+            &[title_rect, tools_rect, utility_rect, bottom_controls],
+            self.active == Icon::Rectangle,
+        ) {
+            // Shape tools return to Select after a successful drawing gesture.
+            self.active = Icon::Select;
+        }
+        self.rectangle_canvas.paint(ui, screen, colors.text);
+
         let button_width = toolbar_button_width(screen.width());
         self.paint_title_panel(ui, title_rect, colors, scale);
         self.paint_tools_panel(ui, tools_rect, colors, button_width, scale);
@@ -337,7 +357,7 @@ impl eframe::App for DrawCraft {
 }
 
 impl DrawCraft {
-    /// Paint the blank preview canvas and optional visual grid.
+    /// Paint the canvas background and optional visual grid.
     fn paint_canvas(&self, ui: &egui::Ui, screen: Rect, colors: Palette) {
         // Fill the full viewport before drawing floating controls on top.
         ui.painter().rect_filled(screen, 0, colors.canvas);
@@ -578,7 +598,7 @@ fn configure_fonts(ctx: &egui::Context) {
 
 /// Launch the native preview using the approved logo and wgpu presentation backend.
 fn main() -> eframe::Result<()> {
-    // Front-end mockup only: no drawing, file, export, or networking engine.
+    // Rectangle drawing is wired; file, export, and networking remain deferred.
     let icon = eframe::icon_data::from_png_bytes(include_bytes!(
         "../../../assets/logo/png/app_icon_256.png"
     ))
@@ -594,7 +614,7 @@ fn main() -> eframe::Result<()> {
     if let Some(icon) = icon {
         viewport = viewport.with_icon(icon);
     }
-    // The desktop shell handles presentation; canvas rendering is a later milestone.
+    // The desktop shell presents the CPU-rendered canvas and floating controls.
     let options = eframe::NativeOptions {
         viewport,
         renderer: eframe::Renderer::Wgpu,

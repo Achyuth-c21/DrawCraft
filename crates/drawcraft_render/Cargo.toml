@@ -8,3 +8,4 @@ publish.workspace = true
 [dependencies]
 tiny-skia.workspace = true
 parley.workspace = true
+drawcraft_scene = { path = "../drawcraft_scene" }
