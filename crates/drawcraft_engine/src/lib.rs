@@ -87,6 +87,26 @@ impl Engine {
         }
     }
 
+    /// Create text through the shared scene, using measured bounds from the text layout engine.
+    pub fn add_text(&mut self, text: String, bounds: Rect) -> Option<Shape> {
+        self.cancel_selection_drag();
+        let shape = self.scene.add_text(text, bounds)?;
+        self.selected = Some(shape.id);
+        self.revision = self.revision.wrapping_add(1);
+        Some(shape)
+    }
+
+    /// Edit text in place, retaining its scene ID and existing transform.
+    pub fn edit_text(&mut self, id: u64, text: String, bounds: Rect) -> bool {
+        self.cancel_selection_drag();
+        if !self.scene.set_text(id, text, bounds) {
+            return false;
+        }
+        self.selected = self.scene.text(id).map(|_| id);
+        self.revision = self.revision.wrapping_add(1);
+        true
+    }
+
     /// Borrow the live freehand stroke for preview without cloning the samples.
     pub fn pen_preview(&self) -> Option<&[Point]> {
         self.pen.as_ref().map(PenDraft::points)
@@ -699,5 +719,49 @@ mod added_shape_tests {
             engine.cancel_selection_drag();
             assert_eq!(engine.scene().shapes(), &[rotated]);
         }
+    }
+}
+
+#[cfg(test)]
+mod text_tests {
+    use super::*;
+
+    /// Text retains its Unicode content and stable ID while using shared move, resize and rotation.
+    #[test]
+    fn text_creation_edit_and_transforms() {
+        let mut engine = Engine::default();
+        let original = engine
+            .add_text("Hello తెలుగు".into(), Rect::new(100., 100., 200., 140.))
+            .unwrap();
+        assert_eq!(engine.scene().text(original.id), Some("Hello తెలుగు"));
+        assert_eq!(engine.selected(), Some(original.id));
+        engine.begin_selection(original.bounds.center());
+        engine.update_selection_drag(Point::new(200., 170.));
+        engine.finish_selection_drag();
+        let moved = engine.scene().shapes()[0];
+        assert_eq!(moved.bounds, Rect::new(150., 150., 250., 190.));
+        let handle = transform::corner_handle(moved.bounds, transform::Corner::BottomRight);
+        engine.begin_selection(handle);
+        engine.update_selection_drag(Point::new(handle.x + 50., handle.y + 20.));
+        engine.finish_selection_drag();
+        let resized = engine.scene().shapes()[0];
+        assert_eq!(resized.bounds, Rect::new(150., 150., 300., 210.));
+        let handle = transform::rotation_handle(resized.bounds);
+        engine.begin_selection(handle);
+        engine.update_selection_drag(transform::rotate_point(
+            handle,
+            resized.bounds.center(),
+            std::f64::consts::FRAC_PI_2,
+        ));
+        engine.finish_selection_drag();
+        let rotated = engine.scene().shapes()[0];
+        assert!((rotated.angle - std::f64::consts::FRAC_PI_2).abs() < 1e-9);
+        assert!(engine.edit_text(original.id, "Edited".into(), rotated.bounds));
+        assert_eq!(engine.scene().text(original.id), Some("Edited"));
+        assert_eq!(engine.scene().shapes()[0], rotated);
+        // Finishing an empty edit removes the now empty object rather than leaving an invisible hit box.
+        assert!(engine.edit_text(original.id, String::new(), rotated.bounds));
+        assert!(engine.scene().shapes().is_empty());
+        assert_eq!(engine.selected(), None);
     }
 }

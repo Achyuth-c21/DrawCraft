@@ -3,6 +3,9 @@
 use drawcraft_scene::{Point, Rect, Scene, Shape, ShapeKind, transform};
 // Render freehand samples with smooth round caps and joins.
 mod pen_render;
+// Shape Unicode text with Parley and fill its glyph outlines with Skrifa.
+mod text_render;
+pub use text_render::{TEXT_SIZE, text_size};
 // Draw line/arrow paths and their two endpoint handles in a focused module.
 mod segment_render;
 use tiny_skia::{Paint, PathBuilder, Pixmap, Stroke, Transform};
@@ -12,6 +15,8 @@ use tiny_skia::{Paint, PathBuilder, Pixmap, Stroke, Transform};
 pub enum Preview<'a> {
     Shape(ShapeKind, Rect, f64),
     Pen(&'a [Point]),
+    // When editing saved text, temporarily omit it so the native input editor can replace it visually.
+    HideText(u64),
 }
 
 /// Preserve the original shape rendering entry point for existing callers and tests.
@@ -78,10 +83,19 @@ pub fn render_scene(
                 angle,
             }),
             // The transient pen path is drawn after saved objects below.
-            Preview::Pen(_) => None,
+            Preview::Pen(_) | Preview::HideText(_) => None,
         }))
     {
         let bounds = shape.bounds;
+        // Text uses shared layout and outlined glyphs, keeping its stacking order and transform.
+        if shape.kind == ShapeKind::Text {
+            if !matches!(preview, Some(Preview::HideText(id)) if id == shape.id)
+                && let Some(text) = scene.text(shape.id)
+            {
+                text_render::paint(&mut pixmap, text, shape, &paint, pixels_per_point);
+            }
+            continue;
+        }
         // Pen samples are already transformed by the scene; keep the same canvas layer order.
         if shape.kind == ShapeKind::Pen {
             pen_render::paint(
@@ -187,7 +201,7 @@ fn shape_path(kind: ShapeKind, rect: tiny_skia::Rect) -> Option<tiny_skia::Path>
         // The circle uses the same width and height controls as the other shapes.
         ShapeKind::Circle => PathBuilder::from_oval(rect),
         // Open paths are handled by the segment renderer before this area-only helper.
-        ShapeKind::Line | ShapeKind::Arrow | ShapeKind::Pen => None,
+        ShapeKind::Line | ShapeKind::Arrow | ShapeKind::Pen | ShapeKind::Text => None,
         ShapeKind::Triangle => {
             let mut path = PathBuilder::new();
             path.move_to((rect.left() + rect.right()) / 2., rect.top());

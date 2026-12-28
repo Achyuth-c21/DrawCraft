@@ -8,6 +8,8 @@ use std::sync::Arc;
 mod icons;
 // Renamed the rectangle-only adapter to reflect its shared shape behavior.
 mod shape_canvas;
+// Native text input is isolated from existing toolbar and transform gestures.
+mod text_editor;
 // Reuse the approved shape picker without changing toolbar dimensions.
 mod shape_picker;
 use icons::paint_icon;
@@ -368,7 +370,16 @@ impl eframe::App for DrawCraft {
             // When the popup is closed, an empty rectangle blocks no canvas input.
             popup.unwrap_or(Rect::NOTHING),
         ];
-        if self
+        // Text clicks and keyboard editing take priority over drawing or selecting beneath them.
+        if self.shape_canvas.interact_text(
+            ui,
+            screen,
+            &occupied,
+            self.active == Icon::Text,
+            self.active == Icon::Select,
+        ) {
+            self.active = Icon::Select;
+        } else if self
             .shape_canvas
             // Map all three shape tools to the same canvas gesture handler.
             .interact(
@@ -401,6 +412,8 @@ impl eframe::App for DrawCraft {
             );
         }
         self.shape_canvas.paint(ui, screen, colors.text);
+        // Overlay native text editing on the canvas before painting the unchanged floating panels.
+        self.shape_canvas.paint_text_editor(ui, screen, colors.text);
 
         // Reuse the width calculated for popup hit testing above.
         self.paint_title_panel(ui, title_rect, colors, scale);

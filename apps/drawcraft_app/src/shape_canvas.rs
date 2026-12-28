@@ -1,6 +1,7 @@
 //! Desktop adapter for shape gestures and CPU-rendered scene presentation.
 //! Renamed from rectangle_canvas because all three shapes share this adapter.
 
+use super::text_editor::{EditAction, TextEditor};
 use drawcraft_engine::Engine;
 use drawcraft_scene::{Point, ShapeKind};
 use eframe::egui::{self, Color32, Pos2, Rect};
@@ -12,6 +13,8 @@ struct RasterKey {
     size: [u32; 2],
     density: u32,
     color: Color32,
+    // Rebuild once when saved text is temporarily hidden for native editing.
+    hidden_text: Option<u64>,
 }
 
 /// Owns the shared engine and the desktop-only GPU texture for the canvas.
@@ -20,9 +23,93 @@ pub(super) struct ShapeCanvas {
     engine: Engine,
     texture: Option<egui::TextureHandle>,
     key: Option<RasterKey>,
+    // The editor holds only a draft; saved text remains in the shared scene.
+    text_editor: Option<TextEditor>,
 }
 
 impl ShapeCanvas {
+    /// Route a Text-tool click or a double-click on existing text before normal canvas gestures.
+    pub(super) fn interact_text(
+        &mut self,
+        ui: &egui::Ui,
+        screen: Rect,
+        occupied: &[Rect],
+        text_enabled: bool,
+        select_enabled: bool,
+    ) -> bool {
+        if self.text_editor.is_some() {
+            return true;
+        }
+        // A single Text click creates text; Select only opens an existing text object on double-click.
+        let click = ui.input(|input| {
+            if (text_enabled && input.pointer.button_clicked(egui::PointerButton::Primary))
+                || (select_enabled
+                    && input
+                        .pointer
+                        .button_double_clicked(egui::PointerButton::Primary))
+            {
+                input.pointer.interact_pos()
+            } else {
+                None
+            }
+        });
+        let Some(pos) = click else {
+            return false;
+        };
+        if !screen.contains(pos) || occupied.iter().any(|rect| rect.contains(pos)) {
+            return false;
+        }
+        let point = canvas_point(pos, screen);
+        if let Some(shape) = self
+            .engine
+            .scene()
+            .shape_at(point)
+            .filter(|s| s.kind == ShapeKind::Text)
+            && let Some(content) = self.engine.scene().text(shape.id)
+        {
+            self.text_editor = Some(TextEditor::existing(shape, content));
+        } else if text_enabled {
+            self.text_editor = Some(TextEditor::new(point));
+        } else {
+            return false;
+        }
+        // Cancel any prior selection/drawing gesture and let native keyboard input take over.
+        self.engine.cancel_shape();
+        self.engine.clear_selection();
+        true
+    }
+
+    /// Paint or finish the text editor. Outside clicks never create a second drawing beneath it.
+    pub(super) fn paint_text_editor(&mut self, ui: &mut egui::Ui, screen: Rect, color: Color32) {
+        let Some(editor) = &mut self.text_editor else {
+            return;
+        };
+        match editor.action(ui, screen) {
+            EditAction::Continue => editor.paint(ui, screen, color),
+            action => {
+                if let Some(editor) = self.text_editor.take()
+                    && matches!(
+                        action,
+                        EditAction::Commit
+                            | EditAction::CommitAndDeselect
+                            | EditAction::Transform(_)
+                    )
+                {
+                    editor.commit(&mut self.engine);
+                    // The requested outside click dismisses the box, while Ctrl+Enter keeps it selected.
+                    if matches!(action, EditAction::CommitAndDeselect) {
+                        self.engine.clear_selection();
+                    } else if let EditAction::Transform(point) = action {
+                        // The press was on a real transform handle; future drag events use the unchanged engine.
+                        self.engine.begin_selection(point);
+                    }
+                }
+                // Invalidate the hidden-text cache and show the saved result on the next frame.
+                ui.ctx().request_repaint();
+            }
+        }
+    }
+
     /// Forward canvas-origin gestures; return true when a one-shot tool should return to Select.
     pub(super) fn interact(
         &mut self,
@@ -199,6 +286,8 @@ impl ShapeCanvas {
             size,
             density: density.to_bits(),
             color,
+            // The original remains in the scene but is omitted from the texture during editing.
+            hidden_text: self.text_editor.as_ref().and_then(TextEditor::hidden_id),
         };
         // Re-render only if the scene revision (including selection), viewport size,
         // display density, or theme color changed; otherwise reuse the previous texture.
@@ -206,9 +295,16 @@ impl ShapeCanvas {
             // Render all three shape kinds through the existing cached drawing layer.
             // Cache only committed ink and ordinary shape drafts; the pen overlay below
             // avoids clearing, rasterizing and uploading the whole canvas per pointer sample.
-            self.texture = drawcraft_render::render_shapes(
+            self.texture = drawcraft_render::render_scene(
                 self.engine.scene(),
-                self.engine.preview(),
+                // Hide only the text currently being edited; all other cached objects stay visible.
+                key.hidden_text
+                    .map(drawcraft_render::Preview::HideText)
+                    .or_else(|| {
+                        self.engine.preview().map(|(kind, bounds, angle)| {
+                            drawcraft_render::Preview::Shape(kind, bounds, angle)
+                        })
+                    }),
                 // Tell the renderer which shape needs its selection outline.
                 self.engine.selected(),
                 size[0],
@@ -334,5 +430,96 @@ mod tests {
         assert_eq!(canvas.engine.scene().shapes().len(), 2);
         // A release from a press on a toolbar or no active draft must not exit Pen.
         assert!(!canvas.finish_pointer_gesture(ShapeKind::Pen));
+    }
+
+    /// Exercise real egui pointer and text events through the desktop canvas and editor.
+    #[test]
+    fn text_click_type_and_commit_via_ui_events() {
+        let ctx = egui::Context::default();
+        let mut canvas = ShapeCanvas::default();
+        let mut text_enabled = true;
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(800., 600.));
+        let mut frame = |events: Vec<egui::Event>| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    focused: true,
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    // Reproduce the same order as the actual desktop canvas: input, drawing, text overlay.
+                    if canvas.interact_text(ui, screen, &[], text_enabled, !text_enabled) {
+                        text_enabled = false;
+                    } else {
+                        // Match the real app: Select can regain the saved object's handles.
+                        canvas.interact_selection(ui, screen, &[], !text_enabled);
+                    }
+                    canvas.paint(ui, screen, Color32::BLACK);
+                    canvas.paint_text_editor(ui, screen, Color32::BLACK);
+                },
+            );
+            // A headless test has no GPU surface; explicitly discard texture updates.
+            // Confirm a real stroke rectangle is emitted while the text editor is visible.
+            let outlines = output.shapes.iter().filter(|shape| matches!(&shape.shape, egui::Shape::Rect(rect) if rect.stroke.width == 1. && rect.stroke.color == Color32::BLACK)).count();
+            let rotation = output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Circle(dot) if dot.stroke.width == 1. && dot.stroke.color == Color32::BLACK));
+            let outline = outlines >= 5 && rotation;
+            output.textures_delta.clear();
+            (
+                canvas.text_editor.is_some(),
+                ctx.memory(|m| m.focused()),
+                outline,
+            )
+        };
+        let point = Pos2::new(100., 100.);
+        let click = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        assert!(!frame(vec![egui::Event::PointerMoved(point), click(point, true)]).0);
+        let (open, _, outlined) = frame(vec![click(point, false)]);
+        assert!(
+            open && outlined,
+            "selection box, four corners and rotation handle should appear immediately when editing starts"
+        );
+        // A typing event immediately after creation must be captured even if the opening click cleared focus.
+        let (open, focus, outlined) = frame(vec![egui::Event::Text("Hello DrawCraft".into())]);
+        assert!(open && focus.is_some() && outlined);
+        let outside = Pos2::new(400., 400.);
+        frame(vec![
+            egui::Event::PointerMoved(outside),
+            click(outside, true),
+        ]);
+        frame(vec![click(outside, false)]);
+        assert_eq!(
+            canvas.engine.scene().shapes().len(),
+            1,
+            "clicking and typing should commit one text object"
+        );
+        let shape = canvas.engine.scene().shapes()[0];
+        assert_eq!(
+            canvas.engine.scene().text(shape.id),
+            Some("Hello DrawCraft")
+        );
+        // Clicking outside finishes the text and deselects. Selecting it again shows its normal box.
+        assert_eq!(canvas.engine.selected(), None);
+        canvas.engine.begin_selection(shape.bounds.center());
+        canvas.engine.finish_selection_drag();
+        assert_eq!(canvas.engine.selected(), Some(shape.id));
+        let image = drawcraft_render::render_shapes(
+            canvas.engine.scene(),
+            None,
+            canvas.engine.selected(),
+            800,
+            600,
+            1.,
+            [32, 33, 36, 255],
+        )
+        .unwrap();
+        let border_x = (shape.bounds.x0 - drawcraft_scene::transform::SELECTION_PADDING) as u32;
+        let border_y = shape.bounds.center().y as u32;
+        assert!(image.pixel(border_x, border_y).unwrap().alpha() > 0);
     }
 }

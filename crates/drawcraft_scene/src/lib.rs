@@ -23,6 +23,8 @@ pub enum ShapeKind {
     Arrow,
     // Freehand strokes retain sampled points and use the existing area transform handles.
     Pen,
+    // Text remains editable content, but shares the same object bounds and angle.
+    Text,
 }
 
 impl ShapeKind {
@@ -53,6 +55,8 @@ pub struct Scene {
     bends: HashMap<u64, Vec<kurbo::Vec2>>,
     // Freehand samples share the scene ID and stacking order, but scale with their bounds.
     pen_strokes: HashMap<u64, PenStroke>,
+    // Store UTF-8 content by scene ID, independent of its measured drawing bounds.
+    texts: HashMap<u64, String>,
     next_id: u64,
 }
 
@@ -72,7 +76,7 @@ impl Shape {
         let x = (p.x - self.bounds.x0) / self.bounds.width();
         let y = (p.y - self.bounds.y0) / self.bounds.height();
         match self.kind {
-            ShapeKind::Rectangle => true,
+            ShapeKind::Rectangle | ShapeKind::Text => true,
             // Apex at the top center; the allowed width grows linearly toward the base.
             ShapeKind::Triangle => (x - 0.5).abs() <= y * 0.5,
             // The circle tool uses the original free-width/height resize behavior.
@@ -122,6 +126,49 @@ impl Scene {
                 }
             })
             .copied()
+    }
+
+    /// Return the editable text associated with a scene object.
+    pub fn text(&self, id: u64) -> Option<&str> {
+        self.texts.get(&id).map(String::as_str)
+    }
+
+    /// Add a measured, nonempty text object to the shared scene order.
+    pub fn add_text(&mut self, text: String, bounds: Rect) -> Option<Shape> {
+        if text.trim().is_empty() {
+            return None;
+        }
+        let shape = self.add_geometry(ShapeKind::Text, bounds, 0.)?;
+        self.texts.insert(shape.id, text);
+        Some(shape)
+    }
+
+    /// Update text and its measured bounds while preserving its identifier and angle.
+    pub fn set_text(&mut self, id: u64, text: String, bounds: Rect) -> bool {
+        let Some(shape) = self
+            .shapes
+            .iter_mut()
+            .find(|s| s.id == id && s.kind == ShapeKind::Text)
+        else {
+            return false;
+        };
+        // An empty edit removes the text object rather than leaving an invisible hit area.
+        if text.trim().is_empty() {
+            self.shapes.retain(|s| s.id != id);
+            self.texts.remove(&id);
+            return true;
+        }
+        if !bounds.is_finite() || bounds.width() <= 0. || bounds.height() <= 0. {
+            return false;
+        }
+        if shape.bounds == bounds && self.texts.get(&id).map(String::as_str) == Some(text.as_str())
+        {
+            return false;
+        }
+        // The existing position/angle and layer order remain intact; only text and measured size change.
+        shape.bounds = bounds;
+        self.texts.insert(id, text);
+        true
     }
 
     /// Add a freehand stroke as one object in the existing layer order.
@@ -260,8 +307,8 @@ impl Scene {
     /// Store a valid shape; reject non-finite or zero-area geometry.
     pub fn add_shape(&mut self, kind: ShapeKind, bounds: Rect) -> Option<Shape> {
         // Keep area shape creation unchanged; directed tools must provide both endpoints.
-        if kind.is_segment() || kind == ShapeKind::Pen {
-            // Pen must provide its captured samples, not only rectangular bounds.
+        if kind.is_segment() || matches!(kind, ShapeKind::Pen | ShapeKind::Text) {
+            // Pen and Text must provide content, not just rectangular bounds.
             return None;
         }
         self.add_geometry(kind, bounds, 0.)
