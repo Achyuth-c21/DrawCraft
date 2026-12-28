@@ -13,6 +13,8 @@ pub(super) struct ResizeDrag {
     // The target replaces a corner-only field so edges can resize a single axis.
     pub(super) target: ResizeTarget,
     pub(super) anchor: Point,
+    // Standalone text restores its original wrapping policy if the drag is canceled.
+    pub(super) original_text_wrap: Option<bool>,
 }
 
 impl ResizeDrag {
@@ -31,6 +33,42 @@ impl ResizeDrag {
             self.original.angle,
         );
         local_bounds + (desired_center - local_bounds.center())
+    }
+
+    /// Text resizing changes only paragraph width. Height follows the measured content.
+    /// Keep the opposite horizontal edge and original top edge fixed in rotated local space.
+    pub(super) fn text_bounds(
+        self,
+        point: Point,
+        text: &str,
+        measure: drawcraft_scene::table::MeasureText,
+    ) -> Option<Rect> {
+        use drawcraft_scene::transform::{Corner, rotate_point};
+        let original = self.original.bounds;
+        let center = original.center();
+        let delta = rotate_point(point, center, -self.original.angle)
+            - rotate_point(self.anchor, center, -self.original.angle);
+        let left = match self.target {
+            ResizeTarget::Corner(Corner::TopLeft | Corner::BottomLeft)
+            | ResizeTarget::Edge(Edge::Left) => true,
+            ResizeTarget::Corner(Corner::TopRight | Corner::BottomRight)
+            | ResizeTarget::Edge(Edge::Right) => false,
+            ResizeTarget::Edge(Edge::Top | Edge::Bottom) => return None,
+        };
+        let width = (original.width() + if left { -delta.x } else { delta.x }).max(16.);
+        // A return to the original width restores the press-time geometry.
+        if (width - original.width()).abs() < 1e-6 {
+            return Some(original);
+        }
+        let (_, height) = measure(text, Some(width));
+        let x = if left {
+            original.x1 - width
+        } else {
+            original.x0
+        };
+        let local = Rect::from_origin_size(Point::new(x, original.y0), (width, height.max(2.)));
+        let target_center = rotate_point(local.center(), center, self.original.angle);
+        Some(local + (target_center - local.center()))
     }
 
     /// Existing edge and corner resize calculations operate in unrotated local axes.

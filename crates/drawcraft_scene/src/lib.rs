@@ -17,7 +17,7 @@ mod validation;
 pub use image::ImageAsset;
 use pen::PenStroke;
 use segment::Segment;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use table::Table;
 
 /// Shape geometry determines the outline and interior hit test, not the transform math.
@@ -70,6 +70,9 @@ pub struct Scene {
     pen_strokes: HashMap<u64, PenStroke>,
     // Store UTF-8 content by scene ID, independent of its measured drawing bounds.
     texts: HashMap<u64, String>,
+    // A manually resized text box retains its width on future edits. Older native files default to auto width.
+    #[serde(default)]
+    wrapped_text: HashSet<u64>,
     // Store each image once under its scene ID; bounds changes do not duplicate pixel data.
     images: HashMap<u64, ImageAsset>,
     // Table data shares the scene ID and stacking order.
@@ -120,6 +123,7 @@ impl Scene {
         self.bends.remove(&id);
         self.pen_strokes.remove(&id);
         self.texts.remove(&id);
+        self.wrapped_text.remove(&id);
         self.images.remove(&id);
         self.tables.remove(&id);
         true
@@ -247,6 +251,23 @@ impl Scene {
         Some(shape)
     }
 
+    /// A text box uses a chosen wrapping width after its first manual horizontal resize.
+    pub fn text_wraps(&self, id: u64) -> bool {
+        self.wrapped_text.contains(&id)
+    }
+
+    /// Set or restore the standalone text width policy without affecting tables.
+    pub fn set_text_wrap(&mut self, id: u64, wrapped: bool) -> bool {
+        if !self.texts.contains_key(&id) {
+            return false;
+        }
+        if wrapped {
+            self.wrapped_text.insert(id)
+        } else {
+            self.wrapped_text.remove(&id)
+        }
+    }
+
     /// Update text and its measured bounds while preserving its identifier and angle.
     pub fn set_text(&mut self, id: u64, text: String, bounds: Rect) -> bool {
         let Some(shape) = self
@@ -260,6 +281,7 @@ impl Scene {
         if text.trim().is_empty() {
             self.shapes.retain(|s| s.id != id);
             self.texts.remove(&id);
+            self.wrapped_text.remove(&id);
             return true;
         }
         if !bounds.is_finite() || bounds.width() <= 0. || bounds.height() <= 0. {

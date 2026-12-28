@@ -17,6 +17,14 @@ pub const TEXT_SIZE: f32 = 20.;
 struct TextLayout {
     fonts: FontContext,
     context: LayoutContext<()>,
+    // A standalone paragraph keeps shaped glyphs across successive resize widths.
+    reflow: Option<CachedReflow>,
+}
+/// Reuse a shaped standalone paragraph while its width changes.
+struct CachedReflow {
+    text: String,
+    layout: Layout<()>,
+    width: Option<f32>,
 }
 impl TextLayout {
     /// Initialize the reusable font database and scratch layout resources.
@@ -32,23 +40,55 @@ impl TextLayout {
         Self {
             fonts,
             context: LayoutContext::new(),
+            reflow: None,
         }
     }
 
-    /// Layout at a stable base size; the object's bounds later scale the glyphs like other shapes.
-    fn layout(&mut self, text: &str, wrap: Option<f64>) -> Layout<()> {
+    /// Shape once with the same font and emergency wrapping policy.
+    fn shape(&mut self, text: &str, wrap: bool) -> Layout<()> {
         let mut builder = self.context.ranged_builder(&mut self.fonts, text, 1., true);
         builder.push_default(StyleProperty::FontFamily(parley::FontFamily::Source(
             Cow::Borrowed("Inter, sans-serif"),
         )));
         builder.push_default(StyleProperty::FontSize(TEXT_SIZE));
-        // Use emergency line breaks for long unbroken words when a table column is constrained.
-        if wrap.is_some() {
+        if wrap {
             builder.push_default(StyleProperty::OverflowWrap(parley::OverflowWrap::Anywhere));
         }
-        let mut layout = builder.build(text);
+        builder.build(text)
+    }
+
+    /// Tables retain their existing independent layout path.
+    fn layout(&mut self, text: &str, wrap: Option<f64>) -> Layout<()> {
+        let mut layout = self.shape(text, wrap.is_some());
         layout.break_all_lines(wrap.map(|w| w.max(1.) as f32));
         layout
+    }
+
+    /// Only line breaking changes during standalone resize, not font discovery or shaping.
+    fn reflow(&mut self, text: &str, wrap: Option<f64>) -> &Layout<()> {
+        let width = wrap.map(|w| w.max(1.) as f32);
+        if !self
+            .reflow
+            .as_ref()
+            .is_some_and(|c| c.text == text && c.width.is_some() == width.is_some())
+        {
+            let mut layout = self.shape(text, width.is_some());
+            layout.break_all_lines(width);
+            self.reflow = Some(CachedReflow {
+                text: text.to_owned(),
+                layout,
+                width,
+            });
+        }
+        let cached = self
+            .reflow
+            .as_mut()
+            .expect("paragraph was just initialized");
+        if cached.width != width {
+            cached.layout.break_all_lines(width);
+            cached.width = width;
+        }
+        &cached.layout
     }
 }
 
@@ -70,6 +110,47 @@ pub fn measure_text(text: &str, wrap: Option<f64>) -> (f64, f64) {
             f64::from(layout.width().max(2.)),
             f64::from(layout.height().max(TEXT_SIZE)),
         )
+    })
+}
+
+/// Measure standalone text through the cached shaped paragraph.
+pub fn measure_reflow_text(text: &str, wrap: Option<f64>) -> (f64, f64) {
+    LAYOUT.with(|ctx| {
+        let mut ctx = ctx.borrow_mut();
+        let layout = ctx.reflow(text, wrap);
+        (
+            f64::from(layout.width().max(2.)),
+            f64::from(layout.height().max(TEXT_SIZE)),
+        )
+    })
+}
+
+/// The desktop paints these exact Parley line breaks using its cached GPU font atlas.
+pub struct ReflowLine {
+    pub range: std::ops::Range<usize>,
+    pub baseline: f32,
+    pub left: f32,
+    pub top: f32,
+    pub bottom: f32,
+}
+
+/// Read actual line ranges and baselines without reconstructing the paragraph.
+pub fn text_reflow_lines(text: &str, width: f64) -> Vec<ReflowLine> {
+    LAYOUT.with(|ctx| {
+        let mut ctx = ctx.borrow_mut();
+        ctx.reflow(text, Some(width))
+            .lines()
+            .map(|line| {
+                let m = line.metrics();
+                ReflowLine {
+                    range: line.text_range(),
+                    baseline: m.baseline,
+                    left: m.offset,
+                    top: m.block_min_coord,
+                    bottom: m.block_max_coord,
+                }
+            })
+            .collect()
     })
 }
 
@@ -110,18 +191,35 @@ impl OutlinePen for GlyphPen<'_> {
     }
 }
 
-/// Shape text once, then fill the outlined glyphs using the same scale and angle as the object.
+/// Render a standalone text box. Constrained boxes reflow at their fixed width without glyph scaling.
 pub(super) fn paint(
     pixmap: &mut Pixmap,
     text: &str,
     shape: Shape,
     paint: &Paint<'_>,
     density: f32,
+    wrapped: bool,
 ) {
-    paint_with_clip(pixmap, text, shape, paint, density, None, None);
+    if wrapped {
+        paint_layout(
+            pixmap,
+            text,
+            shape,
+            paint,
+            density,
+            PaintLayout {
+                mask: None,
+                wrap: Some(shape.bounds.width()),
+                fit: false,
+            },
+        );
+    } else {
+        // Keep the natural-size behavior of files created before width constraints existed.
+        paint_with_clip(pixmap, text, shape, paint, density, None, None);
+    }
 }
 
-/// Draw fixed-size cell text, optionally clipping ink to the rotated cell.
+/// Draw cell text through the unchanged table layout and clipping path.
 pub(super) fn paint_with_clip(
     pixmap: &mut Pixmap,
     text: &str,
@@ -131,8 +229,46 @@ pub(super) fn paint_with_clip(
     mask: Option<&Mask>,
     wrap: Option<f64>,
 ) {
+    paint_layout(
+        pixmap,
+        text,
+        shape,
+        paint,
+        density,
+        PaintLayout {
+            mask,
+            wrap,
+            fit: true,
+        },
+    );
+}
+
+/// Layout options distinguish the existing table fitting path from a fixed-width paragraph.
+struct PaintLayout<'a> {
+    mask: Option<&'a Mask>,
+    wrap: Option<f64>,
+    fit: bool,
+}
+
+/// Fit natural glyphs only when requested; wrapping uses a fixed font and a real line width.
+fn paint_layout(
+    pixmap: &mut Pixmap,
+    text: &str,
+    shape: Shape,
+    paint: &Paint<'_>,
+    density: f32,
+    options: PaintLayout<'_>,
+) {
+    let PaintLayout { mask, wrap, fit } = options;
     LAYOUT.with(|ctx| {
-        let layout = ctx.borrow_mut().layout(text, wrap);
+        let mut ctx = ctx.borrow_mut();
+        let owned;
+        let layout = if fit {
+            owned = ctx.layout(text, wrap);
+            &owned
+        } else {
+            ctx.reflow(text, wrap)
+        };
         let width = layout.width().max(2.);
         let height = layout.height().max(TEXT_SIZE);
         let mut path = PathBuilder::new();
@@ -166,18 +302,23 @@ pub(super) fn paint_with_clip(
         if let Some(path) = path.finish() {
             let bounds = shape.bounds;
             let center = bounds.center();
-            // Fit natural text to the current bounds, rotate around the center, then scale for DPI.
-            let transform = Transform::from_scale(
-                bounds.width() as f32 / width,
-                bounds.height() as f32 / height,
-            )
-            .post_translate(bounds.x0 as f32, bounds.y0 as f32)
-            .post_concat(Transform::from_rotate_at(
-                shape.angle.to_degrees() as f32,
-                center.x as f32,
-                center.y as f32,
-            ))
-            .post_scale(density, density);
+            // A wrapped paragraph preserves actual glyph sizes, unlike the former stretched text.
+            let (sx, sy) = if fit {
+                (
+                    bounds.width() as f32 / width,
+                    bounds.height() as f32 / height,
+                )
+            } else {
+                (1., 1.)
+            };
+            let transform = Transform::from_scale(sx, sy)
+                .post_translate(bounds.x0 as f32, bounds.y0 as f32)
+                .post_concat(Transform::from_rotate_at(
+                    shape.angle.to_degrees() as f32,
+                    center.x as f32,
+                    center.y as f32,
+                ))
+                .post_scale(density, density);
             pixmap.fill_path(&path, paint, FillRule::Winding, transform, mask);
         }
     });
@@ -188,6 +329,65 @@ mod tests {
     use super::*;
     use crate::{Preview, render_scene};
     use drawcraft_scene::{Rect, Scene};
+
+    /// Rebreaking cached shaped text exactly matches independently shaped reference layouts.
+    #[test]
+    fn cached_reflow_matches_reference() {
+        use std::time::Instant;
+        let text = "DrawCraft wraps long text, including Unicode αβ and explicitly broken lines.\n"
+            .repeat(40);
+        let widths: Vec<_> = (0..50).map(|i| Some(100. + i as f64 * 9.)).collect();
+        let start = Instant::now();
+        let reference: Vec<_> = widths.iter().map(|w| measure_text(&text, *w)).collect();
+        let fresh = start.elapsed();
+        let start = Instant::now();
+        let cached: Vec<_> = widths
+            .iter()
+            .map(|w| measure_reflow_text(&text, *w))
+            .collect();
+        let reused = start.elapsed();
+        assert_eq!(reference, cached);
+        for width in [200., 350., 120., 500.] {
+            let lines = text_reflow_lines(&text, width);
+            assert!(!lines.is_empty());
+            assert!(lines.iter().all(|l| text.get(l.range.clone()).is_some()));
+            assert_eq!(
+                measure_reflow_text(&text, Some(width)),
+                measure_text(&text, Some(width))
+            );
+        }
+        eprintln!("50 widths: fresh shaping {fresh:?}; cached reflow {reused:?}");
+    }
+
+    /// Confirm a narrow standalone text box draws real additional lines, not squashed glyphs.
+    #[test]
+    fn wrapped_standalone_text_paints_multiple_lines() {
+        let text = "DrawCraft wraps text without shrinking its letters";
+        let (natural_w, natural_h) = text_size(text);
+        let width = natural_w * 0.35;
+        let (_, height) = measure_text(text, Some(width));
+        assert!(height > natural_h);
+        let mut scene = Scene::default();
+        let shape = scene
+            .add_text(text.into(), Rect::new(20., 20., 20. + width, 20. + height))
+            .unwrap();
+        assert!(scene.set_text_wrap(shape.id, true));
+        let raster = render_scene(&scene, None, None, 800, 400, 1., [32, 33, 36, 255]).unwrap();
+        let second_line = ((20. + natural_h).ceil() as usize..400).any(|y| {
+            raster.data()[y * 800 * 4..(y + 1) * 800 * 4]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|p| p[3] > 0)
+        });
+        assert!(
+            second_line,
+            "soft-wrapped glyphs must paint below the first line"
+        );
+        let outside = ((20. + width + 3.).ceil() as usize..800)
+            .any(|x| (0..400).any(|y| raster.data()[(y * 800 + x) * 4 + 3] > 0));
+        assert!(!outside, "wrapped text stays inside the selected width");
+    }
 
     /// Shared layout measures multiline content and shared rasterization actually paints glyphs.
     #[test]

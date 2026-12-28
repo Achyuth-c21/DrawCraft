@@ -216,6 +216,22 @@ mod tests {
         assert_eq!(next.id, loaded_next.id);
     }
 
+    /// Native files preserve the user-chosen standalone text width policy.
+    #[test]
+    fn wrapped_text_round_trip() {
+        let folder = TestDir::new();
+        let path = folder.0.join("wrapped.drawcraft");
+        let mut scene = Scene::default();
+        let text = scene
+            .add_text("Wrapped text".into(), Rect::new(10., 10., 50., 100.))
+            .unwrap();
+        assert!(scene.set_text_wrap(text.id, true));
+        save(&path, &scene).unwrap();
+        let restored = load(&path).unwrap();
+        assert!(restored.text_wraps(text.id));
+        assert_eq!(restored, scene);
+    }
+
     /// Unknown versions, truncated data and invalid payloads are rejected.
     #[test]
     fn malformed_and_future_files_are_rejected() {

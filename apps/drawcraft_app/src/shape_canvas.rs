@@ -258,7 +258,11 @@ impl ShapeCanvas {
             .filter(|s| s.kind == ShapeKind::Text)
             && let Some(content) = self.engine.scene().text(shape.id)
         {
-            self.text_editor = Some(TextEditor::existing(shape, content));
+            self.text_editor = Some(TextEditor::existing(
+                shape,
+                content,
+                self.engine.scene().text_wraps(shape.id),
+            ));
         } else if text_enabled {
             self.text_editor = Some(TextEditor::new(point));
         } else {
@@ -502,6 +506,8 @@ impl ShapeCanvas {
             return;
         }
         ui.input(|input| {
+            // Text reflow is anchor-relative: process only the final motion per frame.
+            let mut text_motion = None;
             for event in &input.events {
                 match event {
                     egui::Event::PointerButton {
@@ -513,25 +519,39 @@ impl ShapeCanvas {
                         self.engine.begin_selection(canvas_point(*pos, screen));
                     }
                     // Use the shared selection dispatcher instead of movement alone.
-                    egui::Event::PointerMoved(pos) => self.engine.update_selection_with_table(
-                        canvas_point(*pos, screen),
-                        drawcraft_render::measure_text,
-                    ),
+                    egui::Event::PointerMoved(pos) => {
+                        if self.engine.is_text_resizing() {
+                            text_motion = Some(canvas_point(*pos, screen));
+                        } else {
+                            self.engine.update_selection_with_table(
+                                canvas_point(*pos, screen),
+                                drawcraft_render::measure_text,
+                            );
+                        }
+                    }
                     egui::Event::PointerButton {
                         pos,
                         button: egui::PointerButton::Primary,
                         pressed: false,
                         ..
                     } => {
-                        self.engine.update_selection_with_table(
-                            canvas_point(*pos, screen),
-                            drawcraft_render::measure_text,
-                        );
+                        let measure = if self.engine.is_text_resizing() {
+                            drawcraft_render::measure_reflow_text
+                        } else {
+                            drawcraft_render::measure_text
+                        };
+                        text_motion = None;
+                        self.engine
+                            .update_selection_with_table(canvas_point(*pos, screen), measure);
                         // Finish the active gesture, whether it moves or resizes the shape.
                         self.engine.finish_selection_drag();
                     }
                     _ => {}
                 }
+            }
+            if let Some(point) = text_motion {
+                self.engine
+                    .update_selection_with_table(point, drawcraft_render::measure_reflow_text);
             }
             // A double-click on a path midpoint inserts a vertex only after the release.
             // Respect the same panel exclusions as ordinary drawing/selection.

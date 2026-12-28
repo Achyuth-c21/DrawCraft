@@ -157,6 +157,14 @@ impl InteractionOverlay {
                         painter.add(image_mesh(shape, screen, texture.id()));
                     }
                 }
+                ShapeKind::Text if engine.scene().text_wraps(shape.id) => {
+                    // Reflowed text uses the native GPU font atlas instead of creating a bitmap per width.
+                    self.image = None;
+                    self.content = None;
+                    if let Some(text) = engine.scene().text(shape.id) {
+                        paint_reflowed_text(&painter, screen, shape, text, color);
+                    }
+                }
                 ShapeKind::Text | ShapeKind::Table => {
                     self.image = None;
                     self.paint_content(ui, screen, color, engine, shape);
@@ -236,6 +244,54 @@ impl InteractionOverlay {
                 content.texture.id(),
             ));
         }
+    }
+}
+
+/// Paint Parley's exact line ranges and baselines using reusable egui glyph meshes.
+/// Only visible lines get a galley, so narrowing a long paragraph cannot create a giant bitmap.
+fn paint_reflowed_text(
+    painter: &egui::Painter,
+    screen: Rect,
+    shape: Shape,
+    text: &str,
+    color: Color32,
+) {
+    let bounds = shape.bounds;
+    for line in drawcraft_render::text_reflow_lines(text, bounds.width()) {
+        if shape.angle.abs() < 1e-9
+            && (screen.min.y + bounds.y0 as f32 + line.bottom < screen.top()
+                || screen.min.y + bounds.y0 as f32 + line.top > screen.bottom())
+        {
+            continue;
+        }
+        let Some(line_text) = text.get(line.range.clone()) else {
+            continue;
+        };
+        let line_text = line_text.trim_end_matches(['\r', '\n']);
+        if line_text.is_empty() {
+            continue;
+        }
+        let galley = painter.layout_no_wrap(
+            line_text.to_owned(),
+            egui::FontId::proportional(drawcraft_render::TEXT_SIZE),
+            color,
+        );
+        // Align baseline with Parley's actual line metrics, including explicit line breaks.
+        let baseline = galley
+            .rows
+            .first()
+            .and_then(|r| r.glyphs.first().map(|g| r.pos.y + g.pos.y))
+            .unwrap_or(0.);
+        let pos = screen_point(
+            shape,
+            screen,
+            Point::new(
+                bounds.x0 + f64::from(line.left),
+                bounds.y0 + f64::from(line.baseline - baseline),
+            ),
+        );
+        painter
+            .add(egui::epaint::TextShape::new(pos, galley, color).with_angle(shape.angle as f32));
     }
 }
 
@@ -548,6 +604,59 @@ mod tests {
             engine.finish_selection_drag();
             assert_ne!(engine.scene().shapes()[1].bounds, shape.bounds);
         }
+    }
+
+    /// Long wrapped paragraphs reflow through GPU font galleys, without any paragraph raster.
+    #[test]
+    fn text_resize_uses_cached_layers_and_no_paragraph_texture() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(800., 600.));
+        let mut engine = Engine::default();
+        engine.begin_shape(ShapeKind::Rectangle, Point::new(15., 15.));
+        engine.update_shape(Point::new(70., 70.));
+        engine.finish_shape().unwrap();
+        let text = "A long test paragraph with words and Unicode αβ. ".repeat(45);
+        let (w, h) = drawcraft_render::text_size(&text);
+        let original = engine
+            .add_text(
+                text,
+                CanvasRect::from_origin_size(Point::new(100., 100.), (w, h)),
+            )
+            .unwrap();
+        let outline = transform::selection_bounds(original.bounds);
+        let anchor = Point::new(outline.x1, outline.center().y);
+        engine.begin_selection(anchor);
+        let mut overlay = InteractionOverlay::default();
+        let start = std::time::Instant::now();
+        let mut layer = None;
+        for step in 0..60 {
+            let width = 150. + step as f64 * 7.;
+            engine.update_selection_with_table(
+                Point::new(anchor.x + width - w, anchor.y),
+                drawcraft_render::measure_reflow_text,
+            );
+            let shape = engine.scene().shapes()[1];
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| overlay.paint(ui, screen, Color32::BLACK, &engine, shape),
+            );
+            out.textures_delta.clear();
+            assert!(engine.scene().text_wraps(shape.id));
+            assert!(
+                overlay.content.is_none(),
+                "wrapped text must not create a local bitmap"
+            );
+            let id = overlay.below.as_ref().unwrap().id();
+            if let Some(old) = layer {
+                assert_eq!(id, old);
+            }
+            layer = Some(id);
+        }
+        eprintln!("60 long text resize/paint frames: {:?}", start.elapsed());
+        engine.finish_selection_drag();
     }
 
     /// Mesh corner positions and original texture coordinates match the shared rotation geometry.

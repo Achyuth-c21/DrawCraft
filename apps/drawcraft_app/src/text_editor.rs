@@ -12,8 +12,8 @@ pub(super) struct TextEditor {
     origin: Point,
     // Existing geometry is retained so editing does not change ID or angle.
     original: Option<Shape>,
-    // Track natural size to preserve prior nonuniform scaling when the text changes.
-    original_size: (f64, f64),
+    // A manually resized box keeps its chosen width while content determines its height.
+    fixed_width: Option<f64>,
     // Last widget bounds tell outside clicks apart from clicks inside the editor.
     rect: Option<UiRect>,
     // Keep the geometry used to draw the visible handles for matching pointer hit tests.
@@ -28,20 +28,20 @@ impl TextEditor {
             content: String::new(),
             origin,
             original: None,
-            original_size: (1., 1.),
+            fixed_width: None,
             rect: None,
             selection_bounds: None,
         }
     }
 
     /// Edit a saved object at its original position; commit preserves its ID and angle.
-    pub(super) fn existing(shape: Shape, content: &str) -> Self {
+    pub(super) fn existing(shape: Shape, content: &str, wrapped: bool) -> Self {
         // Retain the original content and measured extent for an in-place edit.
         Self {
             content: content.to_owned(),
             origin: Point::new(shape.bounds.x0, shape.bounds.y0),
             original: Some(shape),
-            original_size: drawcraft_render::text_size(content),
+            fixed_width: wrapped.then_some(shape.bounds.width()),
             rect: None,
             selection_bounds: None,
         }
@@ -98,16 +98,18 @@ impl TextEditor {
     pub(super) fn paint(&mut self, ui: &mut egui::Ui, screen: UiRect, color: Color32) {
         let origin = screen.min + egui::vec2(self.origin.x as f32, self.origin.y as f32);
         let font = FontId::proportional(drawcraft_render::TEXT_SIZE);
-        // Grow with typed content, using the existing screen area rather than a fixed panel.
-        let measured = ui
-            .painter()
-            .layout_no_wrap(self.content.clone(), font.clone(), color)
-            .size();
-        // Start with a compact text box and grow it with the content, not a fixed 100-point field.
-        let width = (measured.x + 12.)
-            .max(24.)
-            .min((screen.right() - origin.x).max(30.));
-        let height = (measured.y + 8.).max(drawcraft_render::TEXT_SIZE * 1.4);
+        // Auto text has unconstrained horizontal input; manually resized boxes wrap at their width.
+        let (w, h) = drawcraft_render::measure_reflow_text(&self.content, self.fixed_width);
+        let width = self
+            .fixed_width
+            .map_or((w as f32 + 4.).max(24.), |w| w as f32);
+        let height = (h as f32 + 8.).max(drawcraft_render::TEXT_SIZE * 1.4);
+        let wrap = self.fixed_width.map(|w| w as f32).unwrap_or(f32::INFINITY);
+        let mut layouter = |ui: &egui::Ui, text: &dyn egui::TextBuffer, _: f32| {
+            let job =
+                egui::text::LayoutJob::simple(text.as_str().to_owned(), font.clone(), color, wrap);
+            ui.fonts_mut(|fonts| fonts.layout_job(job))
+        };
         let rect = UiRect::from_min_size(Pos2::new(origin.x, origin.y), Vec2::new(width, height));
         // Stable widget ID preserves the cursor and selection across frames.
         let id = ui.scope_id().with("canvas-text-edit");
@@ -120,13 +122,14 @@ impl TextEditor {
             rect,
             egui::TextEdit::multiline(&mut self.content)
                 .id(id)
-                .font(font)
+                .font(font.clone())
                 .text_color(color)
                 .margin(egui::Margin::ZERO)
                 .frame(egui::Frame::NONE)
                 .desired_width(width)
                 .desired_rows(1)
-                .lock_focus(true),
+                .lock_focus(true)
+                .layouter(&mut layouter),
         );
         // Use the same measured text bounds as the committed object so its handles stay put
         // when typing ends. An empty editor uses its minimal input rectangle until text exists.
@@ -173,22 +176,13 @@ impl TextEditor {
 
     /// Measure text in exactly the same bounds used by the live selection and final scene object.
     fn measured_bounds(&self) -> Rect {
-        let (width, height) = drawcraft_render::text_size(&self.content);
-        let (sx, sy) = self.original.map_or((1., 1.), |shape| {
-            (
-                shape.bounds.width() / self.original_size.0,
-                shape.bounds.height() / self.original_size.1,
-            )
-        });
-        Rect::new(
-            self.origin.x,
-            self.origin.y,
-            self.origin.x + width * sx,
-            self.origin.y + height * sy,
-        )
+        let (natural_width, height) =
+            drawcraft_render::measure_reflow_text(&self.content, self.fixed_width);
+        let width = self.fixed_width.unwrap_or(natural_width);
+        Rect::from_origin_size(self.origin, (width, height))
     }
 
-    /// Commit measured text through the engine, retaining existing width/height scale on re-edit.
+    /// Commit measured text through the engine, retaining a manually chosen wrapping width.
     pub(super) fn commit(self, engine: &mut Engine) {
         let bounds = self.measured_bounds();
         if let Some(original) = self.original {
@@ -214,6 +208,86 @@ pub(super) enum EditAction {
 mod tests {
     use super::*;
 
+    /// A real egui clipboard paste event enters a normal canvas text widget.
+    #[test]
+    fn native_text_paste_event() {
+        let ctx = egui::Context::default();
+        let screen = UiRect::from_min_size(Pos2::ZERO, Vec2::new(800., 600.));
+        let mut editor = TextEditor::new(Point::new(100., 100.));
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| editor.paint(ui, screen, Color32::BLACK),
+        );
+        output.textures_delta.clear();
+        let pasted = "Pasted clipboard text that should remain editable.";
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![egui::Event::Paste(pasted.into())],
+                ..Default::default()
+            },
+            |ui| editor.paint(ui, screen, Color32::BLACK),
+        );
+        output.textures_delta.clear();
+        assert_eq!(editor.content, pasted);
+    }
+
+    /// Horizontal resizing reflows the actual Parley paragraph, preserves text, and records one undo.
+    #[test]
+    fn normal_text_wraps_on_resize_and_reedit() {
+        let mut engine = Engine::default();
+        let original_text = "This sentence should wrap when the text box gets narrower.";
+        let mut editor = TextEditor::new(Point::new(100., 100.));
+        editor.content = original_text.into();
+        editor.commit(&mut engine);
+        let initial = engine.scene().shapes()[0];
+        let outline = transform::selection_bounds(initial.bounds);
+        let right = Point::new(outline.x1, outline.center().y);
+        engine.begin_selection(right);
+        engine.update_selection_with_table(
+            Point::new(right.x - initial.bounds.width() * 0.65, right.y),
+            drawcraft_render::measure_text,
+        );
+        engine.finish_selection_drag();
+        let wrapped = engine.scene().shapes()[0];
+        assert!(engine.scene().text_wraps(wrapped.id));
+        assert!(wrapped.bounds.width() < initial.bounds.width());
+        assert!(wrapped.bounds.height() > initial.bounds.height());
+        assert_eq!(engine.scene().text(wrapped.id), Some(original_text));
+        // One undo restores the old width policy and height, and redo restores both.
+        assert!(engine.undo());
+        assert_eq!(engine.scene().shapes(), &[initial]);
+        assert!(!engine.scene().text_wraps(initial.id));
+        assert!(engine.redo());
+        assert_eq!(engine.scene().shapes(), &[wrapped]);
+        // More input respects the chosen width and increases the height rather than stretching.
+        let mut editor = TextEditor::existing(wrapped, original_text, true);
+        editor.content = format!(
+            "{original_text}
+{original_text}
+{original_text}"
+        );
+        editor.commit(&mut engine);
+        let longer = engine.scene().shapes()[0];
+        assert_eq!(longer.bounds.width(), wrapped.bounds.width());
+        assert!(longer.bounds.height() > wrapped.bounds.height());
+        // Widening the paragraph again removes soft line breaks and shrinks its height.
+        let outline = transform::selection_bounds(longer.bounds);
+        let right = Point::new(outline.x1, outline.center().y);
+        engine.begin_selection(right);
+        engine.update_selection_with_table(
+            Point::new(right.x + initial.bounds.width(), right.y),
+            drawcraft_render::measure_text,
+        );
+        engine.finish_selection_drag();
+        let wider = engine.scene().shapes()[0];
+        assert!(wider.bounds.width() > longer.bounds.width());
+        assert!(wider.bounds.height() < longer.bounds.height());
+    }
+
     /// Empty new drafts create nothing; completed text can be edited under the original ID.
     #[test]
     fn commit_and_edit_text() {
@@ -227,7 +301,7 @@ mod tests {
         assert_eq!(engine.scene().text(shape.id), Some("DrawCraft"));
         assert_eq!(shape.bounds.x0, 20.);
         assert_eq!(shape.bounds.y0, 30.);
-        let mut editor = TextEditor::existing(shape, "DrawCraft");
+        let mut editor = TextEditor::existing(shape, "DrawCraft", false);
         assert_eq!(editor.hidden_id(), Some(shape.id));
         editor.content = "DrawCraft text
 Second line"

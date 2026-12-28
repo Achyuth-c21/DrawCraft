@@ -388,6 +388,8 @@ impl Engine {
                     original,
                     target,
                     anchor: point,
+                    original_text_wrap: (original.kind == ShapeKind::Text)
+                        .then(|| self.scene.text_wraps(original.id)),
                 };
                 if original.kind == ShapeKind::Table
                     && let Some(table) = self.scene.table(original.id)
@@ -642,12 +644,39 @@ impl Engine {
         Some((divider, segment, shape.angle))
     }
 
-    /// Route table resize through the same font measurement used by the renderer; other kinds retain existing behavior.
+    /// Resize events in a frame can be coalesced for standalone text; the drag is anchor-relative.
+    pub fn is_text_resizing(&self) -> bool {
+        self.resizing
+            .is_some_and(|drag| drag.original.kind == ShapeKind::Text)
+    }
+
+    /// Route content-driven table and standalone text resizing through the shared text measurement.
     pub fn update_selection_with_table(&mut self, point: Point, measure: MeasureText) {
         if let Some(drag) = &mut self.table_drag {
             if drag.update(&mut self.scene, point, measure) {
                 // Only the selected table texture needs to change as tracks reflow.
                 self.transform_changed();
+            }
+        } else if let Some(drag) = self.resizing.filter(|d| d.original.kind == ShapeKind::Text) {
+            if !point.is_finite() {
+                return;
+            }
+            let Some(text) = self.scene.text(drag.original.id) else {
+                return;
+            };
+            if let Some(bounds) = drag.text_bounds(point, text, measure) {
+                let same_width = (bounds.width() - drag.original.bounds.width()).abs() < 1e-6;
+                let wrapped = if same_width {
+                    drag.original_text_wrap.unwrap_or(false)
+                } else {
+                    true
+                };
+                // Geometry and width mode are recorded together by the existing gesture history.
+                let changed = self.scene.set_shape_bounds(drag.original.id, bounds);
+                let mode = self.scene.set_text_wrap(drag.original.id, wrapped);
+                if changed || mode {
+                    self.transform_changed();
+                }
             }
         } else {
             self.update_selection_drag(point);
@@ -674,7 +703,9 @@ impl Engine {
                 self.transform_changed();
             }
         } else if let Some(drag) = self.resizing {
-            if point.is_finite()
+            // Text width must use update_selection_with_table with a font measurement callback.
+            if drag.original.kind != ShapeKind::Text
+                && point.is_finite()
                 && self
                     .scene
                     .set_shape_bounds(drag.original.id, drag.bounds(point))
@@ -722,13 +753,17 @@ impl Engine {
             // Canceling a live object transform also leaves the other layers unchanged.
             self.transform_changed();
         }
-        if let Some(drag) = self.resizing.take()
-            && self
+        if let Some(drag) = self.resizing.take() {
+            let changed = self
                 .scene
-                .set_shape_bounds(drag.original.id, drag.original.bounds)
-        {
-            // Canceling a live object transform also leaves the other layers unchanged.
-            self.transform_changed();
+                .set_shape_bounds(drag.original.id, drag.original.bounds);
+            let policy = drag
+                .original_text_wrap
+                .is_some_and(|wrap| self.scene.set_text_wrap(drag.original.id, wrap));
+            // Escape restores both geometry and the original wrapping policy.
+            if changed || policy {
+                self.transform_changed();
+            }
         }
     }
 }
@@ -1019,10 +1054,14 @@ mod text_tests {
         assert_eq!(moved.bounds, Rect::new(150., 150., 250., 190.));
         let handle = transform::corner_handle(moved.bounds, transform::Corner::BottomRight);
         engine.begin_selection(handle);
-        engine.update_selection_drag(Point::new(handle.x + 50., handle.y + 20.));
+        engine.update_selection_with_table(
+            Point::new(handle.x + 50., handle.y + 20.),
+            |_text, width| (width.unwrap_or(150.), 60.),
+        );
         engine.finish_selection_drag();
         let resized = engine.scene().shapes()[0];
         assert_eq!(resized.bounds, Rect::new(150., 150., 300., 210.));
+        assert!(engine.scene().text_wraps(original.id));
         let handle = transform::rotation_handle(resized.bounds);
         engine.begin_selection(handle);
         engine.update_selection_drag(transform::rotate_point(

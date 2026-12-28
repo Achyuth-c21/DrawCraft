@@ -65,7 +65,7 @@ For example, when a user selects Rectangle and drags, eframe receives the operat
 
 ## Text and mathematics
 
-Parley provides ordinary text shaping, wrapping, alignment, and inline boxes. RaTeX parses LaTeX and calculates mathematical layout. The two must work together so equations match the surrounding text's size and baseline, large operators remain correctly sized, and line height adapts to tall symbols. Resizing a text box reflows its contents instead of scaling letters. Shapes expand as their text grows. The editor should offer math-command suggestions with rendered symbol previews.
+Parley provides ordinary text shaping, wrapping, alignment, and inline boxes. RaTeX parses LaTeX and calculates mathematical layout. The two must work together so equations match the surrounding text's size and baseline, large operators remain correctly sized, and line height adapts to tall symbols. Standalone text starts with a natural width; a horizontal resize sets a fixed paragraph width and reflows its contents at the original font size. Height follows measured content, and the selected width persists through editing, undo/redo and native files. Shapes expand as their text grows. The editor should offer math-command suggestions with rendered symbol previews.
 
 When either the desktop app or CLI submits an equation, the shared engine passes the LaTeX source and style to the math crate. The equation layout returns width, height and baseline metrics so the engine can size shapes and preserve line spacing. The renderer and exporter consume the positioned glyphs and paths; the engine does not rasterize pixels.
 

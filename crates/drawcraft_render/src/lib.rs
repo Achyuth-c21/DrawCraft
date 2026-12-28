@@ -10,7 +10,7 @@ pub use image_import::{ImportedImage, SUPPORTED_EXTENSIONS, decode_image, load_i
 mod text_render;
 // Grid and cell ink share the saved table geometry.
 mod table_render;
-pub use text_render::{TEXT_SIZE, measure_text, text_size};
+pub use text_render::{TEXT_SIZE, measure_reflow_text, measure_text, text_reflow_lines, text_size};
 // Draw line/arrow paths and their two endpoint handles in a focused module.
 mod segment_render;
 use tiny_skia::{Paint, PathBuilder, Pixmap, Stroke, Transform};
@@ -166,7 +166,14 @@ pub fn render_scene(
             if !matches!(preview, Some(Preview::HideText(id)) if id == shape.id)
                 && let Some(text) = scene.text(shape.id)
             {
-                text_render::paint(&mut pixmap, text, shape, paint, pixels_per_point);
+                text_render::paint(
+                    &mut pixmap,
+                    text,
+                    shape,
+                    paint,
+                    pixels_per_point,
+                    scene.text_wraps(shape.id),
+                );
             }
             continue;
         }
@@ -303,9 +310,14 @@ pub fn render_local_content(
     paint.set_color_rgba8(color[0], color[1], color[2], color[3]);
     paint.anti_alias = true;
     match shape.kind {
-        ShapeKind::Text => {
-            text_render::paint(&mut pixmap, scene.text(shape.id)?, shape, &paint, density)
-        }
+        ShapeKind::Text => text_render::paint(
+            &mut pixmap,
+            scene.text(shape.id)?,
+            shape,
+            &paint,
+            density,
+            scene.text_wraps(shape.id),
+        ),
         ShapeKind::Table => table_render::paint(
             &mut pixmap,
             scene.table(shape.id),
