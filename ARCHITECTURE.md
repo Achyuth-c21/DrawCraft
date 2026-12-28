@@ -33,6 +33,8 @@ Bold dependencies are confirmed choices. Proposed dependencies are candidates, n
 
 The editable architecture drawing is available in [Application-flow.drawcraft](Design/Application-flow.drawcraft).
 
+Arrows below represent runtime requests and data flow, not Cargo crate dependencies. Returning data does not create a circular crate dependency.
+
 ```mermaid
 flowchart TD
     User[User sees canvas and clicks or drags] --> App[drawcraft_app: eframe + egui]
@@ -41,22 +43,31 @@ flowchart TD
     CLI --> Engine
     Engine --> Scene[drawcraft_scene: kurbo]
     Scene --> Render[drawcraft_render: tiny-skia + Parley]
-    Math[drawcraft_math: RaTeX] --> Render
-    Render --> GPU[wgpu: display composition]
+    Engine -->|LaTeX source and text style| Math[drawcraft_math: RaTeX]
+    Math -->|Equation metrics and validation| Engine
+    Math -->|Positioned glyphs and paths| Render
+    App -->|UI elements| GPU[wgpu: display composition]
+    Render -->|Canvas pixels| GPU
     GPU --> Screen[Updated canvas on screen]
     Screen --> User
-    Engine --> Storage[drawcraft_storage]
-    Scene --> Export[drawcraft_export]
-    Render --> Export
-    Math --> Export
+    Engine -->|Save or load request| Storage[drawcraft_storage]
+    Storage -->|Loaded drawing or Library data| Engine
+    Storage <--> Native[Native drawing and Library files]
+    Engine -->|Export request| Export[drawcraft_export]
+    Scene -->|Vector objects| Export
+    Render -->|Raster image| Export
+    Math -->|Math geometry| Export
+    Export --> Files[PNG, SVG, JPEG, WebP or PDF]
     Room[drawcraft_room] <--> Engine
 ```
 
-For example, when a user selects Rectangle and drags, eframe receives the operating-system input, egui forwards the gesture, and the engine translates screen positions into canvas coordinates. The engine creates an object in the scene. Tiny-skia rasterizes the visible canvas; eframe uses wgpu to display it alongside the interface. The CLI can make the same change without opening a window.
+For example, when a user selects Rectangle and drags, eframe receives the operating-system input, egui forwards the gesture, and the engine translates screen positions into canvas coordinates. The engine creates an object in the scene. Tiny-skia rasterizes the visible canvas; eframe uses wgpu to display it alongside the interface. The CLI can make the same change without opening a window. Loading returns scene data to the engine; saving persists it. Export uses scene geometry for vector formats or the CPU renderer for raster formats, and does not need wgpu or an open window. The room exchanges scene commands and presence data with the engine.
 
 ## Text and mathematics
 
 Parley provides ordinary text shaping, wrapping, alignment, and inline boxes. RaTeX parses LaTeX and calculates mathematical layout. The two must work together so equations match the surrounding text's size and baseline, large operators remain correctly sized, and line height adapts to tall symbols. Resizing a text box reflows its contents instead of scaling letters. Shapes expand as their text grows. The editor should offer math-command suggestions with rendered symbol previews.
+
+When either the desktop app or CLI submits an equation, the shared engine passes the LaTeX source and style to the math crate. The equation layout returns width, height and baseline metrics so the engine can size shapes and preserve line spacing. The renderer and exporter consume the positioned glyphs and paths; the engine does not rasterize pixels.
 
 The exact glyph rendering bridge, font selection, and behavior of advanced expressions should be verified with targeted tests.
 
