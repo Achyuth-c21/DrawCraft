@@ -22,6 +22,30 @@ impl Scene {
         &self.rectangles
     }
 
+    /// Return the topmost rectangle containing a canvas point (last drawn wins).
+    pub fn rectangle_at(&self, point: Point) -> Option<Rectangle> {
+        self.rectangles
+            .iter()
+            .rev()
+            .find(|r| r.bounds.contains(point))
+            .copied()
+    }
+
+    /// Update one object's bounds without changing its identifier or stacking order.
+    pub fn set_rectangle_bounds(&mut self, id: u64, bounds: Rect) -> bool {
+        if !bounds.is_finite() || bounds.width() <= 0. || bounds.height() <= 0. {
+            return false;
+        }
+        let Some(rectangle) = self.rectangles.iter_mut().find(|r| r.id == id) else {
+            return false;
+        };
+        if rectangle.bounds == bounds {
+            return false;
+        }
+        rectangle.bounds = bounds;
+        true
+    }
+
     /// Store a valid rectangle; reject non-finite or zero-area geometry.
     pub fn add_rectangle(&mut self, bounds: Rect) -> Option<Rectangle> {
         if !bounds.is_finite() || bounds.width() <= 0.0 || bounds.height() <= 0.0 {

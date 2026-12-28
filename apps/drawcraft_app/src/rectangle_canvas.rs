@@ -72,6 +72,55 @@ impl RectangleCanvas {
         })
     }
 
+    /// Route Select-tool gestures to the engine without changing toolbar hit areas.
+    pub(super) fn interact_selection(
+        &mut self,
+        ui: &egui::Ui,
+        screen: Rect,
+        occupied: &[Rect],
+        enabled: bool,
+    ) {
+        if !enabled || !ui.input(|i| i.focused) {
+            self.engine.cancel_move();
+            return;
+        }
+        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.engine.clear_selection();
+            return;
+        }
+        ui.input(|input| {
+            for event in &input.events {
+                match event {
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        ..
+                    } if screen.contains(*pos) && !occupied.iter().any(|r| r.contains(*pos)) => {
+                        self.engine.begin_selection(canvas_point(*pos, screen));
+                    }
+                    egui::Event::PointerMoved(pos) => {
+                        self.engine.update_move(canvas_point(*pos, screen))
+                    }
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        ..
+                    } => {
+                        self.engine.update_move(canvas_point(*pos, screen));
+                        self.engine.finish_move();
+                    }
+                    _ => {}
+                }
+            }
+            // Losing the release must not leave a movement gesture stuck to the pointer.
+            if !input.pointer.primary_down() {
+                self.engine.cancel_move();
+            }
+        });
+    }
+
     /// Paint the transparent drawing layer between the background and floating panels.
     pub(super) fn paint(&mut self, ui: &egui::Ui, screen: Rect, color: Color32) {
         let density = ui.ctx().pixels_per_point();
@@ -85,10 +134,14 @@ impl RectangleCanvas {
             density: density.to_bits(),
             color,
         };
+        // Re-render only if the scene revision (including selection), viewport size,
+        // display density, or theme color changed; otherwise reuse the previous texture.
         if self.key != Some(key) {
             self.texture = drawcraft_render::render_rectangles(
                 self.engine.scene(),
                 self.engine.preview(),
+                // Tell the renderer which rectangle needs its selection outline.
+                self.engine.selected(),
                 size[0],
                 size[1],
                 density,

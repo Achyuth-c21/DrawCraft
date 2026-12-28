@@ -6,6 +6,8 @@ Every meaningful piece of code written for DrawCraft must be explained with clea
 
 Use Rust documentation comments for public APIs and concise inline comments for implementation logic. Comments must stay accurate when the code changes; they should be understandable to a person reading the code without the original conversation.
 
+When replacing or extending existing code, add concise comments at each changed logical block explaining what changed, why the replacement is necessary, and what behavior it preserves. Explain new or changed arguments in existing calls and tests, too.
+
 Apply this rule to all future code across every DrawCraft crate.
 
 ## Rule 2 — Keep code small and modular

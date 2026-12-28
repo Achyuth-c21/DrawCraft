@@ -337,14 +337,23 @@ impl eframe::App for DrawCraft {
             Pos2::new(screen.left() + MARGIN, screen.bottom() - MARGIN - 60.),
             Vec2::new(194. + 12. + 129., 60.),
         );
-        if self.rectangle_canvas.interact(
-            ui,
-            screen,
-            &[title_rect, tools_rect, utility_rect, bottom_controls],
-            self.active == Icon::Rectangle,
-        ) {
+        // Replace the inline panel array with one shared list so drawing and selection
+        // both exclude the exact same control areas from gesture starts.
+        let occupied = [title_rect, tools_rect, utility_rect, bottom_controls];
+        if self
+            .rectangle_canvas
+            .interact(ui, screen, &occupied, self.active == Icon::Rectangle)
+        {
             // Shape tools return to Select after a successful drawing gesture.
             self.active = Icon::Select;
+        } else {
+            // Only Select handles movement; creating a shape consumes its release event.
+            self.rectangle_canvas.interact_selection(
+                ui,
+                screen,
+                &occupied,
+                self.active == Icon::Select,
+            );
         }
         self.rectangle_canvas.paint(ui, screen, colors.text);
 

@@ -9,6 +9,8 @@ use tiny_skia::{Paint, PathBuilder, Pixmap, Stroke, Transform};
 pub fn render_rectangles(
     scene: &Scene,
     preview: Option<Rect>,
+    // Optional selected object ID controls the outline without changing shape geometry.
+    selected: Option<u64>,
     width: u32,
     height: u32,
     pixels_per_point: f32,
@@ -41,6 +43,29 @@ pub fn render_rectangles(
             pixmap.stroke_path(&path, &paint, &stroke, transform, None);
         }
     }
+    // Selection is a thin blue bounding outline, separate from the object's own stroke.
+    if let Some(rectangle) = scene.rectangles().iter().find(|r| Some(r.id) == selected) {
+        let bounds = rectangle.bounds.inflate(4., 4.);
+        if let Some(rect) = tiny_skia::Rect::from_ltrb(
+            bounds.x0 as f32,
+            bounds.y0 as f32,
+            bounds.x1 as f32,
+            bounds.y1 as f32,
+        ) {
+            paint.set_color_rgba8(91, 125, 230, 255);
+            let outline = Stroke {
+                width: 1.5,
+                ..Stroke::default()
+            };
+            pixmap.stroke_path(
+                &PathBuilder::from_rect(rect),
+                &paint,
+                &outline,
+                transform,
+                None,
+            );
+        }
+    }
     Some(pixmap)
 }
 
@@ -53,9 +78,25 @@ mod tests {
     fn rectangle_is_rasterized() {
         let mut scene = Scene::default();
         scene.add_rectangle(Rect::new(10., 10., 40., 30.)).unwrap();
-        let pixmap = render_rectangles(&scene, None, 100, 100, 1., [32, 33, 36, 255]).unwrap();
+        // The first None means no draft rectangle; the added second None means no
+        // selected object, preserving this test of ordinary rectangle rendering.
+        let pixmap =
+            render_rectangles(&scene, None, None, 100, 100, 1., [32, 33, 36, 255]).unwrap();
         assert!(pixmap.pixel(10, 20).unwrap().alpha() > 0);
         assert_eq!(pixmap.pixel(25, 20).unwrap().alpha(), 0);
         assert_eq!(pixmap.pixel(0, 0).unwrap().alpha(), 0);
+    }
+
+    /// Selection adds a blue outline outside the shape without changing its geometry.
+    #[test]
+    fn selected_rectangle_has_outline() {
+        let mut scene = Scene::default();
+        let rect = scene.add_rectangle(Rect::new(10., 10., 40., 30.)).unwrap();
+        let pixmap =
+            render_rectangles(&scene, None, Some(rect.id), 100, 100, 1., [32, 33, 36, 255])
+                .unwrap();
+        let outline = pixmap.pixel(6, 20).unwrap();
+        assert!(outline.blue() > outline.red());
+        assert_eq!(pixmap.pixel(25, 20).unwrap().alpha(), 0);
     }
 }
