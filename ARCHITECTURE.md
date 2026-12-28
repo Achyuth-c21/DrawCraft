@@ -31,6 +31,8 @@ Bold dependencies are confirmed choices. Proposed dependencies are candidates, n
 
 ## Runtime flow
 
+The editable architecture drawing is available in [Application-flow.drawcraft](Design/Application-flow.drawcraft).
+
 ```mermaid
 flowchart TD
     User[User sees canvas and clicks or drags] --> App[drawcraft_app: eframe + egui]
