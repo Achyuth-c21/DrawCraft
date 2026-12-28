@@ -6,6 +6,9 @@ pub use kurbo::{Point, Rect};
 pub mod transform;
 // Keep endpoint and arrowhead geometry shared by the scene, engine and renderer.
 pub mod segment;
+// Keep freehand sample storage and hit testing in a focused scene module.
+mod pen;
+use pen::PenStroke;
 use segment::Segment;
 use std::collections::HashMap;
 
@@ -18,6 +21,8 @@ pub enum ShapeKind {
     // Open shapes retain direction and use endpoint handles instead of corner handles.
     Line,
     Arrow,
+    // Freehand strokes retain sampled points and use the existing area transform handles.
+    Pen,
 }
 
 impl ShapeKind {
@@ -46,6 +51,8 @@ pub struct Scene {
     // Only bent open shapes need extra vertices. Store offsets from the shape center so
     // the existing movement operation translates all bends without copying the path.
     bends: HashMap<u64, Vec<kurbo::Vec2>>,
+    // Freehand samples share the scene ID and stacking order, but scale with their bounds.
+    pen_strokes: HashMap<u64, PenStroke>,
     next_id: u64,
 }
 
@@ -71,7 +78,7 @@ impl Shape {
             // The circle tool uses the original free-width/height resize behavior.
             ShapeKind::Circle => (2. * x - 1.).powi(2) + (2. * y - 1.).powi(2) <= 1.,
             // Open shapes are handled by the stroke test above.
-            ShapeKind::Line | ShapeKind::Arrow => false,
+            ShapeKind::Line | ShapeKind::Arrow | ShapeKind::Pen => false,
         }
     }
 }
@@ -91,7 +98,12 @@ impl Scene {
             .find(|r| {
                 // Shape-specific interior testing happens in the shared local axes.
                 // Bent segments use their actual polyline, not the straight chord.
-                if r.kind.is_segment() && self.bends.contains_key(&r.id) {
+                // Pen objects select by their actual ink using their normalized samples.
+                if r.kind == ShapeKind::Pen {
+                    self.pen_strokes
+                        .get(&r.id)
+                        .is_some_and(|stroke| stroke.contains(**r, point))
+                } else if r.kind.is_segment() && self.bends.contains_key(&r.id) {
                     let points = self.segment_points(**r);
                     points.windows(2).enumerate().any(|(i, pair)| {
                         let kind = if i + 2 == points.len() {
@@ -110,6 +122,22 @@ impl Scene {
                 }
             })
             .copied()
+    }
+
+    /// Add a freehand stroke as one object in the existing layer order.
+    pub fn add_pen(&mut self, points: Vec<Point>) -> Option<Shape> {
+        let (bounds, stroke) = PenStroke::new(points)?;
+        let shape = self.add_geometry(ShapeKind::Pen, bounds, 0.)?;
+        self.pen_strokes.insert(shape.id, stroke);
+        Some(shape)
+    }
+
+    /// Retrieve the transformed stroke sample positions for the shared renderer.
+    pub fn pen_points(&self, shape: Shape) -> impl Iterator<Item = Point> + '_ {
+        self.pen_strokes
+            .get(&shape.id)
+            .into_iter()
+            .flat_map(move |stroke| stroke.canvas_points(shape))
     }
 
     /// Recover the directed path in canvas coordinates, including all inserted vertices.
@@ -232,7 +260,8 @@ impl Scene {
     /// Store a valid shape; reject non-finite or zero-area geometry.
     pub fn add_shape(&mut self, kind: ShapeKind, bounds: Rect) -> Option<Shape> {
         // Keep area shape creation unchanged; directed tools must provide both endpoints.
-        if kind.is_segment() {
+        if kind.is_segment() || kind == ShapeKind::Pen {
+            // Pen must provide its captured samples, not only rectangular bounds.
             return None;
         }
         self.add_geometry(kind, bounds, 0.)

@@ -1,17 +1,48 @@
 //! CPU rasterization for the shared shape drawing milestone.
 
-use drawcraft_scene::{Rect, Scene, Shape, ShapeKind, transform};
+use drawcraft_scene::{Point, Rect, Scene, Shape, ShapeKind, transform};
+// Render freehand samples with smooth round caps and joins.
+mod pen_render;
 // Draw line/arrow paths and their two endpoint handles in a focused module.
 mod segment_render;
 use tiny_skia::{Paint, PathBuilder, Pixmap, Stroke, Transform};
 
+/// Exactly one live draft can be visible: an existing shape or a freehand pen path.
+#[derive(Clone, Copy)]
+pub enum Preview<'a> {
+    Shape(ShapeKind, Rect, f64),
+    Pen(&'a [Point]),
+}
+
+/// Preserve the original shape rendering entry point for existing callers and tests.
+/// The new general renderer also accepts freehand preview points without copying them.
+pub fn render_shapes(
+    scene: &Scene,
+    preview: Option<(ShapeKind, Rect, f64)>,
+    selected: Option<u64>,
+    width: u32,
+    height: u32,
+    pixels_per_point: f32,
+    color: [u8; 4],
+) -> Option<Pixmap> {
+    render_scene(
+        scene,
+        preview.map(|(kind, bounds, angle)| Preview::Shape(kind, bounds, angle)),
+        selected,
+        width,
+        height,
+        pixels_per_point,
+        color,
+    )
+}
+
 /// Render committed shapes and the transient preview into a transparent RGBA layer.
 /// Geometry is in logical canvas points; pixels_per_point preserves display density.
 /// The color is supplied by the app's existing light/dark palette.
-pub fn render_shapes(
+pub fn render_scene(
     scene: &Scene,
-    // Drafts carry the angle too, so directed line/arrow previews match their final orientation.
-    preview: Option<(ShapeKind, Rect, f64)>,
+    // Draft contains either ordinary shape geometry or borrowed freehand samples.
+    preview: Option<Preview<'_>>,
     // Optional selected object ID controls the outline without changing shape geometry.
     selected: Option<u64>,
     width: u32,
@@ -39,14 +70,28 @@ pub fn render_shapes(
         .shapes()
         .iter()
         .copied()
-        .chain(preview.map(|(kind, bounds, angle)| Shape {
-            id: 0,
-            kind,
-            bounds,
-            angle,
+        .chain(preview.and_then(|draft| match draft {
+            Preview::Shape(kind, bounds, angle) => Some(Shape {
+                id: 0,
+                kind,
+                bounds,
+                angle,
+            }),
+            // The transient pen path is drawn after saved objects below.
+            Preview::Pen(_) => None,
         }))
     {
         let bounds = shape.bounds;
+        // Pen samples are already transformed by the scene; keep the same canvas layer order.
+        if shape.kind == ShapeKind::Pen {
+            pen_render::paint(
+                &mut pixmap,
+                scene.pen_points(shape),
+                &paint,
+                pixels_per_point,
+            );
+            continue;
+        }
         // Open paths already supply canvas-space vertices, including bends and arrow direction.
         if shape.kind.is_segment() {
             let points = scene.segment_points(shape);
@@ -77,6 +122,15 @@ pub fn render_shapes(
                 None,
             );
         }
+    }
+    // Live freehand preview uses exactly the same stroke painter as committed pen objects.
+    if let Some(Preview::Pen(points)) = preview {
+        pen_render::paint(
+            &mut pixmap,
+            points.iter().copied(),
+            &paint,
+            pixels_per_point,
+        );
     }
     // Match the legacy selection: a neutral outline separate from the shape stroke.
     // The selected ID may belong to any shape; its existing bounds and angle drive the same handles.
@@ -133,7 +187,7 @@ fn shape_path(kind: ShapeKind, rect: tiny_skia::Rect) -> Option<tiny_skia::Path>
         // The circle uses the same width and height controls as the other shapes.
         ShapeKind::Circle => PathBuilder::from_oval(rect),
         // Open paths are handled by the segment renderer before this area-only helper.
-        ShapeKind::Line | ShapeKind::Arrow => None,
+        ShapeKind::Line | ShapeKind::Arrow | ShapeKind::Pen => None,
         ShapeKind::Triangle => {
             let mut path = PathBuilder::new();
             path.move_to((rect.left() + rect.right()) / 2., rect.top());

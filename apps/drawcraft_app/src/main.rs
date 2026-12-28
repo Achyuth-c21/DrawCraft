@@ -382,6 +382,8 @@ impl eframe::App for DrawCraft {
                     // Wire the existing toolbar buttons to the shared directed shape gesture.
                     Icon::Line => Some(drawcraft_scene::ShapeKind::Line),
                     Icon::Arrow => Some(drawcraft_scene::ShapeKind::Arrow),
+                    // Connect the existing Pen button without adding or redesigning controls.
+                    Icon::Pen => Some(drawcraft_scene::ShapeKind::Pen),
                     // Other tools must not begin a drawing gesture.
                     _ => None,
                 },

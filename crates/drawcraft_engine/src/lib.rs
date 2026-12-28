@@ -7,7 +7,10 @@ use drawcraft_scene::{
 };
 // Isolate endpoint editing; area shape resizing remains unchanged.
 mod path_edit;
+// Keep freehand sampling separate from the original start/end drag.
+mod pen;
 use path_edit::VertexDrag;
+use pen::PenDraft;
 
 mod resize;
 // Keep rotation calculation separate from the existing move and resize code.
@@ -44,6 +47,8 @@ struct MoveDrag {
 pub struct Engine {
     scene: Scene,
     drag: Option<ShapeDrag>,
+    // One live pen stroke accumulates points until release.
+    pen: Option<PenDraft>,
     revision: u64,
     selected: Option<u64>,
     movement: Option<MoveDrag>,
@@ -61,7 +66,7 @@ impl Engine {
         &self.scene
     }
 
-    /// Changes only when something visible changes; lets the UI reuse pixels.
+    /// Changes when the cached raster layer changes; live pen samples use a separate overlay.
     pub fn revision(&self) -> u64 {
         self.revision
     }
@@ -82,12 +87,28 @@ impl Engine {
         }
     }
 
+    /// Borrow the live freehand stroke for preview without cloning the samples.
+    pub fn pen_preview(&self) -> Option<&[Point]> {
+        self.pen.as_ref().map(PenDraft::points)
+    }
+
     /// A mouse press starts a transient gesture in canvas coordinates.
     pub fn begin_shape(&mut self, kind: ShapeKind, point: Point) {
         if point.is_finite() {
             // Cancel either kind of selection drag before starting a new shape.
             self.cancel_selection_drag();
-            self.selected = None;
+            let selection_changed = self.selected.take().is_some();
+            // Pen accumulates an entire path; other tools retain their existing single drag.
+            self.cancel_shape();
+            if kind == ShapeKind::Pen {
+                self.pen = Some(PenDraft::new(point));
+                // Only clearing an existing selection changes the cached scene here;
+                // the live pen is painted directly and does not invalidate the texture.
+                if selection_changed {
+                    self.revision = self.revision.wrapping_add(1);
+                }
+                return;
+            }
             self.drag = Some(ShapeDrag {
                 // Capture the selected geometry at press time; changing tools cannot change this draft.
                 kind,
@@ -100,6 +121,11 @@ impl Engine {
 
     /// Pointer movement updates only the draft, never the saved scene.
     pub fn update_shape(&mut self, point: Point) {
+        // Capture every changed sample, but never rebuild the full scene texture while writing.
+        if let Some(pen) = &mut self.pen {
+            pen.sample(point);
+            return;
+        }
         if let Some(drag) = &mut self.drag
             && point.is_finite()
             && drag.end != point
@@ -111,6 +137,11 @@ impl Engine {
 
     /// A release commits exactly one shape; a click without area does not.
     pub fn finish_shape(&mut self) -> Option<Shape> {
+        // Pen commits the complete stroke; keep it deselected so uninterrupted writing stays clear.
+        if let Some(pen) = self.pen.take() {
+            self.revision = self.revision.wrapping_add(1);
+            return self.scene.add_pen(pen.finish());
+        }
         let drag = self.drag.take()?;
         self.revision = self.revision.wrapping_add(1);
         // Pass the recorded kind and existing normalized bounds to the shared scene constructor.
@@ -133,6 +164,8 @@ impl Engine {
 
     /// Escape, a tool change, or loss of focus discards only the draft gesture.
     pub fn cancel_shape(&mut self) {
+        // Clear the live overlay independently; only an ordinary raster draft invalidates the cache.
+        self.pen = None;
         if self.drag.take().is_some() {
             self.revision = self.revision.wrapping_add(1);
         }

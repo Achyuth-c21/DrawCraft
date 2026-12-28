@@ -23,7 +23,7 @@ pub(super) struct ShapeCanvas {
 }
 
 impl ShapeCanvas {
-    /// Forward canvas-origin gestures; return true only after committing a shape.
+    /// Forward canvas-origin gestures; return true when a one-shot tool should return to Select.
     pub(super) fn interact(
         &mut self,
         ui: &egui::Ui,
@@ -65,8 +65,8 @@ impl ShapeCanvas {
                         ..
                     } => {
                         self.engine.update_shape(canvas_point(*pos, screen));
-                        // A valid shape finishes the one-shot shape tool.
-                        if self.engine.finish_shape().is_some() {
+                        // Resolve a pen click versus a drawn stroke before choosing the next tool.
+                        if self.finish_pointer_gesture(kind) {
                             return true;
                         }
                     }
@@ -79,6 +79,24 @@ impl ShapeCanvas {
             }
             false
         })
+    }
+
+    /// Finish a canvas gesture and report whether the active tool should return to Select.
+    fn finish_pointer_gesture(&mut self, kind: ShapeKind) -> bool {
+        // A plain canvas click (including tiny pointer jitter) exits Pen without leaving a dot.
+        // Check the actual draft to avoid switching tools when a toolbar button is clicked.
+        if kind == ShapeKind::Pen
+            && self.engine.pen_preview().is_some_and(|points| {
+                points
+                    .first()
+                    .is_some_and(|first| points.iter().all(|point| first.distance(*point) < 2.))
+            })
+        {
+            self.engine.cancel_shape();
+            return true;
+        }
+        // Keep Pen active after a genuine stroke, and preserve the existing one-shot shape tools.
+        self.engine.finish_shape().is_some() && kind != ShapeKind::Pen
     }
 
     /// Route Select-tool clicks, movement and resizing without changing toolbar hit areas.
@@ -186,9 +204,10 @@ impl ShapeCanvas {
         // display density, or theme color changed; otherwise reuse the previous texture.
         if self.key != Some(key) {
             // Render all three shape kinds through the existing cached drawing layer.
+            // Cache only committed ink and ordinary shape drafts; the pen overlay below
+            // avoids clearing, rasterizing and uploading the whole canvas per pointer sample.
             self.texture = drawcraft_render::render_shapes(
                 self.engine.scene(),
-                // Draft includes the shape kind and angle, preserving the arrow drag direction.
                 self.engine.preview(),
                 // Tell the renderer which shape needs its selection outline.
                 self.engine.selected(),
@@ -225,6 +244,31 @@ impl ShapeCanvas {
                 Rect::from_min_max(Pos2::ZERO, Pos2::new(1., 1.)),
                 Color32::WHITE,
             );
+        }
+        // Paint the current stroke directly over the cached scene and beneath the floating panels.
+        // Egui already presents this vector geometry with the frame, so no full-size texture upload.
+        if let Some(points) = self.engine.pen_preview() {
+            paint_live_pen(ui, screen, points, color);
+        }
+    }
+}
+
+/// Paint the active freehand stroke with the same logical width as the committed ink.
+fn paint_live_pen(ui: &egui::Ui, screen: Rect, points: &[Point], color: Color32) {
+    let painter = ui.painter().with_clip_rect(screen);
+    // Convert canvas-local samples into the desktop's logical coordinates without resampling.
+    let positions: Vec<_> = points
+        .iter()
+        .map(|p| screen.min + egui::vec2(p.x as f32, p.y as f32))
+        .collect();
+    if let (Some(first), Some(last)) = (positions.first().copied(), positions.last().copied()) {
+        // Egui tessellates the path directly; round end caps match the saved pen stroke.
+        if positions.len() > 1 {
+            painter.add(egui::Shape::line(positions, egui::Stroke::new(2., color)));
+        }
+        painter.circle_filled(first, 1., color);
+        if first != last {
+            painter.circle_filled(last, 1., color);
         }
     }
 }
@@ -267,5 +311,28 @@ mod tests {
             resize_cursor(ResizeTarget::Edge(Edge::Right), std::f64::consts::FRAC_PI_2),
             egui::CursorIcon::ResizeVertical
         );
+    }
+
+    /// Consecutive pen drags remain active; a plain click switches back without extra ink.
+    #[test]
+    fn pen_click_returns_to_select_without_adding_ink() {
+        let mut canvas = ShapeCanvas::default();
+        for x in [20., 40.] {
+            canvas
+                .engine
+                .begin_shape(ShapeKind::Pen, Point::new(x, 20.));
+            canvas.engine.update_shape(Point::new(x + 10., 40.));
+            assert!(!canvas.finish_pointer_gesture(ShapeKind::Pen));
+        }
+        assert_eq!(canvas.engine.scene().shapes().len(), 2);
+        canvas
+            .engine
+            .begin_shape(ShapeKind::Pen, Point::new(100., 100.));
+        canvas.engine.update_shape(Point::new(100.5, 100.5));
+        assert!(canvas.finish_pointer_gesture(ShapeKind::Pen));
+        assert!(canvas.engine.pen_preview().is_none());
+        assert_eq!(canvas.engine.scene().shapes().len(), 2);
+        // A release from a press on a toolbar or no active draft must not exit Pen.
+        assert!(!canvas.finish_pointer_gesture(ShapeKind::Pen));
     }
 }
