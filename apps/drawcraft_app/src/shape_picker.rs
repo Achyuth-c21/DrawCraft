@@ -3,7 +3,7 @@
 use super::{GAP, Icon, PAD, Palette, paint_icon, panel};
 use eframe::egui::{self, Align2, CornerRadius, FontId, Pos2, Rect, Sense, StrokeKind, Vec2};
 
-/// The approved popup has three entries and no shortcut badges.
+/// The three available shapes share one slot; the popup omits the shape already shown.
 const SHAPES: [(Icon, &str); 3] = [
     (Icon::Rectangle, "Rectangle"),
     (Icon::Triangle, "Triangle"),
@@ -33,6 +33,12 @@ pub(super) fn is_shape(icon: Icon) -> bool {
     SHAPES.iter().any(|(candidate, _)| *candidate == icon)
 }
 
+/// Offer only the other shapes because the current shape already has a toolbar button.
+/// Filtering before positioning the rows keeps the popup compact and leaves no empty row.
+fn alternative_shapes(chosen: Icon) -> impl Iterator<Item = (Icon, &'static str)> + Clone {
+    SHAPES.into_iter().filter(move |(icon, _)| *icon != chosen)
+}
+
 /// Label the slot with the currently chosen shape without changing existing shortcut behavior.
 pub(super) fn shape_name(icon: Icon) -> &'static str {
     SHAPES
@@ -55,11 +61,14 @@ impl ShapePicker {
         let x = anchor
             .left()
             .clamp(screen.left(), (screen.right() - width).max(screen.left()));
+        // Size the popup from its visible alternatives so the current shape takes no space.
+        let alternatives = alternative_shapes(self.chosen);
+        let row_count = alternatives.clone().count() as f32;
         let menu = Rect::from_min_size(
             Pos2::new(x, toolbar.bottom() + GAP),
             Vec2::new(
                 width,
-                2. * PAD + SHAPES.len() as f32 * ROW_HEIGHT + (SHAPES.len() - 1) as f32 * GAP,
+                2. * PAD + row_count * ROW_HEIGHT + (row_count - 1.).max(0.) * GAP,
             ),
         );
         // The bridge prevents the menu disappearing when the mouse moves from the slot through its padding.
@@ -78,7 +87,8 @@ impl ShapePicker {
         // Use the existing palette and floating-panel style; no toolbar position or size changes.
         let painter = ui.painter().clone();
         panel(&painter, menu, colors, 1.);
-        for (index, (icon, label)) in SHAPES.into_iter().enumerate() {
+        // Enumerate the filtered choices so both rows occupy consecutive positions.
+        for (index, (icon, label)) in alternatives.enumerate() {
             let row = Rect::from_min_size(
                 menu.min + Vec2::new(PAD, PAD + index as f32 * (ROW_HEIGHT + GAP)),
                 Vec2::new(width - 2. * PAD, ROW_HEIGHT),
@@ -137,5 +147,18 @@ mod tests {
         );
         assert!(is_shape(Icon::Circle));
         assert!(!is_shape(Icon::Arrow));
+    }
+
+    /// Each displayed shape is absent from its own popup while both alternatives remain selectable.
+    #[test]
+    fn popup_omits_current_shape() {
+        for (chosen, _) in SHAPES {
+            let alternatives: Vec<_> = alternative_shapes(chosen).map(|(icon, _)| icon).collect();
+            assert_eq!(alternatives.len(), 2);
+            assert!(!alternatives.contains(&chosen));
+            for (other, _) in SHAPES {
+                assert_eq!(alternatives.contains(&other), other != chosen);
+            }
+        }
     }
 }
