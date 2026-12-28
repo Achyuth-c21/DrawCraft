@@ -1,6 +1,6 @@
 //! CPU rasterization for the rectangle drawing milestone.
 
-use drawcraft_scene::{Rect, Scene};
+use drawcraft_scene::{Rect, Scene, transform};
 use tiny_skia::{Paint, PathBuilder, Pixmap, Stroke, Transform};
 
 /// Render committed rectangles and the transient preview into a transparent RGBA layer.
@@ -30,9 +30,14 @@ pub fn render_rectangles(
         width: 2.,
         ..Stroke::default()
     };
-    let transform = Transform::from_scale(pixels_per_point, pixels_per_point);
     // Rasterize only valid shapes; an initial zero-area draft is harmless.
-    for bounds in scene.rectangles().iter().map(|r| r.bounds).chain(preview) {
+    // Include each committed object's angle; drafts retain the original unrotated rendering.
+    for (bounds, angle) in scene
+        .rectangles()
+        .iter()
+        .map(|r| (r.bounds, r.angle))
+        .chain(preview.map(|bounds| (bounds, 0.)))
+    {
         if let Some(rect) = tiny_skia::Rect::from_ltrb(
             bounds.x0 as f32,
             bounds.y0 as f32,
@@ -40,33 +45,107 @@ pub fn render_rectangles(
             bounds.y1 as f32,
         ) {
             let path = PathBuilder::from_rect(rect);
-            pixmap.stroke_path(&path, &paint, &stroke, transform, None);
+            // Rotate in logical canvas space before applying display density.
+            pixmap.stroke_path(
+                &path,
+                &paint,
+                &stroke,
+                object_transform(bounds, angle, pixels_per_point),
+                None,
+            );
         }
     }
-    // Selection is a thin blue bounding outline, separate from the object's own stroke.
+    // Match the legacy selection: a neutral outline separate from the shape stroke.
     if let Some(rectangle) = scene.rectangles().iter().find(|r| Some(r.id) == selected) {
-        let bounds = rectangle.bounds.inflate(4., 4.);
+        // Reuse shared selection geometry so the four-point gap and handle hit targets agree.
+        let bounds = transform::selection_bounds(rectangle.bounds);
+        // The outline and all handles rotate together with the object around the same center.
+        let selection_transform =
+            object_transform(rectangle.bounds, rectangle.angle, pixels_per_point);
         if let Some(rect) = tiny_skia::Rect::from_ltrb(
             bounds.x0 as f32,
             bounds.y0 as f32,
             bounds.x1 as f32,
             bounds.y1 as f32,
         ) {
-            paint.set_color_rgba8(91, 125, 230, 255);
+            // Keep the existing theme stroke color rather than replacing it with blue.
             let outline = Stroke {
-                width: 1.5,
+                width: 1.,
                 ..Stroke::default()
             };
             pixmap.stroke_path(
                 &PathBuilder::from_rect(rect),
                 &paint,
                 &outline,
-                transform,
+                selection_transform,
                 None,
+            );
+            // Paint the five dots from the same geometry used to identify resize hits.
+            paint_transform_handles(
+                &mut pixmap,
+                rectangle.bounds,
+                &paint,
+                selection_transform,
+                color,
             );
         }
     }
     Some(pixmap)
+}
+
+/// Compose local rotation (tiny-skia uses degrees) with physical display scaling.
+fn object_transform(bounds: Rect, angle: f64, density: f32) -> Transform {
+    let center = bounds.center();
+    Transform::from_rotate_at(angle.to_degrees() as f32, center.x as f32, center.y as f32)
+        .post_scale(density, density)
+}
+
+/// Match the legacy handles: four hollow rounded squares and an unconnected hollow circle.
+fn paint_transform_handles(
+    pixmap: &mut Pixmap,
+    bounds: Rect,
+    paint: &Paint<'_>,
+    scale: Transform,
+    color: [u8; 4],
+) {
+    // Use the opposite surface tone so the handle fill obscures the selection line behind it.
+    let mut fill = Paint::default();
+    let surface = if color[0] > 128 { 23 } else { 255 };
+    fill.set_color_rgba8(surface, surface, surface, 255);
+    fill.anti_alias = true;
+    let border = Stroke {
+        width: 1.,
+        ..Stroke::default()
+    };
+    let r = transform::HANDLE_RADIUS as f32;
+    for corner in transform::Corner::ALL {
+        let p = transform::corner_handle(bounds, corner);
+        let (x, y) = (p.x as f32, p.y as f32);
+        let (l, t, rr, b) = (x - r, y - r, x + r, y + r);
+        // Small rounded corners match the old outlined square handles.
+        let q = 1.5;
+        let mut path = PathBuilder::new();
+        path.move_to(l + q, t);
+        path.line_to(rr - q, t);
+        path.quad_to(rr, t, rr, t + q);
+        path.line_to(rr, b - q);
+        path.quad_to(rr, b, rr - q, b);
+        path.line_to(l + q, b);
+        path.quad_to(l, b, l, b - q);
+        path.line_to(l, t + q);
+        path.quad_to(l, t, l + q, t);
+        path.close();
+        if let Some(path) = path.finish() {
+            pixmap.fill_path(&path, &fill, tiny_skia::FillRule::Winding, scale, None);
+            pixmap.stroke_path(&path, paint, &border, scale, None);
+        }
+    }
+    // No stem: keep the approved separate rotation circle, now rotating with the selection.
+    let rotation = transform::rotation_handle(bounds);
+    if let Some(dot) = PathBuilder::from_circle(rotation.x as f32, rotation.y as f32, r) {
+        pixmap.fill_path(&dot, &fill, tiny_skia::FillRule::Winding, scale, None);
+        pixmap.stroke_path(&dot, paint, &border, scale, None);
+    }
 }
 
 #[cfg(test)]
@@ -87,7 +166,7 @@ mod tests {
         assert_eq!(pixmap.pixel(0, 0).unwrap().alpha(), 0);
     }
 
-    /// Selection adds a blue outline outside the shape without changing its geometry.
+    /// Selection adds a neutral outline outside the shape without changing its geometry.
     #[test]
     fn selected_rectangle_has_outline() {
         let mut scene = Scene::default();
@@ -96,7 +175,50 @@ mod tests {
             render_rectangles(&scene, None, Some(rect.id), 100, 100, 1., [32, 33, 36, 255])
                 .unwrap();
         let outline = pixmap.pixel(6, 20).unwrap();
-        assert!(outline.blue() > outline.red());
+        // Neutral outline replaces blue; its dark stroke must still be visible.
+        assert!(outline.alpha() > 0);
+        assert!(outline.red() < 80);
         assert_eq!(pixmap.pixel(25, 20).unwrap().alpha(), 0);
+    }
+
+    /// Every corner and the rotation dot are rasterized at the shared handle centers.
+    #[test]
+    fn five_transform_handles_are_visible() {
+        let mut scene = Scene::default();
+        let rectangle = scene
+            .add_rectangle(Rect::new(40., 40., 100., 100.))
+            .unwrap();
+        let pixmap = render_rectangles(
+            &scene,
+            None,
+            Some(rectangle.id),
+            150,
+            150,
+            1.,
+            [32, 33, 36, 255],
+        )
+        .unwrap();
+        for point in transform::Corner::ALL
+            .into_iter()
+            .map(|corner| transform::corner_handle(rectangle.bounds, corner))
+            .chain([transform::rotation_handle(rectangle.bounds)])
+        {
+            let pixel = pixmap.pixel(point.x as u32, point.y as u32).unwrap();
+            // Hollow handles have an opaque light center, not a solid blue dot.
+            assert_eq!(pixel.alpha(), 255);
+            assert!(pixel.red() > 200);
+        }
+    }
+
+    /// A rotated rectangle paints its newly oriented border rather than the old one.
+    #[test]
+    fn rotated_rectangle_rasterizes() {
+        let mut scene = Scene::default();
+        let r = scene.add_rectangle(Rect::new(20., 40., 80., 60.)).unwrap();
+        scene.set_rectangle_angle(r.id, std::f64::consts::FRAC_PI_2);
+        let pixmap =
+            render_rectangles(&scene, None, None, 100, 100, 1., [32, 33, 36, 255]).unwrap();
+        assert!(pixmap.pixel(40, 50).unwrap().alpha() > 0);
+        assert_eq!(pixmap.pixel(20, 50).unwrap().alpha(), 0);
     }
 }

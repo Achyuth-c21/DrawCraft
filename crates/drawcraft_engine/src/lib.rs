@@ -1,6 +1,12 @@
 //! Shared rectangle editing commands. No desktop or rendering dependency.
 
-use drawcraft_scene::{Point, Rect, Rectangle, Scene};
+use drawcraft_scene::{Point, Rect, Rectangle, Scene, transform};
+
+mod resize;
+// Keep rotation calculation separate from the existing move and resize code.
+mod rotate;
+use resize::ResizeDrag;
+use rotate::RotationDrag;
 
 /// An in-progress drag, independent of committed scene objects.
 #[derive(Clone, Copy, Debug)]
@@ -31,6 +37,10 @@ pub struct Engine {
     revision: u64,
     selected: Option<u64>,
     movement: Option<MoveDrag>,
+    // Resize is a separate gesture so it never competes with dragging the whole object.
+    resizing: Option<ResizeDrag>,
+    // An independent rotation gesture cannot compete with movement or resize.
+    rotating: Option<RotationDrag>,
 }
 
 impl Engine {
@@ -52,7 +62,8 @@ impl Engine {
     /// A mouse press starts a transient gesture in canvas coordinates.
     pub fn begin_rectangle(&mut self, point: Point) {
         if point.is_finite() {
-            self.cancel_move();
+            // Cancel either kind of selection drag before starting a new shape.
+            self.cancel_selection_drag();
             self.selected = None;
             self.drag = Some(RectangleDrag {
                 start: point,
@@ -103,7 +114,33 @@ impl Engine {
         if !point.is_finite() {
             return;
         }
-        self.cancel_move();
+        // Check handles before ordinary hit testing; they sit outside the shape itself.
+        self.cancel_selection_drag();
+        if let Some(original) = self
+            .scene
+            .rectangles()
+            .iter()
+            .find(|r| Some(r.id) == self.selected)
+            .copied()
+        {
+            // Hit-test handles in the rectangle's local axes, even after rotation.
+            let local = transform::rotate_point(point, original.bounds.center(), -original.angle);
+            if let Some(target) = transform::hit_resize_target(original.bounds, local) {
+                self.resizing = Some(ResizeDrag {
+                    original,
+                    target,
+                    anchor: point,
+                });
+                return;
+            }
+            // The previously inactive circle now starts a center-pivot rotation gesture.
+            if transform::rotation_handle(original.bounds).distance(local)
+                <= transform::HANDLE_HIT_RADIUS
+            {
+                self.rotating = Some(RotationDrag::new(original, point));
+                return;
+            }
+        }
         let hit = self.scene.rectangle_at(point);
         let selected = hit.map(|rectangle| rectangle.id);
         if self.selected != selected {
@@ -147,8 +184,102 @@ impl Engine {
 
     /// Deselect without changing any committed geometry.
     pub fn clear_selection(&mut self) {
-        self.cancel_move();
+        // Escape cancels whichever selection gesture is active before deselecting.
+        self.cancel_selection_drag();
         if self.selected.take().is_some() {
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+}
+
+impl Engine {
+    /// Return the active resize target or hovered target, for directional desktop cursors.
+    pub fn resize_target_at(&self, point: Point) -> Option<transform::ResizeTarget> {
+        self.resizing.map(|drag| drag.target).or_else(|| {
+            self.scene
+                .rectangles()
+                .iter()
+                .find(|r| Some(r.id) == self.selected)
+                .and_then(|r| {
+                    // The cursor must follow the rotated handles, not the old unrotated bounds.
+                    transform::hit_resize_target(
+                        r.bounds,
+                        transform::rotate_point(point, r.bounds.center(), -r.angle),
+                    )
+                })
+        })
+    }
+
+    /// Whether the rotation handle is hovered or currently being dragged.
+    pub fn rotation_handle_at(&self, point: Point) -> bool {
+        self.rotating.is_some()
+            || self
+                .scene
+                .rectangles()
+                .iter()
+                .find(|r| Some(r.id) == self.selected)
+                .is_some_and(|r| {
+                    let local = transform::rotate_point(point, r.bounds.center(), -r.angle);
+                    transform::rotation_handle(r.bounds).distance(local)
+                        <= transform::HANDLE_HIT_RADIUS
+                })
+    }
+
+    /// The selected angle lets the app orient the resize cursor with the shape.
+    pub fn selected_angle(&self) -> f64 {
+        self.scene
+            .rectangles()
+            .iter()
+            .find(|r| Some(r.id) == self.selected)
+            .map_or(0., |r| r.angle)
+    }
+
+    /// Dispatch pointer movement to the active editing gesture without mixing move and resize.
+    pub fn update_selection_drag(&mut self, point: Point) {
+        // Rotation takes its own path before resize or ordinary movement.
+        if let Some(drag) = self.rotating {
+            if let Some(angle) = drag.angle(point)
+                && self.scene.set_rectangle_angle(drag.original.id, angle)
+            {
+                self.revision = self.revision.wrapping_add(1);
+            }
+        } else if let Some(drag) = self.resizing {
+            if point.is_finite()
+                && self
+                    .scene
+                    .set_rectangle_bounds(drag.original.id, drag.bounds(point))
+            {
+                self.revision = self.revision.wrapping_add(1);
+            }
+        } else {
+            self.update_move(point);
+        }
+    }
+
+    /// Finish either a move or resize without affecting the selected object ID.
+    pub fn finish_selection_drag(&mut self) {
+        self.finish_move();
+        self.resizing = None;
+        // End rotation on the same pointer release as the other transforms.
+        self.rotating = None;
+    }
+
+    /// Restore the original bounds if the resize is canceled, just as with movement.
+    pub fn cancel_selection_drag(&mut self) {
+        self.cancel_move();
+        // Escape or lost focus restores the original angle as well as canceling geometry edits.
+        if let Some(drag) = self.rotating.take()
+            && self
+                .scene
+                .set_rectangle_angle(drag.original.id, drag.original.angle)
+        {
+            self.revision = self.revision.wrapping_add(1);
+        }
+        if let Some(drag) = self.resizing.take()
+            && self
+                .scene
+                .set_rectangle_bounds(drag.original.id, drag.original.bounds)
+        {
             self.revision = self.revision.wrapping_add(1);
         }
     }
@@ -224,5 +355,142 @@ mod tests {
         engine.update_move(Point::new(100., 100.));
         engine.cancel_move();
         assert_eq!(engine.scene().rectangles(), &[original]);
+    }
+
+    /// All four handles resize from the opposite corner; the selected ID remains unchanged.
+    #[test]
+    fn resize_corners_keep_opposite_corner_fixed() {
+        for corner in transform::Corner::ALL {
+            let mut engine = Engine::default();
+            engine.begin_rectangle(Point::new(100., 100.));
+            engine.update_rectangle(Point::new(200., 200.));
+            let original = engine.finish_rectangle().unwrap();
+            let handle = transform::corner_handle(original.bounds, corner);
+            let fixed = corner.opposite().point(original.bounds);
+            let original_corner = corner.point(original.bounds);
+            let delta = (original_corner - fixed) * 0.5;
+            engine.begin_selection(handle);
+            engine.update_selection_drag(handle + delta);
+            engine.finish_selection_drag();
+            let resized = engine.scene().rectangles()[0];
+            assert_eq!(resized.id, original.id);
+            assert_eq!(corner.opposite().point(resized.bounds), fixed);
+            assert_eq!(resized.bounds.width(), 150.);
+            assert_eq!(resized.bounds.height(), 150.);
+            assert_eq!(engine.selected(), Some(original.id));
+        }
+    }
+
+    /// Escape restores a resized rectangle and cancels an unfinished rotation.
+    #[test]
+    fn cancel_resize_and_rotation() {
+        let mut engine = Engine::default();
+        engine.begin_rectangle(Point::new(10., 10.));
+        engine.update_rectangle(Point::new(60., 60.));
+        let original = engine.finish_rectangle().unwrap();
+        let handle = transform::corner_handle(original.bounds, transform::Corner::BottomRight);
+        engine.begin_selection(handle);
+        engine.update_selection_drag(Point::new(120., 120.));
+        engine.cancel_selection_drag();
+        assert_eq!(engine.scene().rectangles(), &[original]);
+        engine.begin_selection(transform::rotation_handle(original.bounds));
+        engine.update_selection_drag(Point::new(300., 300.));
+        // Rotation is now active, so cancel to verify that both geometry and angle restore.
+        engine.cancel_selection_drag();
+        assert_eq!(engine.scene().rectangles(), &[original]);
+        assert_eq!(engine.selected(), Some(original.id));
+    }
+
+    /// Edge resize changes only the applicable dimension, with the opposite side fixed.
+    #[test]
+    fn edge_resize_preserves_other_dimension() {
+        let mut engine = Engine::default();
+        engine.begin_rectangle(Point::new(100., 100.));
+        engine.update_rectangle(Point::new(200., 200.));
+        engine.finish_rectangle().unwrap();
+        let right = Point::new(204., 150.);
+        assert_eq!(
+            engine.resize_target_at(right),
+            Some(transform::ResizeTarget::Edge(transform::Edge::Right))
+        );
+        engine.begin_selection(right);
+        engine.update_selection_drag(Point::new(254., 180.));
+        engine.finish_selection_drag();
+        assert_eq!(
+            engine.scene().rectangles()[0].bounds,
+            Rect::new(100., 100., 250., 200.)
+        );
+    }
+
+    /// Turning the handle by a quarter-turn keeps the center and dimensions unchanged.
+    #[test]
+    fn rotate_quarter_turn_and_select_rotated_shape() {
+        let mut engine = Engine::default();
+        engine.begin_rectangle(Point::new(100., 100.));
+        engine.update_rectangle(Point::new(200., 140.));
+        let original = engine.finish_rectangle().unwrap();
+        let center = original.bounds.center();
+        let handle = transform::rotation_handle(original.bounds);
+        engine.begin_selection(handle);
+        engine.update_selection_drag(transform::rotate_point(
+            handle,
+            center,
+            std::f64::consts::FRAC_PI_2,
+        ));
+        engine.finish_selection_drag();
+        let rotated = engine.scene().rectangles()[0];
+        assert_eq!(rotated.bounds, original.bounds);
+        assert!((rotated.angle - std::f64::consts::FRAC_PI_2).abs() < 1e-9);
+        engine.clear_selection();
+        engine.begin_selection(Point::new(150., 160.));
+        assert_eq!(engine.selected(), Some(original.id));
+        engine.update_selection_drag(Point::new(160., 170.));
+        engine.finish_selection_drag();
+        assert_eq!(
+            engine.scene().rectangles()[0].bounds.center(),
+            Point::new(160., 130.)
+        );
+    }
+
+    /// Resizing a rotated rectangle retains the opposite corner in world coordinates.
+    #[test]
+    fn rotated_resize_keeps_world_anchor() {
+        let mut engine = Engine::default();
+        engine.begin_rectangle(Point::new(100., 100.));
+        engine.update_rectangle(Point::new(200., 160.));
+        let original = engine.finish_rectangle().unwrap();
+        let center = original.bounds.center();
+        let handle = transform::rotation_handle(original.bounds);
+        engine.begin_selection(handle);
+        engine.update_selection_drag(transform::rotate_point(
+            handle,
+            center,
+            std::f64::consts::FRAC_PI_2,
+        ));
+        engine.finish_selection_drag();
+        let before = engine.scene().rectangles()[0];
+        let corner = transform::Corner::BottomRight;
+        let fixed_before = transform::rotate_point(
+            corner.opposite().point(before.bounds),
+            before.bounds.center(),
+            before.angle,
+        );
+        let handle = transform::rotate_point(
+            transform::corner_handle(before.bounds, corner),
+            before.bounds.center(),
+            before.angle,
+        );
+        engine.begin_selection(handle);
+        engine.update_selection_drag(Point::new(handle.x - 30., handle.y + 50.));
+        engine.finish_selection_drag();
+        let after = engine.scene().rectangles()[0];
+        let fixed_after = transform::rotate_point(
+            corner.opposite().point(after.bounds),
+            after.bounds.center(),
+            after.angle,
+        );
+        assert!(fixed_before.distance(fixed_after) < 1e-8);
+        assert!((after.bounds.width() - 150.).abs() < 1e-8);
+        assert!((after.bounds.height() - 90.).abs() < 1e-8);
     }
 }

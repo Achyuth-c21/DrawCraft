@@ -72,7 +72,7 @@ impl RectangleCanvas {
         })
     }
 
-    /// Route Select-tool gestures to the engine without changing toolbar hit areas.
+    /// Route Select-tool clicks, movement and resizing without changing toolbar hit areas.
     pub(super) fn interact_selection(
         &mut self,
         ui: &egui::Ui,
@@ -81,7 +81,8 @@ impl RectangleCanvas {
         enabled: bool,
     ) {
         if !enabled || !ui.input(|i| i.focused) {
-            self.engine.cancel_move();
+            // Cancel either a move or resize, not just movement.
+            self.engine.cancel_selection_drag();
             return;
         }
         if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -99,26 +100,50 @@ impl RectangleCanvas {
                     } if screen.contains(*pos) && !occupied.iter().any(|r| r.contains(*pos)) => {
                         self.engine.begin_selection(canvas_point(*pos, screen));
                     }
-                    egui::Event::PointerMoved(pos) => {
-                        self.engine.update_move(canvas_point(*pos, screen))
-                    }
+                    // Use the shared selection dispatcher instead of movement alone.
+                    egui::Event::PointerMoved(pos) => self
+                        .engine
+                        .update_selection_drag(canvas_point(*pos, screen)),
                     egui::Event::PointerButton {
                         pos,
                         button: egui::PointerButton::Primary,
                         pressed: false,
                         ..
                     } => {
-                        self.engine.update_move(canvas_point(*pos, screen));
-                        self.engine.finish_move();
+                        self.engine
+                            .update_selection_drag(canvas_point(*pos, screen));
+                        // Finish the active gesture, whether it moves or resizes the shape.
+                        self.engine.finish_selection_drag();
                     }
                     _ => {}
                 }
             }
             // Losing the release must not leave a movement gesture stuck to the pointer.
             if !input.pointer.primary_down() {
-                self.engine.cancel_move();
+                // Cancel either a move or resize, not just movement.
+                self.engine.cancel_selection_drag();
             }
         });
+        // Use the rotated handle geometry to choose a cursor, while leaving panel cursors alone.
+        if let Some(pos) = ui.input(|i| i.pointer.hover_pos())
+            && screen.contains(pos)
+            && !occupied.iter().any(|r| r.contains(pos))
+        {
+            let point = canvas_point(pos, screen);
+            if self.engine.rotation_handle_at(point) {
+                // The formerly inactive top dot now shows a grab cursor while rotating.
+                ui.ctx()
+                    .set_cursor_icon(if ui.input(|i| i.pointer.primary_down()) {
+                        egui::CursorIcon::Grabbing
+                    } else {
+                        egui::CursorIcon::Grab
+                    });
+            } else if let Some(target) = self.engine.resize_target_at(point) {
+                // Adjust the previous fixed resize arrows according to the selected object's angle.
+                ui.ctx()
+                    .set_cursor_icon(resize_cursor(target, self.engine.selected_angle()));
+            }
+        }
     }
 
     /// Paint the transparent drawing layer between the background and floating panels.
@@ -182,4 +207,39 @@ impl RectangleCanvas {
 fn canvas_point(pos: Pos2, screen: Rect) -> Point {
     let offset = pos - screen.min;
     Point::new(f64::from(offset.x), f64::from(offset.y))
+}
+
+/// Quantize the rotated resize axis to the nearest native double-arrow cursor.
+fn resize_cursor(target: drawcraft_scene::transform::ResizeTarget, angle: f64) -> egui::CursorIcon {
+    use drawcraft_scene::transform::{Corner, Edge, ResizeTarget};
+    let axis = match target {
+        ResizeTarget::Corner(Corner::TopLeft | Corner::BottomRight) => std::f64::consts::FRAC_PI_4,
+        ResizeTarget::Corner(Corner::TopRight | Corner::BottomLeft) => -std::f64::consts::FRAC_PI_4,
+        ResizeTarget::Edge(Edge::Left | Edge::Right) => 0.,
+        ResizeTarget::Edge(Edge::Top | Edge::Bottom) => std::f64::consts::FRAC_PI_2,
+    };
+    match (((axis + angle) / std::f64::consts::FRAC_PI_4).round() as i32).rem_euclid(4) {
+        0 => egui::CursorIcon::ResizeHorizontal,
+        1 => egui::CursorIcon::ResizeNwSe,
+        2 => egui::CursorIcon::ResizeVertical,
+        _ => egui::CursorIcon::ResizeNeSw,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use drawcraft_scene::transform::{Edge, ResizeTarget};
+    /// A horizontal local resize becomes vertical when the rectangle turns 90 degrees.
+    #[test]
+    fn resize_cursor_rotates_with_object() {
+        assert_eq!(
+            resize_cursor(ResizeTarget::Edge(Edge::Right), 0.),
+            egui::CursorIcon::ResizeHorizontal
+        );
+        assert_eq!(
+            resize_cursor(ResizeTarget::Edge(Edge::Right), std::f64::consts::FRAC_PI_2),
+            egui::CursorIcon::ResizeVertical
+        );
+    }
 }

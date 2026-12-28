@@ -2,11 +2,16 @@
 
 pub use kurbo::{Point, Rect};
 
+// Share handle positions with both the renderer and editing engine.
+pub mod transform;
+
 /// A rectangle with a stable scene-local identifier and normalized canvas bounds.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Rectangle {
     pub id: u64,
     pub bounds: Rect,
+    // Rotation in radians about the center; the unrotated bounds retain width and height.
+    pub angle: f64,
 }
 
 /// The editable drawing and its next object identifier.
@@ -27,7 +32,11 @@ impl Scene {
         self.rectangles
             .iter()
             .rev()
-            .find(|r| r.bounds.contains(point))
+            // Convert the pointer to the object's local axes before testing its bounds.
+            .find(|r| {
+                r.bounds
+                    .contains(transform::rotate_point(point, r.bounds.center(), -r.angle))
+            })
             .copied()
     }
 
@@ -46,6 +55,21 @@ impl Scene {
         true
     }
 
+    /// Change only the orientation, leaving object ID, center, and dimensions untouched.
+    pub fn set_rectangle_angle(&mut self, id: u64, angle: f64) -> bool {
+        if !angle.is_finite() {
+            return false;
+        }
+        let Some(rectangle) = self.rectangles.iter_mut().find(|r| r.id == id) else {
+            return false;
+        };
+        if rectangle.angle == angle {
+            return false;
+        }
+        rectangle.angle = angle;
+        true
+    }
+
     /// Store a valid rectangle; reject non-finite or zero-area geometry.
     pub fn add_rectangle(&mut self, bounds: Rect) -> Option<Rectangle> {
         if !bounds.is_finite() || bounds.width() <= 0.0 || bounds.height() <= 0.0 {
@@ -53,7 +77,12 @@ impl Scene {
         }
         let id = self.next_id.checked_add(1)?;
         self.next_id = id;
-        let rectangle = Rectangle { id, bounds };
+        // Newly drawn rectangles start unrotated, preserving existing drawing behavior.
+        let rectangle = Rectangle {
+            id,
+            bounds,
+            angle: 0.,
+        };
         self.rectangles.push(rectangle);
         Some(rectangle)
     }
