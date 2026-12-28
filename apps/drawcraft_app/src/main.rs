@@ -10,6 +10,11 @@ mod icons;
 mod laser;
 // Native file-picker state remains independent of all existing toolbar controls.
 mod image_import;
+// Native document operations share a background file adapter.
+mod document_files;
+// The approved document menu is a separate, theme-aware overlay.
+mod document_menu;
+use document_files::{DocumentFiles, FileAction, FileResult};
 // Keep selected-image and path live rendering independent of the existing shape raster cache.
 mod interaction_overlay;
 // Renamed the rectangle-only adapter to reflect its shared shape behavior.
@@ -45,6 +50,12 @@ const MIN_WINDOW_WIDTH: f32 = COMPACT_THRESHOLD - 16.0 * (BUTTON_W - MIN_BUTTON_
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 enum Icon {
     Menu,
+    NewDrawing,
+    OpenDrawing,
+    RecentDrawings,
+    SaveDrawing,
+    Collaborate,
+    Settings,
     Lock,
     Hand,
     Select,
@@ -148,6 +159,14 @@ struct DrawCraft {
     shape_picker: shape_picker::ShapePicker,
     // Track a pending image dialog/decoding task without blocking the canvas.
     image_import: image_import::ImageImport,
+    // Native save/open path, dirty baseline and menu visibility.
+    files: DocumentFiles,
+    file_menu_open: bool,
+    allow_close: bool,
+    file_notice: Option<String>,
+    // In-app unsaved-changes decision; a successful Save resumes the pending action.
+    confirm_file_action: Option<FileAction>,
+    after_save: Option<FileAction>,
     // Drawing state lives in the shared engine; the adapter handles desktop presentation.
     shape_canvas: shape_canvas::ShapeCanvas,
     // Preview the two visual settings directly in the blank canvas.
@@ -165,6 +184,12 @@ impl Default for DrawCraft {
             shape_picker: shape_picker::ShapePicker::default(),
             // No image dialog is open when DrawCraft starts.
             image_import: image_import::ImageImport::default(),
+            files: DocumentFiles::default(),
+            file_menu_open: false,
+            allow_close: false,
+            file_notice: None,
+            confirm_file_action: None,
+            after_save: None,
             // Initialize the same shared engine and raster cache under the generalized name.
             shape_canvas: shape_canvas::ShapeCanvas::default(),
             dark: false,
@@ -356,10 +381,84 @@ impl eframe::App for DrawCraft {
         let colors = Palette::new(self.dark);
         let screen = ui.max_rect();
         self.paint_canvas(ui, screen, colors);
-        // Document shortcuts run before pointer handling, except during native text input.
-        self.shape_canvas.history_shortcuts(ui);
+        // Apply completed file operations before drawing the next frame.
+        if let Some(result) = self.files.poll() {
+            match result {
+                Ok(Some(FileResult::Saved(path, scene))) => {
+                    self.files.saved(path, scene);
+                    if let Some(action) = self.after_save.take() {
+                        self.start_file_action(action, ui.ctx());
+                    }
+                }
+                Ok(Some(FileResult::Opened(path, scene))) => {
+                    match self.shape_canvas.open_document(scene.clone()) {
+                        Ok(()) => {
+                            self.files.saved(path, scene);
+                            self.active = Icon::Select;
+                        }
+                        Err(message) => self.file_notice = Some(message),
+                    }
+                }
+                Ok(Some(FileResult::New)) => {
+                    match self
+                        .shape_canvas
+                        .open_document(drawcraft_scene::Scene::default())
+                    {
+                        Ok(()) => {
+                            self.files.new_document();
+                            self.active = Icon::Select;
+                        }
+                        Err(message) => self.file_notice = Some(message),
+                    }
+                }
+                Ok(Some(FileResult::Close)) => {
+                    self.allow_close = true;
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                Ok(None) => {
+                    self.after_save = None;
+                }
+                Err(message) => {
+                    self.after_save = None;
+                    self.file_notice = Some(message);
+                }
+            }
+        }
+        // Guard unsaved changes on ordinary operating-system window close.
+        if ui.input(|i| i.viewport().close_requested()) && !self.allow_close {
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.start_file_action(FileAction::Close, ui.ctx());
+        }
+        if !self.files.busy() && self.file_notice.is_none() && self.confirm_file_action.is_none() {
+            // Consume the more specific Save As shortcut before the ordinary Save shortcut.
+            let action = ui.input_mut(|i| {
+                if i.consume_key(
+                    egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                    egui::Key::S,
+                ) {
+                    Some(FileAction::SaveAs)
+                } else if i.consume_key(egui::Modifiers::COMMAND, egui::Key::S) {
+                    Some(FileAction::Save)
+                } else if i.consume_key(egui::Modifiers::COMMAND, egui::Key::O) {
+                    Some(FileAction::Open)
+                } else if i.consume_key(egui::Modifiers::COMMAND, egui::Key::N) {
+                    Some(FileAction::New)
+                } else {
+                    None
+                }
+            });
+            if let Some(action) = action {
+                self.start_file_action(action, ui.ctx());
+            }
+            if !self.files.busy() && !self.file_menu_open && self.confirm_file_action.is_none() {
+                self.shape_canvas.history_shortcuts(ui);
+            }
+        }
         // Consume the decoded asset once and place it centered in the unchanged canvas.
-        if let Some(result) = self.image_import.poll() {
+        if !self.files.busy()
+            && let Some(result) = self.image_import.poll()
+        {
             match result {
                 Ok(Some(image)) => {
                     let bounds = image_import::placement(&image, screen);
@@ -396,11 +495,19 @@ impl eframe::App for DrawCraft {
             // When the popup is closed, an empty rectangle blocks no canvas input.
             popup.unwrap_or(Rect::NOTHING),
         ];
-        // Laser traces are presentation-only and never pass input to saved drawing tools.
-        if self
-            .shape_canvas
-            .interact_laser(ui, screen, &occupied, self.active == Icon::Laser)
+        // Block canvas input behind file dialogs and the title menu.
+        if self.files.busy()
+            || self.file_menu_open
+            || self.file_notice.is_some()
+            || self.confirm_file_action.is_some()
         {
+            // No document changes while a file operation is pending.
+        } else if self.shape_canvas.interact_laser(
+            ui,
+            screen,
+            &occupied,
+            self.active == Icon::Laser,
+        ) {
             // Keep the presentation tool active.
             // Erasing consumes its own canvas gesture and stays active for consecutive objects.
         } else if self.shape_canvas.interact_eraser(
@@ -469,11 +576,62 @@ impl eframe::App for DrawCraft {
         self.shape_canvas
             .paint_table_editor(ui, screen, colors.text);
 
+        // Disable control activation while a native document dialog owns the input.
+        if self.files.busy() || self.file_notice.is_some() || self.confirm_file_action.is_some() {
+            ui.disable();
+        }
         // Reuse the width calculated for popup hit testing above.
         self.paint_title_panel(ui, title_rect, colors, scale);
         self.paint_tools_panel(ui, tools_rect, colors, button_width, scale);
         self.paint_utility_panel(ui, utility_rect, colors, button_width, scale);
         self.paint_bottom_panels(ui, screen, colors);
+        // Unsaved-change confirmation is inside DrawCraft, never hidden behind the desktop window.
+        if let Some(action) = self.confirm_file_action {
+            let mut choice = None;
+            egui::Window::new("Unsaved drawing")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ui.ctx(), |ui| {
+                    ui.label("Save changes before leaving this drawing?");
+                    ui.horizontal(|ui| {
+                        if ui.button("Save").clicked() {
+                            choice = Some(1);
+                        }
+                        if ui.button("Discard changes").clicked() {
+                            choice = Some(2);
+                        }
+                        if ui.button("Cancel").clicked() {
+                            choice = Some(3);
+                        }
+                    });
+                });
+            if let Some(choice) = choice {
+                self.confirm_file_action = None;
+                if choice == 1 {
+                    self.after_save = Some(action);
+                    self.start_file_action(FileAction::Save, ui.ctx());
+                } else if choice == 2 {
+                    // Discard permission applies only if the requested New/Open/Close succeeds.
+                    let scene = self.shape_canvas.document_snapshot();
+                    self.files.start(action, scene, ui.ctx());
+                }
+            }
+        }
+        // In-app feedback avoids native error dialogs appearing behind the main window.
+        if let Some(message) = self.file_notice.clone() {
+            egui::Window::new("Drawing file")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ui.ctx(), |ui| {
+                    ui.set_max_width(420.);
+                    ui.label(message);
+                    if ui.button("OK").clicked() {
+                        self.file_notice = None;
+                    }
+                });
+        }
     }
 }
 
@@ -504,8 +662,37 @@ impl DrawCraft {
         }
     }
 
+    /// Capture completed edits and start one native document operation.
+    fn start_file_action(&mut self, action: FileAction, ctx: &egui::Context) {
+        if self.files.busy()
+            || self.image_import.busy()
+            || self.confirm_file_action.is_some()
+            || self.file_notice.is_some()
+        {
+            return;
+        }
+        self.file_menu_open = false;
+        let scene = self.shape_canvas.document_snapshot();
+        // Prompt before opening the native picker; canceling the picker leaves the scene intact.
+        if matches!(
+            action,
+            FileAction::New | FileAction::Open | FileAction::Close
+        ) && self.files.dirty(&scene)
+        {
+            self.confirm_file_action = Some(action);
+        } else {
+            self.files.start(action, scene, ctx);
+        }
+    }
+
     /// Paint the menu and available filename/folder text within the title panel.
-    fn paint_title_panel(&self, ui: &mut egui::Ui, title_rect: Rect, colors: Palette, scale: f32) {
+    fn paint_title_panel(
+        &mut self,
+        ui: &mut egui::Ui,
+        title_rect: Rect,
+        colors: Palette,
+        scale: f32,
+    ) {
         let top = title_rect.top();
         let p = ui.painter().clone();
         // Title panel: hamburger menu plus the placeholder name and folder.
@@ -514,7 +701,24 @@ impl DrawCraft {
             title_rect.min + Vec2::splat(PAD) * scale,
             Vec2::new(48., BUTTON_H) * scale,
         );
-        button(ui, menu, Icon::Menu, "", "Menu", (false, true), colors);
+        if button(
+            ui,
+            menu,
+            Icon::Menu,
+            "",
+            "Menu",
+            (self.file_menu_open, !self.files.busy()),
+            colors,
+        ) {
+            self.file_menu_open = !self.file_menu_open;
+        }
+        // Draw the exact approved 190-by-265 menu below the full title panel.
+        if self.file_menu_open
+            && let Some(action) =
+                document_menu::paint(ui, title_rect, colors, scale, &mut self.file_menu_open)
+        {
+            self.start_file_action(action, ui.ctx());
+        }
         // Show the title and folder whenever the allocated panel has space to do so.
         if title_rect.width() / scale >= MIN_TITLE_WITH_TEXT - 0.01 {
             let x = title_rect.left() + 78. * scale;
@@ -533,7 +737,7 @@ impl DrawCraft {
             title_label(
                 &p,
                 Pos2::new(label_x, label_center - 8. * scale),
-                "Untitled",
+                &self.files.title(),
                 FontId::new(16. * scale, egui::FontFamily::Name("Inter SemiBold".into())),
                 colors.text,
                 label_width,
@@ -541,7 +745,7 @@ impl DrawCraft {
             title_label(
                 &p,
                 Pos2::new(label_x, label_center + 8. * scale),
-                "~/Folder name",
+                &self.files.folder(),
                 FontId::proportional(11.5 * scale),
                 colors.secondary,
                 label_width,
@@ -762,7 +966,7 @@ fn configure_fonts(ctx: &egui::Context) {
 
 /// Launch the native preview using the approved logo and wgpu presentation backend.
 fn main() -> eframe::Result<()> {
-    // Rectangle drawing is wired; file, export, and networking remain deferred.
+    // Native drawing and file actions are wired; export and networking remain deferred.
     let icon = eframe::icon_data::from_png_bytes(include_bytes!(
         "../../../assets/logo/png/app_icon_256.png"
     ))

@@ -3,13 +3,23 @@
 use crate::{Point, Rect, Shape, ShapeKind, segment::Segment, transform};
 
 /// Store sampled positions relative to stroke bounds so existing resize and rotation apply.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(super) struct PenStroke {
     // Samples are immutable; share them between the live scene and history.
     points: std::sync::Arc<Vec<Point>>,
 }
 
 impl PenStroke {
+    /// Validate serialized samples before any renderer or hit-test sees them.
+    pub(super) fn valid(&self) -> bool {
+        !self.points.is_empty()
+            && self.points.iter().all(|p| {
+                p.is_finite()
+                    && (-1e-9..=1. + 1e-9).contains(&p.x)
+                    && (-1e-9..=1. + 1e-9).contains(&p.y)
+            })
+    }
+
     /// A single tap is a valid dot; pad degenerate dimensions so transforms always remain valid.
     pub(super) fn new(points: Vec<Point>) -> Option<(Rect, Self)> {
         let first = *points.first()?;

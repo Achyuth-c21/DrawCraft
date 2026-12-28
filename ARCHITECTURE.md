@@ -73,7 +73,7 @@ The exact glyph rendering bridge, font selection, and behavior of advanced expre
 
 ## Files, exports and Library
 
-- The native drawing format is `.drawcraft`. Its final versioned schema and embedded image representation remain to be defined.
+- The native drawing format is `.drawcraft`: a versioned Serde JSON envelope containing the ordered scene, stable IDs, geometry, table state and lossless embedded premultiplied image bytes as hex strings. The storage crate validates incoming files and writes via an atomic sibling temporary file. Undo history and temporary presentation tools are session-only. Older Excalidraw-based files are deliberately unsupported by the new native format.
 - Regular-canvas and collaboration-canvas autosave are separate preferences.
 - Use a single persistent Library file in the fixed `~/.drawcraft/` directory; load it automatically, save updates on add/delete, and insert independent copies.
 - PNG and SVG are available by default. JPEG, WebP and PDF may be enabled in Export settings.

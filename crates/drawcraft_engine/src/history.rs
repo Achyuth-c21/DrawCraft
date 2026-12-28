@@ -207,6 +207,24 @@ mod tests {
         assert_eq!(e.scene, edited);
     }
 
+    /// Opening a saved document resets undo/redo and selection, never importing old history.
+    #[test]
+    fn open_scene_resets_history() {
+        let mut e = Engine::default();
+        rectangle(&mut e, 20.);
+        let mut saved = Scene::default();
+        saved
+            .add_shape(ShapeKind::Circle, Rect::new(40., 40., 90., 90.))
+            .unwrap();
+        let old_revision = e.revision();
+        assert!(e.can_undo());
+        e.open_scene(saved.clone()).unwrap();
+        assert_eq!(e.scene, saved);
+        assert_ne!(e.revision(), old_revision);
+        assert!(!e.can_undo() && !e.can_redo());
+        assert!(e.selected().is_none());
+    }
+
     /// History limits the number of retained states without corrupting recent changes.
     #[test]
     fn bounded_history() {

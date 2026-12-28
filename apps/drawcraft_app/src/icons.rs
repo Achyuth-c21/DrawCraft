@@ -177,6 +177,36 @@ fn coverage(icon: Icon, scale: usize) -> &'static [u8] {
             include_bytes!("../../../assets/icons/mask/triangle@1x.alpha"),
             include_bytes!("../../../assets/icons/mask/triangle@2x.alpha"),
         ),
+        // Approved menu design node 2013.
+        Icon::NewDrawing => (
+            include_bytes!("../../../assets/icons/mask/new-drawing@1x.alpha"),
+            include_bytes!("../../../assets/icons/mask/new-drawing@2x.alpha"),
+        ),
+        // Approved menu design node 2017.
+        Icon::OpenDrawing => (
+            include_bytes!("../../../assets/icons/mask/open-drawing@1x.alpha"),
+            include_bytes!("../../../assets/icons/mask/open-drawing@2x.alpha"),
+        ),
+        // Approved menu design node 2021.
+        Icon::RecentDrawings => (
+            include_bytes!("../../../assets/icons/mask/recent-drawings@1x.alpha"),
+            include_bytes!("../../../assets/icons/mask/recent-drawings@2x.alpha"),
+        ),
+        // Approved menu design node 2024.
+        Icon::SaveDrawing => (
+            include_bytes!("../../../assets/icons/mask/save-drawing@1x.alpha"),
+            include_bytes!("../../../assets/icons/mask/save-drawing@2x.alpha"),
+        ),
+        // Approved menu design node 2033.
+        Icon::Collaborate => (
+            include_bytes!("../../../assets/icons/mask/collaborate@1x.alpha"),
+            include_bytes!("../../../assets/icons/mask/collaborate@2x.alpha"),
+        ),
+        // Approved menu design node 2037.
+        Icon::Settings => (
+            include_bytes!("../../../assets/icons/mask/settings@1x.alpha"),
+            include_bytes!("../../../assets/icons/mask/settings@2x.alpha"),
+        ),
         Icon::Circle => (&[], &[]),
     };
     if scale == 2 { pair.1 } else { pair.0 }

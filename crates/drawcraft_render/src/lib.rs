@@ -268,6 +268,57 @@ pub fn render_scene(
     Some(pixmap)
 }
 
+/// Rasterize only the selected text or table into a tightly bounded local texture.
+/// The desktop can move and rotate this texture on the GPU without repainting other objects.
+pub fn render_local_content(
+    scene: &Scene,
+    mut shape: Shape,
+    density: f32,
+    color: [u8; 4],
+) -> Option<(Pixmap, (f64, f64))> {
+    let w = shape.bounds.width();
+    let h = shape.bounds.height();
+    if !w.is_finite()
+        || !h.is_finite()
+        || w <= 0.
+        || h <= 0.
+        || density <= 0.
+        || !density.is_finite()
+    {
+        return None;
+    }
+    // Bound the texture even when the user enlarges an object far beyond the viewport.
+    let density = density.min((4096. / (w + 4.).max(h + 4.)) as f32);
+    let width = ((w + 4.) * f64::from(density)).ceil() as u32;
+    let height = ((h + 4.) * f64::from(density)).ceil() as u32;
+    let extent = (
+        f64::from(width) / f64::from(density),
+        f64::from(height) / f64::from(density),
+    );
+    // Preserve a margin for the two-point stroke and center the local object on the texture.
+    shape.bounds = Rect::from_center_size(Point::new(extent.0 / 2., extent.1 / 2.), (w, h));
+    shape.angle = 0.;
+    let mut pixmap = Pixmap::new(width, height)?;
+    let mut paint = Paint::default();
+    paint.set_color_rgba8(color[0], color[1], color[2], color[3]);
+    paint.anti_alias = true;
+    match shape.kind {
+        ShapeKind::Text => {
+            text_render::paint(&mut pixmap, scene.text(shape.id)?, shape, &paint, density)
+        }
+        ShapeKind::Table => table_render::paint(
+            &mut pixmap,
+            scene.table(shape.id),
+            shape,
+            &paint,
+            density,
+            None,
+        ),
+        _ => return None,
+    }
+    Some((pixmap, extent))
+}
+
 /// Build the outline in local bounds; the shared renderer applies rotation and scale.
 fn shape_path(kind: ShapeKind, rect: tiny_skia::Rect) -> Option<tiny_skia::Path> {
     match kind {

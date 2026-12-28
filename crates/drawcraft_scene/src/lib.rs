@@ -12,6 +12,8 @@ mod pen;
 mod image;
 // Table content is independent of the desktop and renderer.
 pub mod table;
+// Validation of untrusted serialized geometry remains beside the scene model.
+mod validation;
 pub use image::ImageAsset;
 use pen::PenStroke;
 use segment::Segment;
@@ -19,7 +21,7 @@ use std::collections::HashMap;
 use table::Table;
 
 /// Shape geometry determines the outline and interior hit test, not the transform math.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ShapeKind {
     Rectangle,
     Triangle,
@@ -45,7 +47,7 @@ impl ShapeKind {
 }
 
 /// A shape with a stable scene-local identifier and normalized canvas bounds.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Shape {
     /// All shapes share bounds and angle; only their geometry depends on this tag.
     pub kind: ShapeKind,
@@ -57,7 +59,7 @@ pub struct Shape {
 
 /// The editable drawing and its next object identifier.
 // History snapshots share immutable large payloads through their Arc-backed storage.
-#[derive(Default, Debug, Clone, PartialEq)]
+#[derive(Default, Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Scene {
     // One ordered collection keeps all shapes in the same stacking and selection order.
     shapes: Vec<Shape>,

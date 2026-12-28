@@ -1,8 +1,9 @@
-//! Low-latency selected image and path rendering, preserving scene stacking order.
-//! Generalized from the image overlay so lines/arrows reuse the same cached layers.
+//! Low-latency live object rendering, preserving scene stacking order.
 
 use drawcraft_engine::Engine;
-use drawcraft_scene::{Point, Rect as CanvasRect, Shape, ShapeKind, segment::Segment, transform};
+use drawcraft_scene::{
+    Point, Rect as CanvasRect, Shape, ShapeKind, segment::Segment, table::Table, transform,
+};
 use eframe::egui::{self, Color32, Pos2, Rect};
 
 /// Static layers depend on the selected identity, other scene edits, viewport and theme.
@@ -15,11 +16,33 @@ struct LayerKey {
     color: Color32,
 }
 
+/// Local raster key excludes translation and rotation; table contents are compared separately.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ContentKey {
+    id: u64,
+    kind: ShapeKind,
+    // Quantize only floating-point noise from position changes, not the live geometry.
+    width: u64,
+    height: u64,
+    revision: u64,
+    density: u32,
+    color: Color32,
+}
+
+/// A selected text or table texture and the layout used to produce it.
+struct LocalContent {
+    key: ContentKey,
+    table: Option<Table>,
+    extent: (f64, f64),
+    texture: egui::TextureHandle,
+}
+
 /// Reuse stationary layers for a selected object; an image additionally retains its pixel texture.
 #[derive(Default)]
 pub(super) struct InteractionOverlay {
     key: Option<LayerKey>,
     image: Option<(u64, egui::TextureHandle)>,
+    content: Option<LocalContent>,
     below: Option<egui::TextureHandle>,
     above: Option<egui::TextureHandle>,
 }
@@ -118,19 +141,165 @@ impl InteractionOverlay {
             }
         };
         draw_layer(&self.below);
-        // A path is drawn directly as a vector stroke; the image still uses the original texture mesh.
+        // Direct GPU vectors for simple objects and bounded local textures for content.
         if shape.kind.is_segment() {
             self.image = None;
+            self.content = None;
             let points = engine.scene().segment_points(shape);
             paint_segment(&painter, screen, shape.kind, &points, color);
             draw_layer(&self.above);
             paint_segment_handles(&painter, screen, &points, color);
         } else {
-            if let Some((_, texture)) = &self.image {
-                painter.add(image_mesh(shape, screen, texture.id()));
+            match shape.kind {
+                ShapeKind::Image => {
+                    self.content = None;
+                    if let Some((_, texture)) = &self.image {
+                        painter.add(image_mesh(shape, screen, texture.id()));
+                    }
+                }
+                ShapeKind::Text | ShapeKind::Table => {
+                    self.image = None;
+                    self.paint_content(ui, screen, color, engine, shape);
+                }
+                ShapeKind::Pen => {
+                    self.image = None;
+                    self.content = None;
+                    paint_pen(&painter, screen, engine.scene().pen_points(shape), color);
+                }
+                _ => {
+                    self.image = None;
+                    self.content = None;
+                    paint_area(&painter, screen, shape, color);
+                }
             }
             draw_layer(&self.above);
             paint_handles(&painter, shape, screen, color);
+        }
+    }
+    /// Repaint only changed text/table content, not every object behind it.
+    fn paint_content(
+        &mut self,
+        ui: &egui::Ui,
+        screen: Rect,
+        color: Color32,
+        engine: &Engine,
+        shape: Shape,
+    ) {
+        let density = ui.ctx().pixels_per_point();
+        let key = ContentKey {
+            id: shape.id,
+            kind: shape.kind,
+            width: (shape.bounds.width() * 256.).round().to_bits(),
+            height: (shape.bounds.height() * 256.).round().to_bits(),
+            revision: engine.interaction_layer_revision(),
+            density: density.to_bits(),
+            color,
+        };
+        let table = engine.scene().table(shape.id);
+        if !self
+            .content
+            .as_ref()
+            .is_some_and(|c| c.key == key && c.table.as_ref() == table)
+        {
+            self.content = drawcraft_render::render_local_content(
+                engine.scene(),
+                shape,
+                density,
+                color.to_array(),
+            )
+            .map(|(pixmap, extent)| {
+                let image = egui::ColorImage::from_rgba_premultiplied(
+                    [pixmap.width() as usize, pixmap.height() as usize],
+                    pixmap.data(),
+                );
+                let texture = ui.ctx().load_texture(
+                    "drawcraft.live-content",
+                    image,
+                    egui::TextureOptions::LINEAR,
+                );
+                LocalContent {
+                    key,
+                    table: table.cloned(),
+                    extent,
+                    texture,
+                }
+            });
+        }
+        if let Some(content) = &self.content {
+            let padded = Shape {
+                bounds: CanvasRect::from_center_size(shape.bounds.center(), content.extent),
+                ..shape
+            };
+            ui.painter().with_clip_rect(screen).add(image_mesh(
+                padded,
+                screen,
+                content.texture.id(),
+            ));
+        }
+    }
+}
+
+/// Draw simple shapes directly using the same local geometry and rotation as the renderer.
+pub(super) fn paint_area(painter: &egui::Painter, screen: Rect, shape: Shape, color: Color32) {
+    let b = shape.bounds;
+    let p = |x, y| screen_point(shape, screen, Point::new(x, y));
+    let stroke = egui::Stroke::new(2., color);
+    if b.width() <= 0. || b.height() <= 0. {
+        return;
+    }
+    let points = match shape.kind {
+        ShapeKind::Rectangle | ShapeKind::Table => {
+            vec![p(b.x0, b.y0), p(b.x1, b.y0), p(b.x1, b.y1), p(b.x0, b.y1)]
+        }
+        ShapeKind::Triangle => vec![p(b.center().x, b.y0), p(b.x1, b.y1), p(b.x0, b.y1)],
+        ShapeKind::Circle => {
+            // An adaptive polygon retains smooth ellipses even during interactive rotation.
+            let n = ((b.width().max(b.height()) * 0.5).sqrt() * 8.)
+                .ceil()
+                .clamp(32., 256.) as usize;
+            (0..n)
+                .map(|i| {
+                    let a = std::f64::consts::TAU * i as f64 / n as f64;
+                    p(
+                        b.center().x + b.width() * 0.5 * a.cos(),
+                        b.center().y + b.height() * 0.5 * a.sin(),
+                    )
+                })
+                .collect()
+        }
+        _ => return,
+    };
+    painter.add(egui::Shape::closed_line(points, stroke));
+    // Only unsaved default table drafts use this vector branch; real tables retain shared layout.
+    if shape.kind == ShapeKind::Table {
+        for col in 1..Table::DEFAULT_COLUMNS {
+            let x = b.x0 + b.width() * col as f64 / Table::DEFAULT_COLUMNS as f64;
+            painter.line_segment([p(x, b.y0), p(x, b.y1)], stroke);
+        }
+        for row in 1..Table::DEFAULT_ROWS {
+            let y = b.y0 + b.height() * row as f64 / Table::DEFAULT_ROWS as f64;
+            painter.line_segment([p(b.x0, y), p(b.x1, y)], stroke);
+        }
+    }
+}
+
+/// Draw selected freehand ink directly from the same transformed samples used by hit testing.
+pub(super) fn paint_pen(
+    painter: &egui::Painter,
+    screen: Rect,
+    points: impl Iterator<Item = Point>,
+    color: Color32,
+) {
+    let positions: Vec<_> = points
+        .map(|p| screen.min + egui::vec2(p.x as f32, p.y as f32))
+        .collect();
+    if let (Some(first), Some(last)) = (positions.first().copied(), positions.last().copied()) {
+        if positions.len() > 1 {
+            painter.add(egui::Shape::line(positions, egui::Stroke::new(2., color)));
+        }
+        painter.circle_filled(first, 1., color);
+        if last != first {
+            painter.circle_filled(last, 1., color);
         }
     }
 }
@@ -310,6 +479,75 @@ mod tests {
             assert!(overlay.key == key);
         }
         engine.finish_selection_drag();
+    }
+
+    /// All ordinary selected objects reuse stationary textures for a hundred move events.
+    #[test]
+    fn normal_object_drags_do_not_upload_canvas() {
+        for kind in [
+            ShapeKind::Rectangle,
+            ShapeKind::Triangle,
+            ShapeKind::Circle,
+            ShapeKind::Pen,
+            ShapeKind::Text,
+            ShapeKind::Table,
+        ] {
+            let ctx = egui::Context::default();
+            let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(800., 600.));
+            let mut engine = Engine::default();
+            engine.begin_shape(ShapeKind::Rectangle, Point::new(15., 15.));
+            engine.update_shape(Point::new(70., 70.));
+            engine.finish_shape().unwrap();
+            let bounds = CanvasRect::new(100., 100., 300., 240.);
+            let shape = match kind {
+                ShapeKind::Text => engine.add_text("Editable text".into(), bounds).unwrap(),
+                ShapeKind::Table => engine.add_table(2, 2, bounds).unwrap(),
+                _ => {
+                    engine.begin_shape(kind, Point::new(100., 100.));
+                    engine.update_shape(Point::new(300., 240.));
+                    engine.finish_shape().unwrap()
+                }
+            };
+            let anchor = if kind == ShapeKind::Table {
+                Point::new(150., 135.)
+            } else {
+                shape.bounds.center()
+            };
+            engine.begin_selection(anchor);
+            assert_eq!(engine.selected(), Some(shape.id));
+            let mut overlay = InteractionOverlay::default();
+            let paint = |overlay: &mut InteractionOverlay, engine: &Engine, shape: Shape| {
+                let mut output = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    },
+                    |ui| overlay.paint(ui, screen, Color32::BLACK, engine, shape),
+                );
+                let uploads = output.textures_delta.set.len();
+                output.textures_delta.clear();
+                uploads
+            };
+            assert!(paint(&mut overlay, &engine, shape) > 0);
+            let key = overlay.key;
+            let layer = overlay.below.as_ref().unwrap().id();
+            for step in 1..=100 {
+                engine.update_selection_with_table(
+                    Point::new(anchor.x + f64::from(step), anchor.y + f64::from(step) / 2.),
+                    drawcraft_render::measure_text,
+                );
+                let moved = engine.scene().shapes()[1];
+                assert_eq!(
+                    paint(&mut overlay, &engine, moved),
+                    0,
+                    "{kind:?} move must not upload textures"
+                );
+                assert!(overlay.key == key);
+                assert_eq!(overlay.below.as_ref().unwrap().id(), layer);
+            }
+            engine.finish_selection_drag();
+            assert_ne!(engine.scene().shapes()[1].bounds, shape.bounds);
+        }
     }
 
     /// Mesh corner positions and original texture coordinates match the shared rotation geometry.

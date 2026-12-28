@@ -80,6 +80,19 @@ pub struct Engine {
 }
 
 impl Engine {
+    /// Install a completely validated document and reset transient state and history.
+    pub fn open_scene(&mut self, scene: Scene) -> Result<(), String> {
+        scene.validate()?;
+        // Preserve a fresh render key even if this session has the same revision as the old one.
+        let revision = self.revision.wrapping_add(1);
+        *self = Self {
+            scene,
+            revision,
+            ..Self::default()
+        };
+        Ok(())
+    }
+
     /// Committed scene data used by rendering and future CLI operations.
     pub fn scene(&self) -> &Scene {
         &self.scene
@@ -90,23 +103,26 @@ impl Engine {
         self.revision
     }
 
-    /// Revision for cached layers around a live selected object or segment draft.
-    /// Selection changes still invalidate this key; live image/segment transforms do not.
+    /// Revision for stationary layers around a live selected object or draft.
+    /// Geometry changes of the live object do not invalidate surrounding layers.
     pub fn interaction_layer_revision(&self) -> u64 {
         self.revision.wrapping_sub(self.live_motion_revision)
     }
 
-    /// Live image and segment transforms still invalidate the full renderer, but not their surrounding layers.
-    fn transform_changed(&mut self, kind: ShapeKind) {
+    /// Advance the full-scene revision without invalidating the stationary layers.
+    fn transform_changed(&mut self) {
         self.revision = self.revision.wrapping_add(1);
-        if kind == ShapeKind::Image || kind.is_segment() {
-            self.live_motion_revision = self.live_motion_revision.wrapping_add(1);
-        }
+        self.live_motion_revision = self.live_motion_revision.wrapping_add(1);
     }
 
     /// Report a segment draft before it has enough length for a drawable preview.
     pub fn is_segment_drawing(&self) -> bool {
         self.drag.is_some_and(|drag| drag.kind.is_segment())
+    }
+
+    /// Every pointer-drawn shape can be painted over the stationary canvas cache.
+    pub fn is_shape_drawing(&self) -> bool {
+        self.drag.is_some()
     }
 
     /// The preview includes the directed angle so open shapes face the drag direction.
@@ -254,9 +270,8 @@ impl Engine {
             && drag.end != point
         {
             drag.end = point;
-            // A live directed draft is painted directly; area shape drafts keep the original raster path.
-            let kind = drag.kind;
-            self.transform_changed(kind);
+            // Paint each draft directly above the stationary layers.
+            self.transform_changed();
         }
     }
 
@@ -437,7 +452,7 @@ impl Engine {
             )
         {
             // Live object geometry changed; the other objects keep their cached layers.
-            self.transform_changed(drag.original.kind);
+            self.transform_changed();
         }
     }
 
@@ -459,7 +474,7 @@ impl Engine {
                 .set_shape_bounds(drag.original.id, drag.original.bounds)
         {
             // Live object geometry changed; the other objects keep their cached layers.
-            self.transform_changed(drag.original.kind);
+            self.transform_changed();
         }
     }
 
@@ -530,7 +545,7 @@ impl Engine {
         if self.scene.set_polyline(shape.id, &points) {
             self.history.record(before, &self.scene);
             // Inserting a midpoint changes only the selected path, not its surrounding layers.
-            self.transform_changed(shape.kind);
+            self.transform_changed();
             true
         } else {
             false
@@ -631,7 +646,8 @@ impl Engine {
     pub fn update_selection_with_table(&mut self, point: Point, measure: MeasureText) {
         if let Some(drag) = &mut self.table_drag {
             if drag.update(&mut self.scene, point, measure) {
-                self.revision = self.revision.wrapping_add(1);
+                // Only the selected table texture needs to change as tracks reflow.
+                self.transform_changed();
             }
         } else {
             self.update_selection_drag(point);
@@ -647,16 +663,15 @@ impl Engine {
                 && let Some(points) = drag.points(point)
                 && self.scene.set_polyline(drag.original.id, &points)
             {
-                let kind = drag.original.kind;
                 // The live path mesh changes without rebuilding the stationary canvas layers.
-                self.transform_changed(kind);
+                self.transform_changed();
             }
         } else if let Some(drag) = self.rotating {
             if let Some(angle) = drag.angle(point)
                 && self.scene.set_shape_angle(drag.original.id, angle)
             {
                 // Preserve the live object cache while updating its transform.
-                self.transform_changed(drag.original.kind);
+                self.transform_changed();
             }
         } else if let Some(drag) = self.resizing {
             if point.is_finite()
@@ -665,7 +680,7 @@ impl Engine {
                     .set_shape_bounds(drag.original.id, drag.bounds(point))
             {
                 // Preserve the live object cache while updating its transform.
-                self.transform_changed(drag.original.kind);
+                self.transform_changed();
             }
         } else {
             self.update_move(point);
@@ -696,7 +711,7 @@ impl Engine {
             && self.scene.restore_polyline(drag.original, &drag.points)
         {
             // Canceling a vertex edit changes only the active path.
-            self.transform_changed(drag.original.kind);
+            self.transform_changed();
         }
         // Escape or lost focus restores the original angle as well as canceling geometry edits.
         if let Some(drag) = self.rotating.take()
@@ -705,7 +720,7 @@ impl Engine {
                 .set_shape_angle(drag.original.id, drag.original.angle)
         {
             // Canceling a live object transform also leaves the other layers unchanged.
-            self.transform_changed(drag.original.kind);
+            self.transform_changed();
         }
         if let Some(drag) = self.resizing.take()
             && self
@@ -713,7 +728,7 @@ impl Engine {
                 .set_shape_bounds(drag.original.id, drag.original.bounds)
         {
             // Canceling a live object transform also leaves the other layers unchanged.
-            self.transform_changed(drag.original.kind);
+            self.transform_changed();
         }
     }
 }

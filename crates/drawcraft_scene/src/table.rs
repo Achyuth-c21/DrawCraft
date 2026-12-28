@@ -16,7 +16,7 @@ pub enum Divider {
 }
 
 /// Separate a manually chosen baseline from the effective size needed by content.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 struct Track {
     base: f64,
     size: f64,
@@ -24,7 +24,7 @@ struct Track {
 }
 
 /// Cache the natural and wrapped metrics so editing one cell does not reshape the entire grid.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 struct Cell {
     text: String,
     natural: Option<(f64, f64)>,
@@ -32,7 +32,7 @@ struct Cell {
 }
 
 /// One table object owns all cells and track geometry in logical canvas points.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Table {
     rows: Vec<Track>,
     columns: Vec<Track>,
@@ -50,6 +50,35 @@ impl Table {
     pub const MIN_ROW: f64 = 32.;
     /// A wide logical hit zone is much easier to catch than the two-point painted grid line.
     const DIVIDER_HIT_RADIUS: f64 = 11.;
+
+    /// Validate saved dimensions and cached measurements before using cell indices.
+    pub(super) fn valid(&self) -> bool {
+        let rows = self.rows.len();
+        let cols = self.columns.len();
+        if !(1..=Self::MAX_DIMENSION).contains(&rows)
+            || !(1..=Self::MAX_DIMENSION).contains(&cols)
+            || self.cells.len() != rows * cols
+        {
+            return false;
+        }
+        // Saved manual baselines and content-derived sizes must be positive and finite.
+        let tracks_valid = |tracks: &[Track], min: f64| {
+            tracks.iter().all(|t| {
+                t.base.is_finite() && t.size.is_finite() && t.base >= min && t.size >= t.base
+            })
+        };
+        let valid_metrics = |m: Option<(f64, f64)>| {
+            m.is_none_or(|(w, h)| w.is_finite() && h.is_finite() && w >= 0. && h >= 0.)
+        };
+        tracks_valid(&self.rows, Self::MIN_ROW)
+            && tracks_valid(&self.columns, Self::MIN_COLUMN)
+            && self
+                .cells
+                .iter()
+                .all(|c| valid_metrics(c.natural) && valid_metrics(c.wrapped))
+            && self.dimensions().0.is_finite()
+            && self.dimensions().1.is_finite()
+    }
 
     /// Build a valid rectangular grid; dimensions are initialized at insertion.
     pub fn new(rows: usize, columns: usize) -> Option<Self> {

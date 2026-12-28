@@ -12,6 +12,11 @@ pub(super) struct ImageImport {
 }
 
 impl ImageImport {
+    /// Avoid overlapping an image picker and a native drawing file operation.
+    pub(super) fn busy(&self) -> bool {
+        self.pending.is_some()
+    }
+
     /// Open the native dialog once, then decode only the user-selected local image on a worker.
     pub(super) fn open(&mut self, ctx: &egui::Context) {
         if self.pending.is_some() {

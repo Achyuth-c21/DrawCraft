@@ -6,4 +6,6 @@ license-file.workspace = true
 publish.workspace = true
 
 [dependencies]
-kurbo.workspace = true
+kurbo = { workspace = true, features = ["serde"] }
+# Use the approved serialization library, including shared immutable payloads.
+serde = { workspace = true, features = ["derive", "rc"] }
