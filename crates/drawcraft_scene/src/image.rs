@@ -1,11 +1,12 @@
 //! Decoded image pixels owned by the scene, independent of desktop file selection.
 
 /// A validated premultiplied RGBA image that can be borrowed by the shared renderer.
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImageAsset {
     width: u32,
     height: u32,
-    pixels: Vec<u8>,
+    // Undo snapshots share decoded pixels rather than copying full images.
+    pixels: std::sync::Arc<Vec<u8>>,
 }
 
 impl ImageAsset {
@@ -20,7 +21,7 @@ impl ImageAsset {
         Some(Self {
             width,
             height,
-            pixels,
+            pixels: std::sync::Arc::new(pixels),
         })
     }
 

@@ -356,6 +356,8 @@ impl eframe::App for DrawCraft {
         let colors = Palette::new(self.dark);
         let screen = ui.max_rect();
         self.paint_canvas(ui, screen, colors);
+        // Document shortcuts run before pointer handling, except during native text input.
+        self.shape_canvas.history_shortcuts(ui);
         // Consume the decoded asset once and place it centered in the unchanged canvas.
         if let Some(result) = self.image_import.poll() {
             match result {
@@ -655,7 +657,7 @@ impl DrawCraft {
         }
     }
 
-    /// Paint the zoom and disabled history controls along the bottom-left edge.
+    /// Paint the zoom and live history controls along the bottom-left edge.
     fn paint_bottom_panels(&mut self, ui: &mut egui::Ui, screen: Rect, colors: Palette) {
         let p = ui.painter().clone();
         // Bottom-left panels stay aligned with the outer canvas margin.
@@ -700,7 +702,7 @@ impl DrawCraft {
         if button(ui, plus, Icon::Plus, "", "Zoom in", (false, true), colors) {
             self.zoom = (self.zoom + 10).min(500);
         }
-        // Undo and redo are visibly disabled until an editing history exists.
+        // History buttons retain the approved design, enabled only when available.
         let history_rect = Rect::from_min_size(
             Pos2::new(zoom_rect.right() + 12., bottom),
             Vec2::new(129., 60.),
@@ -714,7 +716,12 @@ impl DrawCraft {
                 history_rect.min + Vec2::new(PAD + i as f32 * (BUTTON_W + GAP), PAD),
                 Vec2::new(BUTTON_W, BUTTON_H),
             );
-            button(ui, r, icon, "", name, (false, false), colors);
+            let redo = i == 1;
+            let enabled = self.shape_canvas.can_history(redo);
+            if button(ui, r, icon, "", name, (false, enabled), colors) {
+                self.shape_canvas.history_action(redo);
+                ui.ctx().request_repaint();
+            }
         }
     }
 }

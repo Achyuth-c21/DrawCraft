@@ -3,9 +3,10 @@
 use crate::{Point, Rect, Shape, ShapeKind, segment::Segment, transform};
 
 /// Store sampled positions relative to stroke bounds so existing resize and rotation apply.
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq)]
 pub(super) struct PenStroke {
-    points: Vec<Point>,
+    // Samples are immutable; share them between the live scene and history.
+    points: std::sync::Arc<Vec<Point>>,
 }
 
 impl PenStroke {
@@ -39,7 +40,12 @@ impl PenStroke {
                 )
             })
             .collect();
-        Some((bounds, Self { points }))
+        Some((
+            bounds,
+            Self {
+                points: std::sync::Arc::new(points),
+            },
+        ))
     }
 
     /// Recover transformed points without storing a second copy of the stroke.

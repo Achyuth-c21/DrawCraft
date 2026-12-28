@@ -83,6 +83,10 @@ The exact glyph rendering bridge, font selection, and behavior of advanced expre
 
 The preferred design is host-owned rooms: the host's laptop acts as the session hub, with no central DrawCraft server. Participants see live color-coded cursors and named join/leave notifications. Ending the room disconnects all participants; temporary network drops may allow reconnection. Remote reachability, authentication, security, synchronization protocol, and transport dependencies must be decided later. Direct LAN hosting is the initial candidate, not a final networking limitation.
 
+## Editing history
+
+The shared engine retains up to 100 completed scene edits. A pointer gesture, eraser sweep, or finished cell-editing session creates one history entry. Immutable image pixels and pen samples are reference-counted across snapshots. Undo and redo restore geometry, content, stacking order and IDs; cursor tools, selection, canceled gestures and viewport settings are not document history. The desktop uses the existing history controls and Ctrl/Command+Z, Ctrl/Command+Shift+Z or Ctrl/Command+Y; native text widgets retain their own text-editing shortcuts.
+
 ## Prototype sequence
 
 1. Create the Rust workspace and crate boundaries.

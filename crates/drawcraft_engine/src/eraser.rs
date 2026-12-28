@@ -13,9 +13,11 @@ impl Engine {
         let Some(shape) = self.scene.shape_at(point) else {
             return false;
         };
+        let before = self.scene.clone();
         if !self.scene.remove_shape(shape.id) {
             return false;
         }
+        self.history.record(before, &self.scene);
         if self.selected == Some(shape.id) {
             self.selected = None;
         }
@@ -83,12 +85,15 @@ impl Engine {
         if self.erase_marks.is_empty() {
             return;
         }
+        // A sweep is a single document action, even if it crosses many objects.
+        let before = self.scene.clone();
         for id in self.erase_marks.drain() {
             self.scene.remove_shape(id);
             if self.selected == Some(id) {
                 self.selected = None;
             }
         }
+        self.history.record(before, &self.scene);
         self.revision = self.revision.wrapping_add(1);
     }
 

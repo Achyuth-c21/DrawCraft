@@ -49,8 +49,60 @@ impl ShapeCanvas {
         asset: drawcraft_scene::ImageAsset,
         bounds: drawcraft_scene::Rect,
     ) {
+        // A delayed image decode must not be folded into an open cell session.
+        if let Some(editor) = self.table_editor.take() {
+            editor.close(&mut self.engine, true);
+        }
+        if let Some(editor) = self.text_editor.take() {
+            editor.commit(&mut self.engine);
+        }
         self.engine.cancel_shape();
         self.engine.add_image(asset, bounds);
+    }
+
+    /// Native editor keystrokes remain local to the editor rather than undoing the document.
+    pub(super) fn history_shortcuts(&mut self, ui: &egui::Ui) {
+        if self.text_editor.is_some() || self.table_editor.is_some() {
+            return;
+        }
+        // Ctrl/Command+Z undoes; Shift+Z or Y redoes.
+        // Consume the more specific Shift shortcut first: egui's logical
+        // modifier matching permits extra Shift for ordinary key shortcuts.
+        let (undo, redo) = ui.input_mut(|i| {
+            let redo = i.consume_key(
+                egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                egui::Key::Z,
+            ) || i.consume_key(egui::Modifiers::COMMAND, egui::Key::Y);
+            let undo = i.consume_key(egui::Modifiers::COMMAND, egui::Key::Z);
+            (undo, redo)
+        });
+        if (redo && self.engine.redo()) || (undo && self.engine.undo()) {
+            ui.ctx().request_repaint();
+        }
+    }
+
+    /// Existing bottom-panel buttons use the shared document history.
+    pub(super) fn can_history(&self, redo: bool) -> bool {
+        if redo {
+            self.engine.can_redo()
+        } else {
+            self.engine.can_undo()
+        }
+    }
+
+    /// Finish an active editor before a toolbar history action.
+    pub(super) fn history_action(&mut self, redo: bool) {
+        if let Some(editor) = self.table_editor.take() {
+            editor.close(&mut self.engine, true);
+        }
+        if let Some(editor) = self.text_editor.take() {
+            editor.commit(&mut self.engine);
+        }
+        if redo {
+            self.engine.redo();
+        } else {
+            self.engine.undo();
+        }
     }
 
     /// A double click in Select opens exactly the addressed table cell.
@@ -100,6 +152,9 @@ impl ShapeCanvas {
         };
         self.engine.cancel_selection_drag();
         self.table_editor = TableEditor::new(&self.engine, shape, point, screen);
+        if self.table_editor.is_some() {
+            self.engine.begin_table_edit();
+        }
         self.table_editor.is_some()
     }
 
@@ -711,6 +766,45 @@ fn resize_cursor(target: drawcraft_scene::transform::ResizeTarget, angle: f64) -
 mod tests {
     use super::*;
     use drawcraft_scene::transform::{Edge, ResizeTarget};
+    /// Document shortcuts reach the engine through the real canvas adapter.
+    #[test]
+    fn history_keyboard_shortcuts() {
+        let mut canvas = ShapeCanvas::default();
+        canvas
+            .engine
+            .begin_shape(ShapeKind::Rectangle, Point::new(20., 20.));
+        canvas.engine.update_shape(Point::new(80., 80.));
+        canvas.engine.finish_shape().unwrap();
+        let ctx = egui::Context::default();
+        for (key, shift, count) in [
+            (egui::Key::Z, false, 0),
+            (egui::Key::Z, true, 1),
+            (egui::Key::Z, false, 0),
+            (egui::Key::Y, false, 1),
+        ] {
+            let modifiers = egui::Modifiers {
+                ctrl: true,
+                command: true,
+                shift,
+                ..Default::default()
+            };
+            let input = egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                }],
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| canvas.history_shortcuts(ui));
+            // This headless test does not upload font textures.
+            output.textures_delta.clear();
+            assert_eq!(canvas.engine.scene().shapes().len(), count);
+        }
+    }
+
     /// A horizontal local resize becomes vertical when the rectangle turns 90 degrees.
     #[test]
     fn resize_cursor_rotates_with_object() {

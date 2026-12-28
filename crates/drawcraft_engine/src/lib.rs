@@ -17,6 +17,8 @@ mod resize;
 mod table_edit;
 // Whole-object erasure reuses scene hit testing and deletion, not UI-owned geometry.
 mod eraser;
+// Store completed document actions in the shared headless engine.
+mod history;
 use drawcraft_scene::table::{Divider, MeasureText};
 use table_edit::{TableDrag, TableDragKind};
 // Keep rotation calculation separate from the existing move and resize code.
@@ -52,6 +54,8 @@ struct MoveDrag {
 #[derive(Default, Debug)]
 pub struct Engine {
     scene: Scene,
+    // Undo and redo retain only completed edits.
+    history: history::History,
     drag: Option<ShapeDrag>,
     // One live pen stroke accumulates points until release.
     pen: Option<PenDraft>,
@@ -124,7 +128,9 @@ impl Engine {
     /// Place a decoded image through the shared scene and select it for immediate transforms.
     pub fn add_image(&mut self, asset: ImageAsset, bounds: Rect) -> Option<Shape> {
         self.cancel_selection_drag();
+        let before = self.scene.clone();
         let shape = self.scene.add_image(asset, bounds)?;
+        self.history.record(before, &self.scene);
         self.selected = Some(shape.id);
         self.revision = self.revision.wrapping_add(1);
         Some(shape)
@@ -133,9 +139,11 @@ impl Engine {
     /// Insert a table via the same scene used by desktop and headless editing.
     pub fn add_table(&mut self, rows: usize, columns: usize, bounds: Rect) -> Option<Shape> {
         self.cancel_selection_drag();
+        let before = self.scene.clone();
         let shape = self
             .scene
             .add_table(drawcraft_scene::table::Table::new(rows, columns)?, bounds)?;
+        self.history.record(before, &self.scene);
         self.selected = Some(shape.id);
         self.revision = self.revision.wrapping_add(1);
         Some(shape)
@@ -150,11 +158,20 @@ impl Engine {
         text: String,
         measure: MeasureText,
     ) -> bool {
+        // Native cell sessions already own a snapshot; direct engine commands record individually.
+        let before = self
+            .history
+            .cell_start
+            .is_none()
+            .then(|| self.scene.clone());
         if !self
             .scene
             .update_table(id, |table| table.edit(row, col, text, measure))
         {
             return false;
+        }
+        if let Some(before) = before {
+            self.history.record(before, &self.scene);
         }
         self.revision = self.revision.wrapping_add(1);
         true
@@ -162,6 +179,8 @@ impl Engine {
 
     /// Cancel a live table edit by restoring its full press-time geometry and sizing policy.
     pub fn restore_table_edit(&mut self, shape: Shape, table: drawcraft_scene::table::Table) {
+        // Escape cancels the entire session without clearing redo history.
+        self.history.cell_start = None;
         if self.scene.restore_table(shape, table) {
             self.revision = self.revision.wrapping_add(1);
         }
@@ -170,7 +189,9 @@ impl Engine {
     /// Create text through the shared scene, using measured bounds from the text layout engine.
     pub fn add_text(&mut self, text: String, bounds: Rect) -> Option<Shape> {
         self.cancel_selection_drag();
+        let before = self.scene.clone();
         let shape = self.scene.add_text(text, bounds)?;
+        self.history.record(before, &self.scene);
         self.selected = Some(shape.id);
         self.revision = self.revision.wrapping_add(1);
         Some(shape)
@@ -179,9 +200,11 @@ impl Engine {
     /// Edit text in place, retaining its scene ID and existing transform.
     pub fn edit_text(&mut self, id: u64, text: String, bounds: Rect) -> bool {
         self.cancel_selection_drag();
+        let before = self.scene.clone();
         if !self.scene.set_text(id, text, bounds) {
             return false;
         }
+        self.history.record(before, &self.scene);
         self.selected = self.scene.text(id).map(|_| id);
         self.revision = self.revision.wrapping_add(1);
         true
@@ -242,9 +265,13 @@ impl Engine {
         // Pen commits the complete stroke; keep it deselected so uninterrupted writing stays clear.
         if let Some(pen) = self.pen.take() {
             self.revision = self.revision.wrapping_add(1);
-            return self.scene.add_pen(pen.finish());
+            let before = self.scene.clone();
+            let shape = self.scene.add_pen(pen.finish())?;
+            self.history.record(before, &self.scene);
+            return Some(shape);
         }
         let drag = self.drag.take()?;
+        let before = self.scene.clone();
         self.revision = self.revision.wrapping_add(1);
         // Pass the recorded kind and existing normalized bounds to the shared scene constructor.
         let rectangle = if drag.kind.is_segment() {
@@ -272,6 +299,7 @@ impl Engine {
             self.scene.add_shape(drag.kind, drag.bounds())?
         };
         // The new object is immediately selected when the app returns to Select.
+        self.history.record(before, &self.scene);
         self.selected = Some(rectangle.id);
         Some(rectangle)
     }
@@ -300,6 +328,8 @@ impl Engine {
         }
         // Check handles before ordinary hit testing; they sit outside the shape itself.
         self.cancel_selection_drag();
+        // Snapshot before any live geometry updates, then record only on release.
+        self.history.selection_start = Some(self.scene.clone());
         if let Some(original) = self
             .scene
             .shapes()
@@ -414,10 +444,15 @@ impl Engine {
     /// Release the pointer to finish the move, leaving the object selected.
     pub fn finish_move(&mut self) {
         self.movement = None;
+        if let Some(before) = self.history.selection_start.take() {
+            self.history.record(before, &self.scene);
+        }
     }
 
     /// Cancel an unfinished move and return the object to its original bounds.
     pub fn cancel_move(&mut self) {
+        // Canceled selections never become undo entries.
+        self.history.selection_start = None;
         if let Some(drag) = self.movement.take()
             && self
                 .scene
@@ -491,7 +526,9 @@ impl Engine {
         };
         let midpoint = points[index].midpoint(points[index + 1]);
         points.insert(index + 1, midpoint);
+        let before = self.scene.clone();
         if self.scene.set_polyline(shape.id, &points) {
+            self.history.record(before, &self.scene);
             // Inserting a midpoint changes only the selected path, not its surrounding layers.
             self.transform_changed(shape.kind);
             true

@@ -56,7 +56,8 @@ pub struct Shape {
 }
 
 /// The editable drawing and its next object identifier.
-#[derive(Default, Debug)]
+// History snapshots share immutable large payloads through their Arc-backed storage.
+#[derive(Default, Debug, Clone, PartialEq)]
 pub struct Scene {
     // One ordered collection keeps all shapes in the same stacking and selection order.
     shapes: Vec<Shape>,

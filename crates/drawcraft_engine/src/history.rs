@@ -1,0 +1,227 @@
+//! Bounded document history, independent of desktop input and render caches.
+use crate::{Engine, Scene};
+use std::collections::VecDeque;
+
+/// Keep memory and undo depth bounded; immutable image and pen payloads are shared.
+const HISTORY_LIMIT: usize = 100;
+
+/// Scene snapshots preserve ordering, object identifiers and every associated payload.
+/// Transient selection, tools, viewport and laser state are deliberately excluded.
+#[derive(Default, Debug)]
+pub(super) struct History {
+    undo: VecDeque<Scene>,
+    redo: Vec<Scene>,
+    // Capture a gesture once, not once per movement or keystroke.
+    pub(super) selection_start: Option<Scene>,
+    pub(super) cell_start: Option<Scene>,
+}
+
+impl History {
+    /// Ignore no-op gestures, and discard the redo branch only after a genuine change.
+    pub(super) fn record(&mut self, before: Scene, after: &Scene) {
+        if before != *after {
+            self.push_undo(before);
+            self.redo.clear();
+        }
+    }
+
+    /// Evict the oldest snapshot at the fixed limit.
+    fn push_undo(&mut self, scene: Scene) {
+        if self.undo.len() == HISTORY_LIMIT {
+            self.undo.pop_front();
+        }
+        self.undo.push_back(scene);
+    }
+}
+
+impl Engine {
+    /// Whether a completed document change can be undone.
+    pub fn can_undo(&self) -> bool {
+        !self.history.undo.is_empty()
+    }
+
+    /// Whether a previously undone change can be reapplied.
+    pub fn can_redo(&self) -> bool {
+        !self.history.redo.is_empty()
+    }
+
+    /// Begin a cell session so live layout changes become one undo entry.
+    pub fn begin_table_edit(&mut self) {
+        self.cancel_selection_drag();
+        self.history.cell_start = Some(self.scene.clone());
+    }
+
+    /// Commit the entire cell edit as one document action.
+    pub fn finish_table_edit(&mut self) {
+        if let Some(before) = self.history.cell_start.take() {
+            self.history.record(before, &self.scene);
+        }
+    }
+
+    /// Revert a completed action, preserving the current scene for redo.
+    pub fn undo(&mut self) -> bool {
+        self.prepare_history();
+        let Some(previous) = self.history.undo.pop_back() else {
+            return false;
+        };
+        self.history
+            .redo
+            .push(std::mem::replace(&mut self.scene, previous));
+        self.history_restored();
+        true
+    }
+
+    /// Reapply an undone action without creating a new redo branch.
+    pub fn redo(&mut self) -> bool {
+        self.prepare_history();
+        let Some(next) = self.history.redo.pop() else {
+            return false;
+        };
+        self.history
+            .push_undo(std::mem::replace(&mut self.scene, next));
+        self.history_restored();
+        true
+    }
+
+    /// Cancel unfinished pointer actions; a finished text session stays undoable.
+    fn prepare_history(&mut self) {
+        self.cancel_shape();
+        self.cancel_selection_drag();
+        self.cancel_erase();
+        self.finish_table_edit();
+    }
+
+    /// Clear transient handles and invalidate every canvas layer after restoring a scene.
+    fn history_restored(&mut self) {
+        self.selected = None;
+        self.revision = self.revision.wrapping_add(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use drawcraft_scene::{ImageAsset, Point, Rect, Shape, ShapeKind};
+
+    /// Draw an ordinary shape through the same gesture used on the desktop.
+    fn rectangle(engine: &mut Engine, x: f64) -> Shape {
+        engine.begin_shape(ShapeKind::Rectangle, Point::new(x, 20.));
+        engine.update_shape(Point::new(x + 40., 60.));
+        engine.finish_shape().unwrap()
+    }
+
+    /// Completed selection drags produce one action; canceled and no-op edits preserve redo.
+    #[test]
+    fn undo_redo_move_and_branching() {
+        let mut e = Engine::default();
+        assert!(!e.can_undo());
+        let original = rectangle(&mut e, 20.);
+        let p = original.bounds.center();
+        e.begin_selection(p);
+        e.update_selection_drag(Point::new(p.x + 10., p.y + 10.));
+        e.update_selection_drag(Point::new(p.x + 20., p.y + 30.));
+        e.finish_selection_drag();
+        let moved = e.scene.shapes()[0];
+        assert_ne!(original, moved);
+        assert!(e.undo());
+        assert_eq!(e.scene.shapes(), &[original]);
+        assert!(e.can_redo());
+        e.begin_selection(p);
+        e.finish_selection_drag();
+        e.begin_selection(p);
+        e.update_move(Point::new(100., 100.));
+        e.cancel_selection_drag();
+        assert!(e.can_redo());
+        assert!(e.redo());
+        assert_eq!(e.scene.shapes(), &[moved]);
+        assert!(e.undo());
+        assert!(e.undo());
+        assert!(e.scene.shapes().is_empty());
+        assert!(!e.can_undo());
+        rectangle(&mut e, 200.);
+        assert!(!e.can_redo());
+    }
+
+    /// Undoing a whole eraser sweep restores content, stable IDs and layer order.
+    #[test]
+    fn undo_erase_restores_payloads() {
+        let mut e = Engine::default();
+        let a = e
+            .add_text("hello".into(), Rect::new(20., 20., 60., 60.))
+            .unwrap();
+        let b = e
+            .add_image(
+                ImageAsset::from_rgba(1, 1, vec![1, 2, 3, 255]).unwrap(),
+                Rect::new(80., 20., 120., 60.),
+            )
+            .unwrap();
+        let c = e.add_table(2, 2, Rect::new(140., 20., 300., 100.)).unwrap();
+        let before = e.scene.clone();
+        // Canceled fades do not alter the document.
+        e.begin_erase(a.bounds.center());
+        e.cancel_erase();
+        assert_eq!(e.scene, before);
+        e.begin_erase(a.bounds.center());
+        e.erase_to(Point::new(290., 40.));
+        e.finish_erase();
+        assert!(e.scene.shapes().is_empty());
+        assert!(e.undo());
+        assert_eq!(e.scene, before);
+        assert_eq!(e.scene.text(a.id), Some("hello"));
+        assert_eq!(e.scene.image(b.id).unwrap().pixels(), &[1, 2, 3, 255]);
+        assert!(e.scene.table(c.id).is_some());
+        assert!(e.redo());
+        assert!(e.scene.shapes().is_empty());
+    }
+
+    /// Live cell input coalesces into one action and restores the measured layout.
+    #[test]
+    fn cell_session_undo_and_cancel() {
+        let mut e = Engine::default();
+        let t = e.add_table(2, 2, Rect::new(20., 20., 180., 90.)).unwrap();
+        let initial = e.scene.clone();
+        let measure = |text: &str, _: Option<f64>| (text.len() as f64 * 12., 20.);
+        e.begin_table_edit();
+        assert!(e.edit_table_cell(t.id, 0, 0, "hello".into(), measure));
+        assert!(e.edit_table_cell(
+            t.id,
+            0,
+            0,
+            "longer text that grows the column".into(),
+            measure
+        ));
+        e.finish_table_edit();
+        let edited = e.scene.clone();
+        assert_ne!(initial, edited);
+        assert!(e.undo());
+        assert_eq!(e.scene, initial);
+        assert!(e.redo());
+        assert_eq!(e.scene, edited);
+        assert!(e.undo());
+        e.begin_table_edit();
+        assert!(e.edit_table_cell(t.id, 0, 0, "cancel me".into(), measure));
+        e.restore_table_edit(t, initial.table(t.id).unwrap().clone());
+        assert_eq!(e.scene, initial);
+        assert!(e.can_redo());
+        assert!(e.redo());
+        assert_eq!(e.scene, edited);
+    }
+
+    /// History limits the number of retained states without corrupting recent changes.
+    #[test]
+    fn bounded_history() {
+        let mut e = Engine::default();
+        for i in 0..HISTORY_LIMIT + 2 {
+            rectangle(&mut e, i as f64 * 50.);
+        }
+        for _ in 0..HISTORY_LIMIT {
+            assert!(e.undo());
+        }
+        assert!(!e.undo());
+        assert_eq!(e.scene.shapes().len(), 2);
+        for _ in 0..HISTORY_LIMIT {
+            assert!(e.redo());
+        }
+        assert_eq!(e.scene.shapes().len(), HISTORY_LIMIT + 2);
+    }
+}

@@ -114,7 +114,9 @@ impl TableEditor {
 
     /// Save is already reflected in the scene; cancel reflows back from the old text.
     pub(super) fn close(self, engine: &mut Engine, save: bool) {
-        if !save {
+        if save {
+            engine.finish_table_edit();
+        } else {
             engine.restore_table_edit(self.original.0, self.original.1);
         }
     }
