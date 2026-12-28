@@ -8,6 +8,9 @@ pub mod transform;
 pub mod segment;
 // Keep freehand sample storage and hit testing in a focused scene module.
 mod pen;
+// Store decoded images in a focused module, with no file-picker or renderer dependency.
+mod image;
+pub use image::ImageAsset;
 use pen::PenStroke;
 use segment::Segment;
 use std::collections::HashMap;
@@ -25,6 +28,8 @@ pub enum ShapeKind {
     Pen,
     // Text remains editable content, but shares the same object bounds and angle.
     Text,
+    // Images share the existing rectangular selection and transform geometry.
+    Image,
 }
 
 impl ShapeKind {
@@ -57,6 +62,8 @@ pub struct Scene {
     pen_strokes: HashMap<u64, PenStroke>,
     // Store UTF-8 content by scene ID, independent of its measured drawing bounds.
     texts: HashMap<u64, String>,
+    // Store each image once under its scene ID; bounds changes do not duplicate pixel data.
+    images: HashMap<u64, ImageAsset>,
     next_id: u64,
 }
 
@@ -76,7 +83,7 @@ impl Shape {
         let x = (p.x - self.bounds.x0) / self.bounds.width();
         let y = (p.y - self.bounds.y0) / self.bounds.height();
         match self.kind {
-            ShapeKind::Rectangle | ShapeKind::Text => true,
+            ShapeKind::Rectangle | ShapeKind::Text | ShapeKind::Image => true,
             // Apex at the top center; the allowed width grows linearly toward the base.
             ShapeKind::Triangle => (x - 0.5).abs() <= y * 0.5,
             // The circle tool uses the original free-width/height resize behavior.
@@ -126,6 +133,18 @@ impl Scene {
                 }
             })
             .copied()
+    }
+
+    /// Borrow an image with its original resolution and alpha channel.
+    pub fn image(&self, id: u64) -> Option<&ImageAsset> {
+        self.images.get(&id)
+    }
+
+    /// Add an imported picture using the same ID allocation and stacking as other shapes.
+    pub fn add_image(&mut self, asset: ImageAsset, bounds: Rect) -> Option<Shape> {
+        let shape = self.add_geometry(ShapeKind::Image, bounds, 0.)?;
+        self.images.insert(shape.id, asset);
+        Some(shape)
     }
 
     /// Return the editable text associated with a scene object.
@@ -307,8 +326,9 @@ impl Scene {
     /// Store a valid shape; reject non-finite or zero-area geometry.
     pub fn add_shape(&mut self, kind: ShapeKind, bounds: Rect) -> Option<Shape> {
         // Keep area shape creation unchanged; directed tools must provide both endpoints.
-        if kind.is_segment() || matches!(kind, ShapeKind::Pen | ShapeKind::Text) {
-            // Pen and Text must provide content, not just rectangular bounds.
+        if kind.is_segment() || matches!(kind, ShapeKind::Pen | ShapeKind::Text | ShapeKind::Image)
+        {
+            // Pen, Text and Image must provide content, not just rectangular bounds.
             return None;
         }
         self.add_geometry(kind, bounds, 0.)

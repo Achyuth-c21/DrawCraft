@@ -11,3 +11,7 @@ parley.workspace = true
 # Use the already-locked font outline crate to rasterize Parley's positioned glyphs.
 skrifa = "=0.49.0"
 drawcraft_scene = { path = "../drawcraft_scene" }
+
+# Decode raster and SVG images in the shared renderer so desktop and future CLI can import them.
+image.workspace = true
+resvg.workspace = true

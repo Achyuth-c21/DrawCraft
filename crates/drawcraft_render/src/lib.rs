@@ -3,6 +3,9 @@
 use drawcraft_scene::{Point, Rect, Scene, Shape, ShapeKind, transform};
 // Render freehand samples with smooth round caps and joins.
 mod pen_render;
+// Shared raster/SVG decoding and image composition also serve future headless workflows.
+mod image_import;
+pub use image_import::{ImportedImage, SUPPORTED_EXTENSIONS, decode_image, load_image};
 // Shape Unicode text with Parley and fill its glyph outlines with Skrifa.
 mod text_render;
 pub use text_render::{TEXT_SIZE, text_size};
@@ -17,6 +20,8 @@ pub enum Preview<'a> {
     Pen(&'a [Point]),
     // When editing saved text, temporarily omit it so the native input editor can replace it visually.
     HideText(u64),
+    // Desktop image interaction caches the objects before and after the selected object separately.
+    ImageLayer { id: u64, above: bool },
 }
 
 /// Preserve the original shape rendering entry point for existing callers and tests.
@@ -61,6 +66,22 @@ pub fn render_scene(
     {
         return None;
     }
+    // A layer request omits the moving image and includes only the original stacking-order side.
+    // Empty layers require no canvas-sized allocation or upload.
+    let objects = if let Some(Preview::ImageLayer { id, above }) = preview {
+        let index = scene.shapes().iter().position(|shape| shape.id == id)?;
+        let shapes = if above {
+            &scene.shapes()[index + 1..]
+        } else {
+            &scene.shapes()[..index]
+        };
+        if shapes.is_empty() {
+            return None;
+        }
+        shapes
+    } else {
+        scene.shapes()
+    };
     let mut pixmap = Pixmap::new(width, height)?;
     let mut paint = Paint::default();
     paint.set_color_rgba8(color[0], color[1], color[2], color[3]);
@@ -71,8 +92,7 @@ pub fn render_scene(
     };
     // Draw draft and committed shapes in order. ID zero is reserved for the unsaved draft,
     // so the scene can supply its straight endpoints without confusing it with saved bends.
-    for shape in scene
-        .shapes()
+    for shape in objects
         .iter()
         .copied()
         .chain(preview.and_then(|draft| match draft {
@@ -83,10 +103,17 @@ pub fn render_scene(
                 angle,
             }),
             // The transient pen path is drawn after saved objects below.
-            Preview::Pen(_) | Preview::HideText(_) => None,
+            Preview::Pen(_) | Preview::HideText(_) | Preview::ImageLayer { .. } => None,
         }))
     {
         let bounds = shape.bounds;
+        // Composite original image pixels in the same scene order with the existing transform.
+        if shape.kind == ShapeKind::Image {
+            if let Some(asset) = scene.image(shape.id) {
+                image_import::paint(&mut pixmap, asset, shape, pixels_per_point);
+            }
+            continue;
+        }
         // Text uses shared layout and outlined glyphs, keeping its stacking order and transform.
         if shape.kind == ShapeKind::Text {
             if !matches!(preview, Some(Preview::HideText(id)) if id == shape.id)
@@ -201,7 +228,11 @@ fn shape_path(kind: ShapeKind, rect: tiny_skia::Rect) -> Option<tiny_skia::Path>
         // The circle uses the same width and height controls as the other shapes.
         ShapeKind::Circle => PathBuilder::from_oval(rect),
         // Open paths are handled by the segment renderer before this area-only helper.
-        ShapeKind::Line | ShapeKind::Arrow | ShapeKind::Pen | ShapeKind::Text => None,
+        ShapeKind::Line
+        | ShapeKind::Arrow
+        | ShapeKind::Pen
+        | ShapeKind::Text
+        | ShapeKind::Image => None,
         ShapeKind::Triangle => {
             let mut path = PathBuilder::new();
             path.move_to((rect.left() + rect.right()) / 2., rect.top());

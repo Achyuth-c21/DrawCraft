@@ -6,6 +6,10 @@ use eframe::egui::{
 use std::sync::Arc;
 
 mod icons;
+// Native file-picker state remains independent of all existing toolbar controls.
+mod image_import;
+// Keep selected-image live rendering independent of the existing shape raster cache.
+mod image_overlay;
 // Renamed the rectangle-only adapter to reflect its shared shape behavior.
 mod shape_canvas;
 // Native text input is isolated from existing toolbar and transform gestures.
@@ -138,6 +142,8 @@ struct DrawCraft {
     active: Icon,
     // The approved shared shape slot remembers the chosen shape even after Select.
     shape_picker: shape_picker::ShapePicker,
+    // Track a pending image dialog/decoding task without blocking the canvas.
+    image_import: image_import::ImageImport,
     // Drawing state lives in the shared engine; the adapter handles desktop presentation.
     shape_canvas: shape_canvas::ShapeCanvas,
     // Preview the two visual settings directly in the blank canvas.
@@ -153,6 +159,8 @@ impl Default for DrawCraft {
             active: Icon::Select,
             // Start with Rectangle displayed and the hover menu closed; Select remains active.
             shape_picker: shape_picker::ShapePicker::default(),
+            // No image dialog is open when DrawCraft starts.
+            image_import: image_import::ImageImport::default(),
             // Initialize the same shared engine and raster cache under the generalized name.
             shape_canvas: shape_canvas::ShapeCanvas::default(),
             dark: false,
@@ -344,6 +352,18 @@ impl eframe::App for DrawCraft {
         let colors = Palette::new(self.dark);
         let screen = ui.max_rect();
         self.paint_canvas(ui, screen, colors);
+        // Consume the decoded asset once and place it centered in the unchanged canvas.
+        if let Some(result) = self.image_import.poll() {
+            match result {
+                Ok(Some(image)) => {
+                    let bounds = image_import::placement(&image, screen);
+                    self.shape_canvas.add_image(image.asset, bounds);
+                    self.active = Icon::Select;
+                }
+                Ok(None) => {} // The user canceled the picker; no object is created.
+                Err(message) => image_import::show_error(message),
+            }
+        }
 
         // Compute panel placement together so resizing cannot make them overlap.
         let [title_rect, tools_rect, utility_rect] = toolbar_layout(screen);
@@ -546,7 +566,13 @@ impl DrawCraft {
                 (self.active == *icon, true),
                 colors,
             ) {
-                self.active = *icon;
+                // Clicking Image opens the system file picker instead of starting a shape drag.
+                if *icon == Icon::Image {
+                    self.image_import.open(ui.ctx());
+                    self.active = Icon::Select;
+                } else {
+                    self.active = *icon;
+                }
             }
         }
         // Append the popup beneath the original slot, without allocating any new toolbar space.

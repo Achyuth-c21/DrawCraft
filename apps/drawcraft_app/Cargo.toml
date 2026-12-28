@@ -16,3 +16,6 @@ wgpu.workspace = true
 drawcraft_engine = { path = "../../crates/drawcraft_engine" }
 drawcraft_scene = { path = "../../crates/drawcraft_scene" }
 drawcraft_render = { path = "../../crates/drawcraft_render" }
+
+# Native file picker; image decoding remains in the shared renderer.
+rfd.workspace = true

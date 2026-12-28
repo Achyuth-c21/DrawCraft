@@ -1,6 +1,7 @@
 //! Desktop adapter for shape gestures and CPU-rendered scene presentation.
 //! Renamed from rectangle_canvas because all three shapes share this adapter.
 
+use super::image_overlay::ImageOverlay;
 use super::text_editor::{EditAction, TextEditor};
 use drawcraft_engine::Engine;
 use drawcraft_scene::{Point, ShapeKind};
@@ -23,11 +24,23 @@ pub(super) struct ShapeCanvas {
     engine: Engine,
     texture: Option<egui::TextureHandle>,
     key: Option<RasterKey>,
+    // The selected image has its own reusable texture and cached surrounding scene layers.
+    image_overlay: ImageOverlay,
     // The editor holds only a draft; saved text remains in the shared scene.
     text_editor: Option<TextEditor>,
 }
 
 impl ShapeCanvas {
+    /// Place the decoded image via the shared engine, keeping the same selected-object behavior.
+    pub(super) fn add_image(
+        &mut self,
+        asset: drawcraft_scene::ImageAsset,
+        bounds: drawcraft_scene::Rect,
+    ) {
+        self.engine.cancel_shape();
+        self.engine.add_image(asset, bounds);
+    }
+
     /// Route a Text-tool click or a double-click on existing text before normal canvas gestures.
     pub(super) fn interact_text(
         &mut self,
@@ -276,6 +289,25 @@ impl ShapeCanvas {
 
     /// Paint the transparent drawing layer between the background and floating panels.
     pub(super) fn paint(&mut self, ui: &egui::Ui, screen: Rect, color: Color32) {
+        // Keep a selected image on the GPU throughout move, resize and rotate. Its neighboring
+        // layers remain cached, preserving stacking order without re-rasterizing the whole canvas.
+        if let Some(shape) = self
+            .engine
+            .scene()
+            .shapes()
+            .iter()
+            .find(|shape| {
+                Some(shape.id) == self.engine.selected() && shape.kind == ShapeKind::Image
+            })
+            .copied()
+            && self.text_editor.is_none()
+        {
+            self.image_overlay
+                .paint(ui, screen, color, &self.engine, shape);
+            return;
+        }
+        // Drop the interaction caches when leaving image selection; ordinary rendering is unchanged.
+        self.image_overlay.clear();
         let density = ui.ctx().pixels_per_point();
         let size = [
             (screen.width() * density).ceil() as u32,

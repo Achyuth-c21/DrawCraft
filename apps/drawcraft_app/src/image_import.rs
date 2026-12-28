@@ -1,0 +1,98 @@
+//! Desktop native image picker and background decoding; the shared engine owns imported objects.
+
+use drawcraft_render::{ImportedImage, SUPPORTED_EXTENSIONS};
+use drawcraft_scene::Rect;
+use eframe::egui;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+
+/// A pending result is consumed once; the desktop remains responsive while the user chooses a file.
+#[derive(Default)]
+pub(super) struct ImageImport {
+    pending: Option<Receiver<Result<Option<ImportedImage>, String>>>,
+}
+
+impl ImageImport {
+    /// Open the native dialog once, then decode only the user-selected local image on a worker.
+    pub(super) fn open(&mut self, ctx: &egui::Context) {
+        if self.pending.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.pending = Some(rx);
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let path = rfd::FileDialog::new()
+                .set_title("Import image")
+                .add_filter("Images", SUPPORTED_EXTENSIONS)
+                .pick_file();
+            let result = path
+                .map(|path| drawcraft_render::load_image(&path))
+                .transpose();
+            let _ = tx.send(result);
+            ctx.request_repaint();
+        });
+    }
+
+    /// Poll without blocking the canvas; cancellation leaves the scene unchanged.
+    pub(super) fn poll(&mut self) -> Option<Result<Option<ImportedImage>, String>> {
+        let result = match self.pending.as_ref()?.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return None,
+            Err(TryRecvError::Disconnected) => Err("Image import was interrupted".into()),
+        };
+        self.pending = None;
+        Some(result)
+    }
+}
+
+/// Fit a newly imported image in the center without distorting its aspect ratio or enlarging small files.
+pub(super) fn placement(image: &ImportedImage, screen: egui::Rect) -> Rect {
+    let width = image.logical_width.max(1.);
+    let height = image.logical_height.max(1.);
+    let scale = 1_f64
+        .min(f64::from(screen.width()) * 0.6 / width)
+        .min(f64::from(screen.height()) * 0.6 / height);
+    let (w, h) = (width * scale, height * scale);
+    let (x, y) = (
+        (f64::from(screen.width()) - w) / 2.,
+        (f64::from(screen.height()) - h) / 2.,
+    );
+    Rect::new(x, y, x + w, y + h)
+}
+
+/// Use a native error dialog instead of silently ignoring a corrupt or unsupported file.
+pub(super) fn show_error(message: String) {
+    std::thread::spawn(move || {
+        rfd::MessageDialog::new()
+            .set_title("Image import")
+            .set_description(message)
+            .set_level(rfd::MessageLevel::Error)
+            .show();
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use drawcraft_scene::ImageAsset;
+    /// Imported image placement preserves aspect ratio and does not enlarge small assets.
+    #[test]
+    fn fit_image_to_canvas() {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800., 600.));
+        let image = ImportedImage {
+            asset: ImageAsset::from_rgba(1, 1, vec![0; 4]).unwrap(),
+            logical_width: 1600.,
+            logical_height: 800.,
+        };
+        let bounds = placement(&image, screen);
+        assert_eq!(bounds.width(), 480.);
+        assert_eq!(bounds.height(), 240.);
+        assert_eq!(bounds.center(), drawcraft_scene::Point::new(400., 300.));
+        let small = ImportedImage {
+            asset: ImageAsset::from_rgba(1, 1, vec![0; 4]).unwrap(),
+            logical_width: 40.,
+            logical_height: 20.,
+        };
+        assert_eq!(placement(&small, screen).width(), 40.);
+    }
+}

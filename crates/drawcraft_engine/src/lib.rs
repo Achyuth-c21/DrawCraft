@@ -1,7 +1,7 @@
 //! Shared shape editing commands. No desktop or rendering dependency.
 
 use drawcraft_scene::{
-    Point, Rect, Scene, Shape, ShapeKind,
+    ImageAsset, Point, Rect, Scene, Shape, ShapeKind,
     segment::{PathHandle, Segment, hit_handle},
     transform,
 };
@@ -50,6 +50,8 @@ pub struct Engine {
     // One live pen stroke accumulates points until release.
     pen: Option<PenDraft>,
     revision: u64,
+    // Count image-only transform updates separately so static layers can stay cached.
+    image_motion_revision: u64,
     selected: Option<u64>,
     movement: Option<MoveDrag>,
     // Resize is a separate gesture so it never competes with dragging the whole object.
@@ -71,6 +73,20 @@ impl Engine {
         self.revision
     }
 
+    /// Revision for the layers around the currently selected image.
+    /// Selection changes still invalidate this key; image-only transforms do not.
+    pub fn image_layer_revision(&self) -> u64 {
+        self.revision.wrapping_sub(self.image_motion_revision)
+    }
+
+    /// An image transform still invalidates the full renderer, but not the layers around it.
+    fn transform_changed(&mut self, kind: ShapeKind) {
+        self.revision = self.revision.wrapping_add(1);
+        if kind == ShapeKind::Image {
+            self.image_motion_revision = self.image_motion_revision.wrapping_add(1);
+        }
+    }
+
     /// The preview includes the directed angle so open shapes face the drag direction.
     pub fn preview(&self) -> Option<(ShapeKind, Rect, f64)> {
         let drag = self.drag?;
@@ -85,6 +101,15 @@ impl Engine {
             // Preserve the original unrotated preview for the three area shapes.
             Some((drag.kind, drag.bounds(), 0.))
         }
+    }
+
+    /// Place a decoded image through the shared scene and select it for immediate transforms.
+    pub fn add_image(&mut self, asset: ImageAsset, bounds: Rect) -> Option<Shape> {
+        self.cancel_selection_drag();
+        let shape = self.scene.add_image(asset, bounds)?;
+        self.selected = Some(shape.id);
+        self.revision = self.revision.wrapping_add(1);
+        Some(shape)
     }
 
     /// Create text through the shared scene, using measured bounds from the text layout engine.
@@ -270,7 +295,8 @@ impl Engine {
                 drag.original.bounds + (point - drag.anchor),
             )
         {
-            self.revision = self.revision.wrapping_add(1);
+            // Only image geometry changed; the other objects keep their cached layers.
+            self.transform_changed(drag.original.kind);
         }
     }
 
@@ -286,7 +312,8 @@ impl Engine {
                 .scene
                 .set_shape_bounds(drag.original.id, drag.original.bounds)
         {
-            self.revision = self.revision.wrapping_add(1);
+            // Only image geometry changed; the other objects keep their cached layers.
+            self.transform_changed(drag.original.kind);
         }
     }
 
@@ -404,7 +431,8 @@ impl Engine {
             if let Some(angle) = drag.angle(point)
                 && self.scene.set_shape_angle(drag.original.id, angle)
             {
-                self.revision = self.revision.wrapping_add(1);
+                // Preserve the image-only cache while updating its transform.
+                self.transform_changed(drag.original.kind);
             }
         } else if let Some(drag) = self.resizing {
             if point.is_finite()
@@ -412,7 +440,8 @@ impl Engine {
                     .scene
                     .set_shape_bounds(drag.original.id, drag.bounds(point))
             {
-                self.revision = self.revision.wrapping_add(1);
+                // Preserve the image-only cache while updating its transform.
+                self.transform_changed(drag.original.kind);
             }
         } else {
             self.update_move(point);
@@ -444,14 +473,16 @@ impl Engine {
                 .scene
                 .set_shape_angle(drag.original.id, drag.original.angle)
         {
-            self.revision = self.revision.wrapping_add(1);
+            // Canceling an image transform also leaves the other layers unchanged.
+            self.transform_changed(drag.original.kind);
         }
         if let Some(drag) = self.resizing.take()
             && self
                 .scene
                 .set_shape_bounds(drag.original.id, drag.original.bounds)
         {
-            self.revision = self.revision.wrapping_add(1);
+            // Canceling an image transform also leaves the other layers unchanged.
+            self.transform_changed(drag.original.kind);
         }
     }
 }
@@ -763,5 +794,53 @@ mod text_tests {
         assert!(engine.edit_text(original.id, String::new(), rotated.bounds));
         assert!(engine.scene().shapes().is_empty());
         assert_eq!(engine.selected(), None);
+    }
+}
+
+#[cfg(test)]
+mod image_tests {
+    use super::*;
+    /// Reuse the existing selection, movement, resize and rotation path with immutable image pixels.
+    #[test]
+    fn imported_image_reuses_transforms() {
+        let mut engine = Engine::default();
+        let asset = ImageAsset::from_rgba(2, 2, vec![255; 16]).unwrap();
+        let original = engine
+            .add_image(asset, Rect::new(100., 100., 200., 150.))
+            .unwrap();
+        assert_eq!(engine.selected(), Some(original.id));
+        // Selected-image motion changes its geometry but must not invalidate the surrounding layers.
+        let layers = engine.image_layer_revision();
+        let revision = engine.revision();
+        engine.begin_selection(original.bounds.center());
+        engine.update_selection_drag(Point::new(200., 175.));
+        assert_ne!(engine.revision(), revision);
+        assert_eq!(engine.image_layer_revision(), layers);
+        engine.finish_selection_drag();
+        let moved = engine.scene().shapes()[0];
+        assert_eq!(moved.bounds, Rect::new(150., 150., 250., 200.));
+        let handle = transform::corner_handle(moved.bounds, transform::Corner::BottomRight);
+        engine.begin_selection(handle);
+        engine.update_selection_drag(Point::new(handle.x + 100., handle.y + 50.));
+        engine.finish_selection_drag();
+        let resized = engine.scene().shapes()[0];
+        assert_eq!(resized.bounds, Rect::new(150., 150., 350., 250.));
+        let handle = transform::rotation_handle(resized.bounds);
+        engine.begin_selection(handle);
+        engine.update_selection_drag(transform::rotate_point(
+            handle,
+            resized.bounds.center(),
+            std::f64::consts::FRAC_PI_2,
+        ));
+        engine.finish_selection_drag();
+        let rotated = engine.scene().shapes()[0];
+        assert_eq!(rotated.id, original.id);
+        assert!((rotated.angle - std::f64::consts::FRAC_PI_2).abs() < 1e-9);
+        // Resize and rotation also reuse the same static layers until another object changes.
+        assert_eq!(engine.image_layer_revision(), layers);
+        assert_eq!(
+            engine.scene().image(original.id).unwrap().pixels(),
+            &[255; 16]
+        );
     }
 }

@@ -1,0 +1,273 @@
+//! Low-latency selected image rendering, preserving the scene's stacking order.
+
+use drawcraft_engine::Engine;
+use drawcraft_scene::{Point, Rect as CanvasRect, Shape, transform};
+use eframe::egui::{self, Color32, Pos2, Rect};
+
+/// Static layers depend on the selected identity, other scene edits, viewport and theme.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct LayerKey {
+    id: u64,
+    revision: u64,
+    size: [u32; 2],
+    density: u32,
+    color: Color32,
+}
+
+/// A selected image is uploaded once; its transforms only change a four-vertex mesh.
+#[derive(Default)]
+pub(super) struct ImageOverlay {
+    key: Option<LayerKey>,
+    image: Option<(u64, egui::TextureHandle)>,
+    below: Option<egui::TextureHandle>,
+    above: Option<egui::TextureHandle>,
+}
+
+impl ImageOverlay {
+    /// Release interaction-only textures when the image is deselected.
+    pub(super) fn clear(&mut self) {
+        if self.key.is_some() {
+            *self = Self::default();
+        }
+    }
+
+    /// Composite static lower layers, the transformed GPU image, upper layers, and handles.
+    pub(super) fn paint(
+        &mut self,
+        ui: &egui::Ui,
+        screen: Rect,
+        color: Color32,
+        engine: &Engine,
+        shape: Shape,
+    ) {
+        let density = ui.ctx().pixels_per_point();
+        let size = [
+            (screen.width() * density).ceil() as u32,
+            (screen.height() * density).ceil() as u32,
+        ];
+        let key = LayerKey {
+            id: shape.id,
+            revision: engine.image_layer_revision(),
+            size,
+            density: density.to_bits(),
+            color,
+        };
+        // Keep the selected image's pixels at their decoded resolution; never upload on geometry changes.
+        if !self.image.as_ref().is_some_and(|(id, _)| *id == shape.id)
+            && let Some(asset) = engine.scene().image(shape.id)
+        {
+            let image = egui::ColorImage::from_rgba_premultiplied(
+                [asset.width() as usize, asset.height() as usize],
+                asset.pixels(),
+            );
+            self.image = Some((
+                shape.id,
+                ui.ctx().load_texture(
+                    "drawcraft.selected-image",
+                    image,
+                    egui::TextureOptions::LINEAR,
+                ),
+            ));
+        }
+        if self.key != Some(key) {
+            // Split by scene order so overlap with existing shapes remains identical during dragging.
+            let layer = |above| {
+                drawcraft_render::render_scene(
+                    engine.scene(),
+                    Some(drawcraft_render::Preview::ImageLayer {
+                        id: shape.id,
+                        above,
+                    }),
+                    None,
+                    size[0],
+                    size[1],
+                    density,
+                    color.to_array(),
+                )
+                .map(|pixmap| {
+                    let image = egui::ColorImage::from_rgba_premultiplied(
+                        [size[0] as usize, size[1] as usize],
+                        pixmap.data(),
+                    );
+                    ui.ctx().load_texture(
+                        if above {
+                            "drawcraft.image-above"
+                        } else {
+                            "drawcraft.image-below"
+                        },
+                        image,
+                        egui::TextureOptions::LINEAR,
+                    )
+                })
+            };
+            self.below = layer(false);
+            self.above = layer(true);
+            self.key = Some(key);
+        }
+        let painter = ui.painter().with_clip_rect(screen);
+        let draw_layer = |texture: &Option<egui::TextureHandle>| {
+            if let Some(texture) = texture {
+                painter.image(
+                    texture.id(),
+                    screen,
+                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1., 1.)),
+                    Color32::WHITE,
+                );
+            }
+        };
+        draw_layer(&self.below);
+        if let Some((_, texture)) = &self.image {
+            painter.add(image_mesh(shape, screen, texture.id()));
+        }
+        draw_layer(&self.above);
+        paint_handles(&painter, shape, screen, color);
+    }
+}
+
+/// Convert shared canvas geometry to rotated logical screen positions.
+fn screen_point(shape: Shape, screen: Rect, p: Point) -> Pos2 {
+    let point = transform::rotate_point(p, shape.bounds.center(), shape.angle);
+    screen.min + egui::vec2(point.x as f32, point.y as f32)
+}
+
+/// A four-corner textured quad is enough to update the entire image transform on the GPU.
+fn image_mesh(shape: Shape, screen: Rect, texture: egui::TextureId) -> egui::Mesh {
+    let b = shape.bounds;
+    let corners = [
+        (Point::new(b.x0, b.y0), Pos2::new(0., 0.)),
+        (Point::new(b.x1, b.y0), Pos2::new(1., 0.)),
+        (Point::new(b.x1, b.y1), Pos2::new(1., 1.)),
+        (Point::new(b.x0, b.y1), Pos2::new(0., 1.)),
+    ];
+    let mut mesh = egui::Mesh::with_texture(texture);
+    mesh.vertices
+        .extend(corners.map(|(point, uv)| egui::epaint::Vertex {
+            pos: screen_point(shape, screen, point),
+            uv,
+            color: Color32::WHITE,
+        }));
+    mesh.indices.extend([0, 1, 2, 0, 2, 3]);
+    mesh
+}
+
+/// Reproduce the shared selection geometry with vector drawing rather than rasterizing the canvas.
+fn paint_handles(painter: &egui::Painter, shape: Shape, screen: Rect, color: Color32) {
+    let b = transform::selection_bounds(shape.bounds);
+    let project = |p| screen_point(shape, screen, p);
+    let stroke = egui::Stroke::new(1., color);
+    let fill = Color32::from_gray(if color.r() > 128 { 23 } else { 255 });
+    let outline = [
+        Point::new(b.x0, b.y0),
+        Point::new(b.x1, b.y0),
+        Point::new(b.x1, b.y1),
+        Point::new(b.x0, b.y1),
+    ];
+    painter.add(egui::Shape::closed_line(
+        outline.into_iter().map(project).collect(),
+        stroke,
+    ));
+    let radius = transform::HANDLE_RADIUS;
+    for corner in transform::Corner::ALL {
+        let p = transform::corner_handle(shape.bounds, corner);
+        // Generate the same rounded square shape in rotated local coordinates.
+        let b = CanvasRect::new(p.x - radius, p.y - radius, p.x + radius, p.y + radius);
+        let q = 1.5;
+        let mut points = Vec::with_capacity(16);
+        for (center, start) in [
+            (Point::new(b.x1 - q, b.y0 + q), -std::f64::consts::FRAC_PI_2),
+            (Point::new(b.x1 - q, b.y1 - q), 0.),
+            (Point::new(b.x0 + q, b.y1 - q), std::f64::consts::FRAC_PI_2),
+            (Point::new(b.x0 + q, b.y0 + q), std::f64::consts::PI),
+        ] {
+            for i in 0..=3 {
+                let angle = start + std::f64::consts::FRAC_PI_2 * f64::from(i) / 3.;
+                points.push(project(Point::new(
+                    center.x + q * angle.cos(),
+                    center.y + q * angle.sin(),
+                )));
+            }
+        }
+        painter.add(egui::Shape::convex_polygon(points, fill, stroke));
+    }
+    // The same unconnected rotation dot follows the object angle.
+    painter.circle(
+        project(transform::rotation_handle(shape.bounds)),
+        radius as f32,
+        fill,
+        stroke,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use drawcraft_scene::{ImageAsset, ShapeKind};
+
+    /// A selected image keeps the same texture and cached scene layers throughout live movement.
+    #[test]
+    fn image_drag_reuses_gpu_textures() {
+        let ctx = egui::Context::default();
+        let mut engine = Engine::default();
+        let mut overlay = ImageOverlay::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(800., 600.));
+        // Add an earlier shape so a real surrounding layer must be cached too.
+        engine.begin_shape(ShapeKind::Rectangle, Point::new(20., 20.));
+        engine.update_shape(Point::new(80., 80.));
+        engine.finish_shape().unwrap();
+        let image = engine
+            .add_image(
+                ImageAsset::from_rgba(2, 2, vec![255; 16]).unwrap(),
+                CanvasRect::new(100., 100., 300., 200.),
+            )
+            .unwrap();
+        let paint = |overlay: &mut ImageOverlay, engine: &Engine, shape: Shape| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| overlay.paint(ui, screen, Color32::BLACK, engine, shape),
+            );
+            let uploads = output.textures_delta.set.len();
+            // No GPU surface exists in this test; explicitly discard the queued texture changes.
+            output.textures_delta.clear();
+            uploads
+        };
+        assert!(paint(&mut overlay, &engine, image) >= 2);
+        let first_texture = overlay.image.as_ref().unwrap().1.id();
+        let first_layer = overlay.below.as_ref().unwrap().id();
+        let key = overlay.key;
+        engine.begin_selection(image.bounds.center());
+        for offset in 1..=100 {
+            engine.update_selection_drag(Point::new(200. + f64::from(offset), 150.));
+            let shape = engine.scene().shapes()[1];
+            assert_eq!(
+                paint(&mut overlay, &engine, shape),
+                0,
+                "no full-canvas or image uploads during drag"
+            );
+            assert_eq!(overlay.image.as_ref().unwrap().1.id(), first_texture);
+            assert_eq!(overlay.below.as_ref().unwrap().id(), first_layer);
+            assert!(overlay.key == key);
+        }
+        engine.finish_selection_drag();
+    }
+
+    /// Mesh corner positions and original texture coordinates match the shared rotation geometry.
+    #[test]
+    fn gpu_image_mesh_matches_rotated_bounds() {
+        let shape = Shape {
+            id: 1,
+            kind: ShapeKind::Image,
+            bounds: CanvasRect::new(10., 20., 50., 40.),
+            angle: std::f64::consts::FRAC_PI_2,
+        };
+        let screen = Rect::from_min_size(Pos2::new(5., 10.), egui::vec2(600., 400.));
+        let mesh = image_mesh(shape, screen, egui::TextureId::Managed(1));
+        assert_eq!(mesh.vertices.len(), 4);
+        assert_eq!(mesh.vertices[0].pos, Pos2::new(45., 20.));
+        assert_eq!(mesh.vertices[0].uv, Pos2::ZERO);
+        assert_eq!(mesh.vertices[2].uv, Pos2::new(1., 1.));
+        assert_eq!(mesh.indices.len(), 6);
+    }
+}
