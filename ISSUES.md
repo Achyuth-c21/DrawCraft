@@ -69,3 +69,11 @@ Keep the approved color-picker work on branch 18. After feature implementation i
    - Verify first and repeat selection of different objects respond similarly, click away dismisses both panels, resize handles stay screen-sized, and every property/opacity control remains live and undoable. Check that edits still render and save correctly.
 
 Run focused regressions after each change; format, test, strict Clippy and build the native executable with at most two build jobs. Review measured results and the actual preview with the user before marking the corresponding issue complete or committing. Keep explanatory comments at each changed logical block and identify file/line locations to the user before editing. Do not start performance changes during the current feature-implementation phase. The earlier completed refinements are backed up; recover the appropriate focused changes after reproducing the issues, rather than blindly redoing them. The picker-only baseline passed 113 tests, strict lint and the debug build.
+
+## Branch 26 — CBOR storage review (deferred)
+
+Reproduced against the adapted CBOR implementation at commit `00839f1` using disposable test files. The user requested documentation only; no fixes were applied.
+
+- [ ] **High — concurrent Library updates can overwrite other windows' additions.** Two windows read the same catalog; A adds an item and saves, then B adds an item and saves its stale catalog. A's addition disappears. Expected: reload and apply each requested update under a cross-process lock, with atomic replacement and stale selection protection. See `apps/drawcraft_app/src/library_panel.rs` and `crates/drawcraft_storage/src/library.rs`. Deferred.
+- [ ] **Medium — non-regular files can block the native opener.** A disposable named pipe ending in `.drawcraft` made the loader wait until a two-second timeout. `read_native` opens the path before checking its file type. Expected: reject non-regular paths without blocking, while ordinary invalid text files continue to fail format validation. Deferred.
+- [ ] **Permission preservation — explicitly deferred/out of scope for now.** A private drawing with Unix mode 0600 became 0644 after an atomic save under umask 022. The user declined this hardening change. Retain the finding for later review only.
