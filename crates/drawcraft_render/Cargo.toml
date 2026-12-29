@@ -17,3 +17,6 @@ drawcraft_math = { path = "../drawcraft_math" }
 # Decode raster and SVG images in the shared renderer so desktop and future CLI can import them.
 image.workspace = true
 resvg.workspace = true
+
+# SVG data URIs use the already-locked standard Base64 encoder.
+base64 = "0.22.1"

@@ -16,6 +16,8 @@ pub use text_render::{
 };
 // Draw line/arrow paths and their two endpoint handles in a focused module.
 mod segment_render;
+// True SVG output consumes the shared vector geometry and shaped glyph outlines.
+mod vector_export;
 use drawcraft_scene::{
     ObjectStyle,
     style::{
@@ -24,6 +26,7 @@ use drawcraft_scene::{
     },
 };
 use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, Stroke, StrokeDash, Transform};
+pub use vector_export::{export_bounds, render_svg_elements};
 
 /// Exactly one live draft can be visible: an existing shape or a freehand pen path.
 #[derive(Clone, Copy)]
@@ -171,7 +174,6 @@ pub fn render_scene_view(
             bounds: shape.bounds + offset,
             ..shape
         };
-        let bounds = shape.bounds;
         // Offscreen text/images do not need shaping or rasterization. Include the rotated bounds
         // and a conservative margin for arrowheads, pen stroke, and glyph overhang.
         if visible.intersect(rotated_extent(shape)).area() <= 0. {
@@ -186,7 +188,6 @@ pub fn render_scene_view(
         object_paint.set_color_rgba8(ink[0], ink[1], ink[2], ink[3]);
         object_paint.anti_alias = true;
         let paint = &object_paint;
-        let stroke = styled_stroke(style);
         // Composite original image pixels in the same scene order with the existing transform.
         if shape.kind == ShapeKind::Image {
             if let Some(asset) = scene.image(shape.id) {
@@ -245,101 +246,18 @@ pub fn render_scene_view(
             );
             continue;
         }
-        // Open paths already supply canvas-space vertices, including bends and arrow direction.
-        if shape.kind.is_segment() {
-            let points = scene.segment_points(shape);
-            let points = if shape.kind == ShapeKind::Arrow
-                && style.roughness != Roughness::Architect
-                && points.len() >= 2
-            {
-                // Leave the last leg unchanged so the arrowhead direction remains stable.
-                let mut rough = rough_path(&points[..points.len() - 1], style.roughness);
-                rough.push(*points.last().unwrap());
-                rough
+        // Share the exact outline/fill geometry with vector export.
+        vector_paths(scene, shape, color, fade, |path, ink, stroke, matrix| {
+            let mut paint = Paint::default();
+            paint.set_color_rgba8(ink[0], ink[1], ink[2], ink[3]);
+            paint.anti_alias = true;
+            let matrix = matrix.post_scale(pixels_per_point, pixels_per_point);
+            if let Some(stroke) = stroke {
+                pixmap.stroke_path(&path, &paint, &stroke, matrix, None);
             } else {
-                rough_path(&points, style.roughness)
-            };
-            if let Some(path) = segment_render::path(shape.kind, &points) {
-                pixmap.stroke_path(
-                    &path,
-                    paint,
-                    &stroke,
-                    Transform::from_scale(pixels_per_point, pixels_per_point),
-                    None,
-                );
+                pixmap.fill_path(&path, &paint, FillRule::Winding, matrix, None);
             }
-            continue;
-        }
-        // Preserve the existing area shape path and rotation behavior.
-        if let Some(rect) = tiny_skia::Rect::from_ltrb(
-            bounds.x0 as f32,
-            bounds.y0 as f32,
-            bounds.x1 as f32,
-            bounds.y1 as f32,
-        ) && let Some(path) = shape_path(shape.kind, rect)
-        {
-            let matrix = object_transform(bounds, shape.angle, pixels_per_point);
-            let polygon = if style.rounded
-                || style.roughness != Roughness::Architect
-                || style.pattern != FillPattern::Solid
-            {
-                area_polygon(shape, style.rounded)
-            } else {
-                Vec::new()
-            };
-            let custom = style.rounded || style.roughness != Roughness::Architect;
-            let fill_path = if style.rounded {
-                polygon_path(&polygon, true).unwrap_or_else(|| path.clone())
-            } else {
-                path.clone()
-            };
-            if let Some(fill) = style.background(fade) {
-                let mut fill_paint = Paint::default();
-                fill_paint.set_color_rgba8(fill[0], fill[1], fill[2], fill[3]);
-                fill_paint.anti_alias = true;
-                if style.pattern == FillPattern::Solid {
-                    pixmap.fill_path(&fill_path, &fill_paint, FillRule::Winding, matrix, None);
-                } else {
-                    let mut builder = PathBuilder::new();
-                    for [a, b] in hatch_segments(&polygon, style.pattern) {
-                        builder.move_to(a.x as f32, a.y as f32);
-                        builder.line_to(b.x as f32, b.y as f32);
-                    }
-                    if let Some(hatch) = builder.finish() {
-                        pixmap.stroke_path(
-                            &hatch,
-                            &fill_paint,
-                            &Stroke {
-                                width: 1.5,
-                                ..Default::default()
-                            },
-                            matrix,
-                            None,
-                        );
-                    }
-                }
-            }
-            // Ellipses need continuous curved roughness, not wobble on short straight chords.
-            // Share both traces with the live vector painter and leave the exact fill intact.
-            if shape.kind == ShapeKind::Circle && style.roughness != Roughness::Architect {
-                for points in ellipse_sketch_paths(shape, style.roughness) {
-                    if let Some(trace) = polygon_path(&points, false) {
-                        pixmap.stroke_path(&trace, paint, &stroke, matrix, None);
-                    }
-                }
-                continue;
-            }
-            let stroke_path = if custom {
-                let mut points = polygon;
-                if !points.is_empty() {
-                    points.push(points[0]);
-                }
-                polygon_path(&rough_path(&points, style.roughness), false).unwrap_or(path)
-            } else {
-                path
-            };
-            pixmap.stroke_path(&stroke_path, paint, &stroke, matrix, None);
-        }
+        });
     }
     // Live freehand preview uses exactly the same stroke painter as committed pen objects.
     if let Some(Preview::Pen(points)) = preview {
@@ -401,6 +319,101 @@ pub fn render_scene_view(
         }
     }
     Some(pixmap)
+}
+
+/// The same styled vector paths feed both canvas rasterization and SVG export.
+fn vector_paths(
+    scene: &Scene,
+    shape: Shape,
+    color: [u8; 4],
+    fade: f32,
+    mut emit: impl FnMut(tiny_skia::Path, [u8; 4], Option<Stroke>, Transform),
+) {
+    let style = scene.style(shape.id);
+    let ink = style.ink(color, fade);
+    if shape.kind.is_segment() {
+        let points = scene.segment_points(shape);
+        let points = if shape.kind == ShapeKind::Arrow
+            && style.roughness != Roughness::Architect
+            && points.len() >= 2
+        {
+            let mut rough = rough_path(&points[..points.len() - 1], style.roughness);
+            rough.push(*points.last().unwrap());
+            rough
+        } else {
+            rough_path(&points, style.roughness)
+        };
+        if let Some(path) = segment_render::path(shape.kind, &points) {
+            emit(path, ink, Some(styled_stroke(style)), Transform::identity());
+        }
+        return;
+    }
+    let bounds = shape.bounds;
+    let Some(rect) = tiny_skia::Rect::from_ltrb(
+        bounds.x0 as f32,
+        bounds.y0 as f32,
+        bounds.x1 as f32,
+        bounds.y1 as f32,
+    ) else {
+        return;
+    };
+    let Some(path) = shape_path(shape.kind, rect) else {
+        return;
+    };
+    let matrix = object_transform(bounds, shape.angle, 1.);
+    let polygon = if style.rounded
+        || style.roughness != Roughness::Architect
+        || style.pattern != FillPattern::Solid
+    {
+        area_polygon(shape, style.rounded)
+    } else {
+        Vec::new()
+    };
+    let fill_path = if style.rounded {
+        polygon_path(&polygon, true).unwrap_or_else(|| path.clone())
+    } else {
+        path.clone()
+    };
+    if let Some(fill) = style.background(fade) {
+        if style.pattern == FillPattern::Solid {
+            emit(fill_path, fill, None, matrix);
+        } else {
+            let mut builder = PathBuilder::new();
+            for [a, b] in hatch_segments(&polygon, style.pattern) {
+                builder.move_to(a.x as f32, a.y as f32);
+                builder.line_to(b.x as f32, b.y as f32);
+            }
+            if let Some(hatch) = builder.finish() {
+                emit(
+                    hatch,
+                    fill,
+                    Some(Stroke {
+                        width: 1.5,
+                        ..Default::default()
+                    }),
+                    matrix,
+                );
+            }
+        }
+    }
+    if shape.kind == ShapeKind::Circle && style.roughness != Roughness::Architect {
+        for points in ellipse_sketch_paths(shape, style.roughness) {
+            if let Some(trace) = polygon_path(&points, false) {
+                emit(trace, ink, Some(styled_stroke(style)), matrix);
+            }
+        }
+        return;
+    }
+    let stroke_path = if style.rounded || style.roughness != Roughness::Architect {
+        let mut points = polygon;
+        if !points.is_empty() {
+            points.push(points[0]);
+        }
+        polygon_path(&rough_path(&points, style.roughness), false).unwrap_or(path)
+    } else {
+        path
+    };
+    emit(stroke_path, ink, Some(styled_stroke(style)), matrix);
 }
 
 /// Conservative extent for culling, including rotated objects and stroke/arrow overhang.

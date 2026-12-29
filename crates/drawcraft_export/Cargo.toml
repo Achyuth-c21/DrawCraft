@@ -6,6 +6,10 @@ license-file.workspace = true
 publish.workspace = true
 
 [dependencies]
-image.workspace = true
-svg.workspace = true
-krilla.workspace = true
+# PNG metadata and SVG attachment encoding use the already-locked dependencies.
+png = "0.18.1"
+base64 = "0.22.1"
+tiny-skia.workspace = true
+drawcraft_scene = { path = "../drawcraft_scene" }
+drawcraft_render = { path = "../drawcraft_render" }
+drawcraft_storage = { path = "../drawcraft_storage" }

@@ -23,7 +23,7 @@ DrawCraft will be a native desktop application written in Rust, with a Cargo wor
 | `drawcraft_render` | Render visible objects into canvas pixels, with regular text shaping, alignment, wrapping and inline layout. | **tiny-skia, Parley**; math layout via `drawcraft_math` |
 | `drawcraft_math` | LaTeX parsing, mathematical layout, baseline metrics, and equation placement for canvas rendering and export. | **RaTeX** (`ratex-parser`, `ratex-layout` and supporting crates as required) |
 | `drawcraft_storage` | Native `.drawcraft` save/open, regular and collaboration autosave, preferences, recent drawings, and persistent Library. | Proposed: `serde`, `serde_json` |
-| `drawcraft_export` | Export drawings using the same scene and rendering logic. | Proposed: `image` for PNG/JPEG/WebP, `svg` for SVG, `krilla` for PDF |
+| `drawcraft_export` | PNG and SVG export from the shared scene; transparent/background, light/dark, scale, and optional native scene metadata. PDF deferred. | **png**, existing shared vector and raster renderer |
 | `drawcraft_cli` | Headless drawing creation, editing, inspection, command execution, and export, usable by people and AI agents. | **clap** |
 | `drawcraft_room` | Host/join rooms, synchronize scene edits and named cursors, and handle disconnect/reconnect. | Networking approach deferred; Tokio/WebSocket transport is a candidate |
 
@@ -76,7 +76,7 @@ The exact glyph rendering bridge, font selection, and behavior of advanced expre
 - The native drawing format is `.drawcraft`: a versioned Serde JSON envelope containing the ordered scene, stable IDs, geometry, table state and lossless embedded premultiplied image bytes as hex strings. The storage crate validates incoming files and writes via an atomic sibling temporary file. Undo history and temporary presentation tools are session-only. Older Excalidraw-based files are deliberately unsupported by the new native format.
 - Regular-canvas and collaboration-canvas autosave are separate preferences.
 - Use a single persistent Library file `~/.drawcraft/library.drawcraft` (versioned catalog of named editable scene fragments); load it automatically, save updates atomically on add/delete, and insert independent copies with fresh scene-local IDs and remapped group membership. Failed catalog loads preserve the existing file. The native Library panel follows the Toolbar design.
-- PNG and SVG are available by default. JPEG, WebP and PDF may be enabled in Export settings.
+- PNG and SVG export use the approved Export Image dialog and the shared renderer; SVG uses the same vector geometry, glyph outlines, and RaTeX SVG equations, with raster images embedded. Exports fit only the selected objects (including groups), exclude editor chrome, support 1x/2x/3x, and optionally embed the selected native scene. The Export button is disabled without a selection; successful file writes close the dialog, while cancellation or failure preserves its options. JPEG, WebP and PDF are deferred.
 - Keep file-format and export implementations behind dedicated crates rather than mixing them into the UI.
 
 ## Collaboration

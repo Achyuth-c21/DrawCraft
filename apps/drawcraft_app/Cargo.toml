@@ -18,6 +18,8 @@ drawcraft_scene = { path = "../../crates/drawcraft_scene" }
 drawcraft_render = { path = "../../crates/drawcraft_render" }
 drawcraft_math = { path = "../../crates/drawcraft_math" }
 drawcraft_storage = { path = "../../crates/drawcraft_storage" }
+# Both desktop and future CLI export through the dedicated image writer.
+drawcraft_export = { path = "../../crates/drawcraft_export" }
 
 # Native file picker; image decoding remains in the shared renderer.
 rfd.workspace = true

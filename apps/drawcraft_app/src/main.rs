@@ -37,6 +37,8 @@ mod properties;
 mod grouping;
 // The Library UI follows the approved Toolbar panel and owns only local catalog state.
 mod library_panel;
+// The approved Export Image dialog routes to the dedicated file exporter.
+mod export_panel;
 // Reuse the approved shape picker without changing toolbar dimensions.
 mod shape_picker;
 use icons::paint_icon;
@@ -188,6 +190,7 @@ struct DrawCraft {
     shape_canvas: shape_canvas::ShapeCanvas,
     properties: properties::PropertiesPanel,
     library: library_panel::LibraryPanel,
+    export: export_panel::ExportPanel,
     #[cfg(target_os = "linux")]
     native_pinch: Option<linux_pinch::LinuxPinch>,
     // Preview the two visual settings directly in the blank canvas.
@@ -213,6 +216,7 @@ impl Default for DrawCraft {
             shape_canvas: shape_canvas::ShapeCanvas::default(),
             properties: properties::PropertiesPanel::default(),
             library: library_panel::LibraryPanel::default(),
+            export: export_panel::ExportPanel::default(),
             #[cfg(target_os = "linux")]
             native_pinch: None,
             dark: false,
@@ -451,7 +455,11 @@ impl eframe::App for DrawCraft {
                 .send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.start_file_action(FileAction::Close, ui.ctx());
         }
-        if !self.files.busy() && self.file_notice.is_none() && self.confirm_file_action.is_none() {
+        if !self.export.open()
+            && !self.files.busy()
+            && self.file_notice.is_none()
+            && self.confirm_file_action.is_none()
+        {
             // Consume the more specific Save As shortcut before the ordinary Save shortcut.
             let action = ui.input_mut(|i| {
                 if i.consume_key(
@@ -571,7 +579,8 @@ impl eframe::App for DrawCraft {
             self.shape_canvas.add_native_pinch(pinch.factor());
         }
         // Navigation owns its gesture before editing tools receive pointer events.
-        let blocked = self.library.naming()
+        let blocked = self.export.open()
+            || self.library.naming()
             || self.files.busy()
             || self.file_menu_open
             || self.file_notice.is_some()
@@ -668,7 +677,11 @@ impl eframe::App for DrawCraft {
             .paint_table_editor(ui, screen, colors.text);
 
         // Disable control activation while a native document dialog owns the input.
-        if self.files.busy() || self.file_notice.is_some() || self.confirm_file_action.is_some() {
+        if self.export.open()
+            || self.files.busy()
+            || self.file_notice.is_some()
+            || self.confirm_file_action.is_some()
+        {
             ui.disable();
         }
         // Reuse the width calculated for popup hit testing above.
@@ -697,7 +710,9 @@ impl eframe::App for DrawCraft {
         self.paint_utility_panel(ui, utility_rect, colors, button_width, scale);
         self.paint_bottom_panels(ui, screen, colors);
         // Paint the approved Library on top of the canvas and dispatch insertion through the engine.
-        if let Some(fragment) = self.library.paint(ui, screen, utility_rect, colors) {
+        if !self.export.open()
+            && let Some(fragment) = self.library.paint(ui, screen, utility_rect, colors)
+        {
             if let Err(message) = self.shape_canvas.insert_library(&fragment, screen) {
                 self.file_notice = Some(message);
             } else {
@@ -705,6 +720,7 @@ impl eframe::App for DrawCraft {
             }
             ui.ctx().request_repaint();
         }
+        self.export.paint(ui, screen, colors);
         // Unsaved-change confirmation is inside DrawCraft, never hidden behind the desktop window.
         if let Some(action) = self.confirm_file_action {
             let mut choice = None;
@@ -947,7 +963,7 @@ impl DrawCraft {
                 "Dark mode",
                 self.dark,
             ),
-            (Icon::Export, "Export", false),
+            (Icon::Export, "Export", self.export.open()),
         ]
         .into_iter()
         .enumerate()
@@ -956,10 +972,24 @@ impl DrawCraft {
                 utility_rect.min + Vec2::new(PAD + i as f32 * (button_width + GAP), PAD) * scale,
                 Vec2::new(button_width, BUTTON_H) * scale,
             );
-            if button(ui, rect, icon, "", name, (active, true), colors) {
+            // Export must not open with an empty selection; other utility buttons remain enabled.
+            let enabled = icon != Icon::Export || self.shape_canvas.can_export_selection();
+            if button(ui, rect, icon, "", name, (active, enabled), colors) {
                 match icon {
                     Icon::Grid => self.grid = !self.grid,
                     Icon::Library => self.library.open = !self.library.open,
+                    Icon::Export => {
+                        // Full-document snapshots included unrelated objects. The shared selection
+                        // fragment drives preview, PNG, SVG and embedded scene identically.
+                        match self.shape_canvas.export_selection() {
+                            Ok(scene) => {
+                                self.library.open = false;
+                                self.export.show(scene, self.files.title());
+                            }
+                            Err(message) => self.file_notice = Some(message),
+                        }
+                    }
+
                     Icon::Sun | Icon::Moon => self.dark = !self.dark,
                     _ => {}
                 }
@@ -1076,7 +1106,7 @@ fn configure_fonts(ctx: &egui::Context) {
 
 /// Launch the native preview using the approved logo and wgpu presentation backend.
 fn main() -> eframe::Result<()> {
-    // Native drawing and file actions are wired; export and networking remain deferred.
+    // Native drawing, file actions and image export are wired; networking remains deferred.
     let icon = eframe::icon_data::from_png_bytes(include_bytes!(
         "../../../assets/logo/png/app_icon_256.png"
     ))

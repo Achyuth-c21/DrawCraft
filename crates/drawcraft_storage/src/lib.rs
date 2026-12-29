@@ -32,6 +32,21 @@ struct LoadedDocument {
     scene: Scene,
 }
 
+/// Serialize the same versioned native document without choosing a filesystem path.
+pub fn encode(scene: &Scene) -> Result<Vec<u8>, String> {
+    scene.validate()?;
+    let bytes = serde_json::to_vec(&SavedDocument {
+        format: FORMAT,
+        version: VERSION,
+        scene,
+    })
+    .map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err("Drawing exceeds the native file limit".into());
+    }
+    Ok(bytes)
+}
+
 /// Append the native extension once, retaining all characters of the chosen filename.
 pub fn native_path(path: &Path) -> PathBuf {
     if path.extension().is_some_and(|e| e == "drawcraft") {

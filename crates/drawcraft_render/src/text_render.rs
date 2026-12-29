@@ -371,12 +371,53 @@ fn paint_layout(
     density: f32,
     options: PaintLayout<'_>,
 ) {
-    let PaintLayout {
-        mask,
-        wrap,
-        fit,
-        format,
-    } = options;
+    let rgba = if let tiny_skia::Shader::SolidColor(color) = &paint.shader {
+        [color.red(), color.green(), color.blue(), color.alpha()]
+    } else {
+        [0., 0., 0., 1.]
+    };
+    let mask = options.mask;
+    visit_layout(
+        text,
+        shape,
+        density,
+        options.wrap,
+        options.fit,
+        options.format,
+        rgba,
+        |part| match part {
+            TextVector::Glyphs(path, transform) => {
+                pixmap.fill_path(&path, paint, FillRule::Winding, transform, mask)
+            }
+            TextVector::Equation {
+                tree, transform, ..
+            } => resvg::render(tree, transform, &mut pixmap.as_mut()),
+        },
+    );
+}
+
+/// The shared shaped text output: ordinary glyph paths and self-contained equation vectors.
+pub(super) enum TextVector<'a> {
+    Glyphs(tiny_skia::Path, Transform),
+    Equation {
+        svg: &'a str,
+        tree: &'a resvg::usvg::Tree,
+        transform: Transform,
+    },
+}
+
+/// Visit the same outlines and positioned inline math for raster and vector drawing exports.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn visit_layout(
+    text: &str,
+    shape: Shape,
+    density: f32,
+    wrap: Option<f64>,
+    fit: bool,
+    format: TextFormat,
+    rgba: [f32; 4],
+    mut emit: impl FnMut(TextVector<'_>),
+) {
     LAYOUT.with(|ctx| {
         let mut ctx = ctx.borrow_mut();
         let owned;
@@ -415,11 +456,6 @@ fn paint_layout(
                     PositionedLayoutItem::InlineBox(b) => {
                         // Draw RaTeX's self-contained vector SVG at Parley's exact positioned inline box.
                         if let Some(item) = equations.get(b.id as usize) {
-                            let rgba = if let tiny_skia::Shader::SolidColor(color) = &paint.shader {
-                                [color.red(), color.green(), color.blue(), color.alpha()]
-                            } else {
-                                [0., 0., 0., 1.]
-                            };
                             let svg = item.equation.svg(rgba);
                             if let Ok(tree) =
                                 resvg::usvg::Tree::from_str(&svg, &resvg::usvg::Options::default())
@@ -431,7 +467,11 @@ fn paint_layout(
                                 )
                                 .post_translate(b.x, b.y)
                                 .post_concat(transform);
-                                resvg::render(&tree, local, &mut pixmap.as_mut());
+                                emit(TextVector::Equation {
+                                    svg: &svg,
+                                    tree: &tree,
+                                    transform: local,
+                                });
                             }
                         }
                         continue;
@@ -461,7 +501,7 @@ fn paint_layout(
             }
         }
         if let Some(path) = path.finish() {
-            pixmap.fill_path(&path, paint, FillRule::Winding, transform, mask);
+            emit(TextVector::Glyphs(path, transform));
         }
     });
 }

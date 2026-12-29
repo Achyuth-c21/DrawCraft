@@ -360,8 +360,20 @@ impl ShapeCanvas {
         self.engine.add_image(asset, bounds);
     }
 
-    /// Finish native input and cancel unfinished pointer gestures before saving a snapshot.
-    pub(super) fn document_snapshot(&mut self) -> drawcraft_scene::Scene {
+    /// Export is available only for a selected object or selected set, not the entire document.
+    pub(super) fn can_export_selection(&self) -> bool {
+        self.engine.selected().is_some() || !self.engine.multi_selected().is_empty()
+    }
+
+    /// Capture committed selected objects, including group membership and all object payloads.
+    pub(super) fn export_selection(&mut self) -> Result<drawcraft_scene::Scene, String> {
+        self.finish_document_input();
+        // Reuse the engine fragment path used by Library instead of cloning the entire document.
+        self.engine.selected_fragment()
+    }
+
+    /// Finish native input and cancel unfinished pointer gestures before taking either snapshot.
+    fn finish_document_input(&mut self) {
         if let Some(editor) = self.table_editor.take() {
             editor.close(&mut self.engine, true);
         }
@@ -371,6 +383,11 @@ impl ShapeCanvas {
         self.engine.cancel_shape();
         self.engine.cancel_selection_drag();
         self.engine.cancel_erase();
+    }
+
+    /// Save the full document, unlike export which uses only the current selection.
+    pub(super) fn document_snapshot(&mut self) -> drawcraft_scene::Scene {
+        self.finish_document_input();
         self.engine.scene().clone()
     }
 
