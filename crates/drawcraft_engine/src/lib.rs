@@ -23,6 +23,8 @@ mod history;
 mod multi_selection;
 // Library insertion is one shared undoable engine operation.
 mod library;
+// Direct object-ID operations share the scene and history with pointer gestures.
+mod commands;
 use drawcraft_scene::table::{Divider, MeasureText};
 use multi_selection::SelectionDrag;
 use table_edit::{TableDrag, TableDragKind};

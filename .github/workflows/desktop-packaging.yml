@@ -25,7 +25,7 @@ jobs:
           echo "494554fc9105c0bcea5c5e8e6cb9b4ac155ff5b22f27501c9e9e8d8803ca1c15  $RUNNER_TEMP/nfpm.tar.gz" | sha256sum -c -
           tar -xzf "$RUNNER_TEMP/nfpm.tar.gz" -C "$RUNNER_TEMP/nfpm" nfpm
           echo "$RUNNER_TEMP/nfpm" >> "$GITHUB_PATH"
-      - run: cargo +stable test --locked -j2 -p drawcraft_app -p drawcraft_engine -p drawcraft_storage
+      - run: cargo +stable test --locked -j2 -p drawcraft_app -p drawcraft_engine -p drawcraft_storage -p drawcraft_cli -p drawcraft_export
       - run: |
           bash packaging/linux/package.sh
           bash packaging/linux/verify.sh target/packages/*.tar.gz

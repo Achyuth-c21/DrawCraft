@@ -1,6 +1,6 @@
 # DrawCraft architecture
 
-**Status:** Design and architecture planning. The new application has not been implemented yet.
+**Status:** Native desktop drawing and headless CLI implementation; collaboration and remaining settings are planned.
 
 DrawCraft will be a native desktop application written in Rust, with a Cargo workspace organized around a reusable drawing engine. The interface design is available in [DrawCraft.figcraft](Design/DrawCraft.figcraft). The architecture is inspired by the modular, command-driven approach of the [Craft applications](https://github.com/storytold/gridcraft), without copying their implementation.
 
@@ -78,6 +78,10 @@ The exact glyph rendering bridge, font selection, and behavior of advanced expre
 - Use a single persistent Library file `~/.drawcraft/library.drawcraft` (versioned catalog of named editable scene fragments); load it automatically, save updates atomically on add/delete, and insert independent copies with fresh scene-local IDs and remapped group membership. Failed catalog loads preserve the existing file. The native Library panel follows the Toolbar design.
 - PNG and SVG export use the approved Export Image dialog and the shared renderer; SVG uses the same vector geometry, glyph outlines, and RaTeX SVG equations, with raster images embedded. Exports fit only the selected objects (including groups), exclude editor chrome, support 1x/2x/3x, and optionally embed the selected native scene. The Export button is disabled without a selection; successful file writes close the dialog, while cancellation or failure preserves its options. JPEG, WebP and PDF are deferred.
 - Keep file-format and export implementations behind dedicated crates rather than mixing them into the UI.
+
+## Headless CLI
+
+The `drawcraft-cli` executable operates on explicit native files through the same engine and storage APIs as the desktop. Object-ID commands avoid ambiguous pointer hit tests, and tab-delimited batch operations validate all edits before a single atomic save. Select an explicit ID set or `--all` for export. See [CLI commands](apps/drawcraft_cli/README.md).
 
 ## Collaboration
 

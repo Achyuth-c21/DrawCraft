@@ -10,4 +10,9 @@ name = "drawcraft-cli"
 path = "src/main.rs"
 
 [dependencies]
-clap.workspace = true
+clap = { workspace = true, features = ["derive"] }
+drawcraft_scene = { path = "../../crates/drawcraft_scene" }
+drawcraft_engine = { path = "../../crates/drawcraft_engine" }
+drawcraft_storage = { path = "../../crates/drawcraft_storage" }
+drawcraft_render = { path = "../../crates/drawcraft_render" }
+drawcraft_export = { path = "../../crates/drawcraft_export" }

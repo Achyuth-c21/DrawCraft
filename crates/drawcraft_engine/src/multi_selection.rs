@@ -35,18 +35,12 @@ impl Engine {
         if self.multi_selected.len() < 2 {
             return false;
         }
-        self.cancel_selection_drag();
-        let before = self.scene.clone();
-        let changed = if self.selection_is_group() {
-            self.scene.ungroup(self.multi_selected[0])
+        // Both toolbar and CLI invoke the same persistent group edit.
+        if self.selection_is_group() {
+            self.ungroup_object(self.multi_selected[0])
         } else {
-            self.scene.group_shapes(&self.multi_selected)
-        };
-        if changed {
-            self.history.record(before, &self.scene);
-            self.revision = self.revision.wrapping_add(1);
+            self.group_objects(&self.multi_selected.clone())
         }
-        changed
     }
 
     /// Populate the same movement gesture for a temporary selection or persistent group.

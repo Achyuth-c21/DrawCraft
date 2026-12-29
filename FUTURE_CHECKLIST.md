@@ -54,6 +54,7 @@ The separate rewrite was a comparison experiment, not the selected implementatio
 
 - [ ] Prevent stale concurrent Library updates from losing another window's additions or deletions; use a shared transaction/lock and reload the latest catalog before applying only the requested change.
 - [ ] Reject non-regular paths (including named pipes) without blocking the native file loader.
+- [ ] Prevent concurrent CLI edits of the same drawing from silently overwriting one another; reproduce the blocked-stdin batch conflict recorded in ISSUES.md.
 - [ ] Preserve existing file access permissions across atomic saves (explicitly deferred by the user; do not implement without a later decision).
 
 See ISSUES.md for reproductions and separately recorded UI issues; FEATURES.md for feature planning.

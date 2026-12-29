@@ -8,7 +8,7 @@ and distinct application/document icons.
 The approved classic document icon is in `Design/Document Icon - approved.figcraft`
 and `assets/logo/document/document.svg`. The application logo is unchanged.
 Windows and macOS package building and file association are deferred.
-The CLI is not yet implemented, so packages contain only the desktop application.
+Packages include both the desktop application and the headless `drawcraft-cli` executable.
 Native documents now use an uncompressed CBOR payload with a DrawCraft binary
 signature; older JSON prototype drawings are intentionally unsupported. Preserve
 any existing Library catalog separately before switching test builds.

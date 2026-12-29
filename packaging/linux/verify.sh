@@ -33,6 +33,11 @@ grep -F 'standard::icon: application-x-drawcraft' <<<"$info"
 gio info -a standard::content-type "$work/ordinary.json" | grep -F 'standard::content-type: application/json'
 gio mime application/x-drawcraft | grep -F 'com.github.achyuth_c21.drawcraft.desktop'
 test -x "$work/usr/bin/drawcraft"
+# Exercise the packaged CLI without a graphical session, and check the actual CBOR output.
+test -x "$work/usr/bin/drawcraft-cli"
+env -u DISPLAY -u WAYLAND_DISPLAY drawcraft-cli new "$work/cli-test.drawcraft"
+env -u DISPLAY -u WAYLAND_DISPLAY drawcraft-cli inspect "$work/cli-test.drawcraft" | grep -Fx 'objects=0'
+env -u DISPLAY -u WAYLAND_DISPLAY drawcraft-cli inspect "$work/Valid drawing.drawcraft" | grep -Fx 'objects=0'
 test -s "$XDG_DATA_HOME/icons/hicolor/scalable/mimetypes/application-x-drawcraft.svg"
 test -s "$XDG_DATA_HOME/icons/hicolor/scalable/apps/com.github.achyuth_c21.drawcraft.svg"
 echo 'Native icon, file type, desktop handler and JSON isolation verified.'

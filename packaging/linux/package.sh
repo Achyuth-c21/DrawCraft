@@ -16,13 +16,15 @@ arch="$(uname -m)"
 case "$arch" in x86_64) NFPM_ARCH=amd64;; aarch64) NFPM_ARCH=arm64;; *) echo "Unsupported architecture $arch" >&2; exit 1;; esac
 export NFPM_ARCH VERSION
 if [[ -z "$bin_dir" ]]; then
-    cargo build --locked --release -j2 -p drawcraft_app
+    cargo build --locked --release -j2 -p drawcraft_app -p drawcraft_cli
     bin_dir="$ROOT/target/release"
 fi
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 stage="$work/root"
 install -Dm755 "$bin_dir/drawcraft" "$stage/usr/bin/drawcraft"
+# Include the separately built headless executable; no graphical session is needed to invoke it.
+install -Dm755 "$bin_dir/drawcraft-cli" "$stage/usr/bin/drawcraft-cli"
 install -Dm644 "packaging/linux/$APP_ID.desktop" "$stage/usr/share/applications/$APP_ID.desktop"
 install -Dm644 "packaging/linux/$APP_ID.mime.xml" "$stage/usr/share/mime/packages/$APP_ID.xml"
 # Application and document icons are distinct entries in the same standard icon tree.
@@ -36,7 +38,7 @@ install -Dm644 LICENSE "$stage/usr/share/doc/drawcraft/LICENSE"
 install -Dm644 assets/fonts/inter/OFL.txt "$stage/usr/share/doc/drawcraft/OFL-Inter.txt"
 install -Dm644 packaging/README.md "$stage/usr/share/doc/drawcraft/packaging.md"
 # Derive the runtime floor from the ELF symbols; don't advertise a Fedora build for older glibc.
-GLIBC_VERSION="$(objdump -T "$stage/usr/bin/drawcraft" | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' | sed 's/GLIBC_//' | sort -V | tail -1)"
+GLIBC_VERSION="$(objdump -T "$stage/usr/bin/drawcraft" "$stage/usr/bin/drawcraft-cli" | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' | sed 's/GLIBC_//' | sort -V | tail -1)"
 test -n "$GLIBC_VERSION"
 export GLIBC_VERSION
 if command -v desktop-file-validate >/dev/null; then desktop-file-validate "$stage/usr/share/applications/$APP_ID.desktop"; fi

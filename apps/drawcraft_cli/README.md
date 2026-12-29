@@ -1,0 +1,64 @@
+# DrawCraft CLI
+
+The `drawcraft-cli` binary edits native DrawCraft documents without opening a window.
+It uses the same Rust engine, uncompressed CBOR codec, text and image layout, and
+PNG/SVG exporter as the desktop. Everything remains editable in DrawCraft.
+
+## Basic commands
+
+```sh
+drawcraft-cli --help
+drawcraft-cli new circuit.drawcraft
+drawcraft-cli edit circuit.drawcraft shape rectangle 20 20 140 60
+drawcraft-cli edit circuit.drawcraft arrow 160 50 220 50
+drawcraft-cli edit circuit.drawcraft text 20 100 'Voltage $V=IR$'
+drawcraft-cli inspect circuit.drawcraft
+drawcraft-cli edit circuit.drawcraft style 1 --stroke '#334455' --fill '#eeeeff'
+drawcraft-cli edit circuit.drawcraft move 1 20 -10
+drawcraft-cli edit circuit.drawcraft resize 1 180 80
+drawcraft-cli edit circuit.drawcraft group 1 2
+drawcraft-cli edit circuit.drawcraft ungroup 1
+drawcraft-cli edit circuit.drawcraft delete 2
+drawcraft-cli export circuit.drawcraft circuit.png --all --scale 2
+drawcraft-cli export circuit.drawcraft selection.svg --id 1,3 --transparent --embed-scene
+```
+
+Use `drawcraft-cli edit --help` for the full list of edit commands, including line,
+circle, triangle, pen, editable text, image import, tables, cell editing and styling.
+The image command uses the existing importer; table cells use zero-based row/column
+indices. IDs are stable within a document. Resize applies to ungrouped area shapes,
+images and pen strokes; other objects have specialized editing rules.
+
+A newly created object prints its ID. `inspect` returns the objects in stacking order
+with coordinates, style, groups, text and table cells. Errors go to stderr with a
+nonzero exit code. The CLI never silently replaces an existing file for `new` or
+`export`; pass `--force` when that is intended. Editing an existing file is explicit.
+
+## Batch edits
+
+For a large series of commands, use `apply`, which opens the document once and
+atomically saves it only after all edits succeed. The script contains one edit
+command per line, with **literal tab-separated arguments**. Spaces within text are
+preserved. Blank lines and lines beginning with `#` are skipped. No shell commands
+are executed by DrawCraft.
+
+```sh
+printf 'shape\trectangle\t0\t0\t100\t60\ntext\t20\t80\tOhm law: $V=IR$\n' > edits.tsv
+drawcraft-cli apply circuit.drawcraft edits.tsv
+# Or pass a literal TSV script on standard input:
+drawcraft-cli apply circuit.drawcraft - < edits.tsv
+```
+
+The command fails without changing the saved file if any operation is invalid.
+Native document changes are not automatically synchronized with a simultaneously
+open desktop window; close/reopen or coordinate edits explicitly. Collaboration,
+persistent undo across CLI invocations, and MCP are not part of this first CLI
+version.
+
+## Development
+
+```sh
+cargo build --locked -p drawcraft_cli
+cargo test --locked -p drawcraft_cli
+target/debug/drawcraft-cli --help
+```

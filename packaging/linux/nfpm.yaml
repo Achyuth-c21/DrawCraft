@@ -58,6 +58,9 @@ contents:
   - src: '@STAGE@/usr/bin/drawcraft'
     dst: /usr/bin/drawcraft
     file_info: {mode: 0755}
+  - src: '@STAGE@/usr/bin/drawcraft-cli'
+    dst: /usr/bin/drawcraft-cli
+    file_info: {mode: 0755}
   - src: '@STAGE@/usr/share/'
     dst: /usr/share/
     type: tree
