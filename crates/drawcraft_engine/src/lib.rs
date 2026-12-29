@@ -152,6 +152,54 @@ impl Engine {
         Some(shape)
     }
 
+    /// Apply a completed appearance edit through the same undo/redo path as geometry.
+    pub fn set_object_style(&mut self, id: u64, style: drawcraft_scene::ObjectStyle) -> bool {
+        self.cancel_selection_drag();
+        let before = self.scene.clone();
+        if !self.scene.set_style(id, style) {
+            return false;
+        }
+        self.history.record(before, &self.scene);
+        self.revision = self.revision.wrapping_add(1);
+        true
+    }
+
+    /// Reflow styled standalone text through the caller's shared layout measurement.
+    pub fn set_text_format(
+        &mut self,
+        id: u64,
+        style: drawcraft_scene::ObjectStyle,
+        measure: fn(&str, Option<f64>, drawcraft_scene::style::TextFormat) -> (f64, f64),
+    ) -> bool {
+        if !style.valid() {
+            return false;
+        }
+        self.cancel_selection_drag();
+        let Some(shape) = self
+            .scene
+            .shapes()
+            .iter()
+            .find(|s| s.id == id && s.kind == ShapeKind::Text)
+            .copied()
+        else {
+            return false;
+        };
+        let Some(text) = self.scene.text(id) else {
+            return false;
+        };
+        let wrap = self.scene.text_wraps(id).then_some(shape.bounds.width());
+        let (w, h) = measure(text, wrap, style.text);
+        let before = self.scene.clone();
+        if !self.scene.set_style(id, style) {
+            return false;
+        }
+        let bounds = Rect::from_origin_size(shape.bounds.origin(), (wrap.unwrap_or(w), h));
+        self.scene.set_shape_bounds(id, bounds);
+        self.history.record(before, &self.scene);
+        self.revision = self.revision.wrapping_add(1);
+        true
+    }
+
     /// Insert a table via the same scene used by desktop and headless editing.
     pub fn add_table(&mut self, rows: usize, columns: usize, bounds: Rect) -> Option<Shape> {
         self.cancel_selection_drag();
@@ -163,6 +211,27 @@ impl Engine {
         self.selected = Some(shape.id);
         self.revision = self.revision.wrapping_add(1);
         Some(shape)
+    }
+
+    /// Change table row/column counts as a single reversible engine command.
+    pub fn set_table_dimensions(
+        &mut self,
+        id: u64,
+        rows: usize,
+        cols: usize,
+        measure: MeasureText,
+    ) -> bool {
+        self.cancel_selection_drag();
+        let before = self.scene.clone();
+        if !self
+            .scene
+            .update_table(id, |t| t.set_dimensions(rows, cols, measure))
+        {
+            return false;
+        }
+        self.history.record(before, &self.scene);
+        self.revision = self.revision.wrapping_add(1);
+        true
     }
 
     /// Edit one cell and reflow its column and affected row heights without changing adjacent content.
@@ -657,29 +726,42 @@ impl Engine {
                 // Only the selected table texture needs to change as tracks reflow.
                 self.transform_changed();
             }
-        } else if let Some(drag) = self.resizing.filter(|d| d.original.kind == ShapeKind::Text) {
+        } else if self.is_text_resizing() {
+            self.update_formatted_text_resize(point, |text, width, _| measure(text, width));
+        } else {
+            self.update_selection_drag(point);
+        }
+    }
+
+    /// Resize a formatted paragraph using its own font metrics rather than default sizing.
+    pub fn update_formatted_text_resize(
+        &mut self,
+        point: Point,
+        measure: impl Fn(&str, Option<f64>, drawcraft_scene::style::TextFormat) -> (f64, f64),
+    ) {
+        if let Some(drag) = self.resizing.filter(|d| d.original.kind == ShapeKind::Text) {
             if !point.is_finite() {
                 return;
             }
             let Some(text) = self.scene.text(drag.original.id) else {
                 return;
             };
-            if let Some(bounds) = drag.text_bounds(point, text, measure) {
+            let format = self.scene.style(drag.original.id).text;
+            if let Some(bounds) =
+                drag.text_bounds(point, text, |text, width| measure(text, width, format))
+            {
                 let same_width = (bounds.width() - drag.original.bounds.width()).abs() < 1e-6;
                 let wrapped = if same_width {
                     drag.original_text_wrap.unwrap_or(false)
                 } else {
                     true
                 };
-                // Geometry and width mode are recorded together by the existing gesture history.
                 let changed = self.scene.set_shape_bounds(drag.original.id, bounds);
                 let mode = self.scene.set_text_wrap(drag.original.id, wrapped);
                 if changed || mode {
                     self.transform_changed();
                 }
             }
-        } else {
-            self.update_selection_drag(point);
         }
     }
 
@@ -1127,5 +1209,56 @@ mod image_tests {
             engine.scene().image(original.id).unwrap().pixels(),
             &[255; 16]
         );
+    }
+}
+
+#[cfg(test)]
+mod property_tests {
+    use super::*;
+    #[test]
+    fn style_changes_are_undoable_and_removed_with_object() {
+        let mut engine = Engine::default();
+        engine.begin_shape(ShapeKind::Rectangle, Point::new(10., 10.));
+        engine.update_shape(Point::new(90., 90.));
+        let shape = engine.finish_shape().unwrap();
+        let style = drawcraft_scene::ObjectStyle {
+            width: 4.,
+            stroke: Some([225, 30, 40, 255]),
+            fill: Some([30, 60, 150, 255]),
+            opacity: 45,
+            ..Default::default()
+        };
+        assert!(engine.set_object_style(shape.id, style));
+        assert_eq!(engine.scene().style(shape.id), style);
+        engine.undo();
+        assert_eq!(engine.scene().style(shape.id), Default::default());
+        engine.redo();
+        assert_eq!(engine.scene().style(shape.id), style);
+        assert!(!engine.set_object_style(
+            shape.id,
+            drawcraft_scene::ObjectStyle {
+                width: f32::NAN,
+                ..style
+            }
+        ));
+    }
+    #[test]
+    fn table_counts_keep_retained_cells_and_support_undo() {
+        let mut engine = Engine::default();
+        let measure = |s: &str, _: Option<f64>| (s.len() as f64 * 8., 20.);
+        let shape = engine
+            .add_table(2, 2, Rect::new(30., 30., 200., 120.))
+            .unwrap();
+        assert!(engine.edit_table_cell(shape.id, 1, 1, "kept".into(), measure));
+        assert!(engine.set_table_dimensions(shape.id, 4, 3, measure));
+        assert_eq!(
+            engine.scene().table(shape.id).unwrap().cell(1, 1),
+            Some("kept")
+        );
+        engine.undo();
+        assert_eq!(engine.scene().table(shape.id).unwrap().rows(), 2);
+        engine.redo();
+        assert_eq!(engine.scene().table(shape.id).unwrap().columns(), 3);
+        engine.scene().validate().unwrap();
     }
 }

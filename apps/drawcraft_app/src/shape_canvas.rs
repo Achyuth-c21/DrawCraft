@@ -58,6 +58,65 @@ pub(super) struct ShapeCanvas {
 }
 
 impl ShapeCanvas {
+    /// Read selected style and table dimensions from the shared scene.
+    pub(super) fn selected_properties(
+        &self,
+        screen: Rect,
+    ) -> Option<super::properties::SelectedProperties> {
+        if self.text_editor.is_some() || self.table_editor.is_some() {
+            return None;
+        }
+        let id = self.engine.selected()?;
+        let scene = self.engine.scene();
+        let shape = scene.shapes().iter().find(|s| s.id == id)?;
+        // Compute an accurate screen-space anchor even for a rotated or bent selected object.
+        let view = self.view(screen);
+        let b = shape.bounds;
+        let points = if shape.kind.is_segment() {
+            scene.segment_points(*shape)
+        } else {
+            [
+                Point::new(b.x0, b.y0),
+                Point::new(b.x1, b.y0),
+                Point::new(b.x1, b.y1),
+                Point::new(b.x0, b.y1),
+            ]
+            .into_iter()
+            .map(|p| drawcraft_scene::transform::rotate_point(p, b.center(), shape.angle))
+            .collect()
+        };
+        let anchor = points
+            .into_iter()
+            .map(|p| view.project(p))
+            .fold(Rect::NOTHING, |r, p| r.union(Rect::from_min_max(p, p)))
+            .expand(8.);
+        Some(super::properties::SelectedProperties {
+            anchor,
+            id,
+            kind: shape.kind,
+            style: scene.style(id),
+            table: scene.table(id).map(|t| (t.rows(), t.columns())),
+        })
+    }
+
+    /// Property actions follow the same shared editing and history paths as gestures.
+    pub(super) fn apply_property(&mut self, id: u64, action: super::properties::PropertyAction) {
+        match action {
+            super::properties::PropertyAction::Style(style) => {
+                if self.engine.scene().style(id).text != style.text {
+                    self.engine
+                        .set_text_format(id, style, drawcraft_render::measure_styled_text);
+                } else {
+                    self.engine.set_object_style(id, style);
+                }
+            }
+            super::properties::PropertyAction::Dimensions(rows, cols) => {
+                self.engine
+                    .set_table_dimensions(id, rows, cols, drawcraft_render::measure_text);
+            }
+        }
+    }
+
     /// View state is independent of drawing commands and native storage.
     pub(super) fn view(&self, screen: Rect) -> View {
         let mut view = self.camera.view(screen);
@@ -448,11 +507,10 @@ impl ShapeCanvas {
             .filter(|s| s.kind == ShapeKind::Text)
             && let Some(content) = self.engine.scene().text(shape.id)
         {
-            self.text_editor = Some(TextEditor::existing(
-                shape,
-                content,
-                self.engine.scene().text_wraps(shape.id),
-            ));
+            self.text_editor = Some(
+                TextEditor::existing(shape, content, self.engine.scene().text_wraps(shape.id))
+                    .with_format(self.engine.scene().style(shape.id)),
+            );
         } else if text_enabled {
             self.text_editor = Some(TextEditor::new(point));
         } else {
@@ -729,14 +787,18 @@ impl ShapeCanvas {
                         pressed: false,
                         ..
                     } => {
-                        let measure = if self.engine.is_text_resizing() {
-                            drawcraft_render::measure_reflow_text
-                        } else {
-                            drawcraft_render::measure_text
-                        };
                         text_motion = None;
-                        self.engine
-                            .update_selection_with_table(view.unproject(*pos), measure);
+                        if self.engine.is_text_resizing() {
+                            self.engine.update_formatted_text_resize(
+                                view.unproject(*pos),
+                                drawcraft_render::measure_styled_text,
+                            );
+                        } else {
+                            self.engine.update_selection_with_table(
+                                view.unproject(*pos),
+                                drawcraft_render::measure_text,
+                            );
+                        }
                         // Finish the active gesture, whether it moves or resizes the shape.
                         self.engine.finish_selection_drag();
                     }
@@ -745,7 +807,7 @@ impl ShapeCanvas {
             }
             if let Some(point) = text_motion {
                 self.engine
-                    .update_selection_with_table(point, drawcraft_render::measure_reflow_text);
+                    .update_formatted_text_resize(point, drawcraft_render::measure_styled_text);
             }
             // A double-click on a path midpoint inserts a vertex only after the release.
             // Respect the same panel exclusions as ordinary drawing/selection.

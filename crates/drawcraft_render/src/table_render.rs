@@ -1,6 +1,6 @@
 //! Draw table tracks and wrapped cell text with the same geometry used for editing.
 use drawcraft_scene::{Point, Rect, Shape, table::Table, transform};
-use tiny_skia::{FillRule, Mask, Paint, PathBuilder, Pixmap, Stroke};
+use tiny_skia::{FillRule, Mask, Paint, PathBuilder, Pixmap};
 
 /// Paint a grid in one stroke, then paint nonempty cells at their natural font size.
 pub(super) fn paint(
@@ -10,7 +10,10 @@ pub(super) fn paint(
     ink: &Paint<'_>,
     density: f32,
     hidden: Option<(usize, usize)>,
+    appearance: (drawcraft_scene::ObjectStyle, f32),
 ) {
+    // Carry style and eraser fade together; they resolve one appearance.
+    let (style, fade) = appearance;
     let bounds = shape.bounds;
     let (rows, cols) = table.map_or((Table::DEFAULT_ROWS, Table::DEFAULT_COLUMNS), |t| {
         (t.rows(), t.columns())
@@ -43,17 +46,21 @@ pub(super) fn paint(
         path.line_to(rect.right(), y);
     }
     let matrix = super::object_transform(bounds, shape.angle, density);
-    if let Some(path) = path.finish() {
-        pixmap.stroke_path(
-            &path,
-            ink,
-            &Stroke {
-                width: 2.,
-                ..Default::default()
-            },
+    // Fill the entire table behind cell text and grid lines.
+    if let Some(fill) = style.background(fade) {
+        let mut paint = Paint::default();
+        paint.set_color_rgba8(fill[0], fill[1], fill[2], fill[3]);
+        paint.anti_alias = true;
+        pixmap.fill_path(
+            &PathBuilder::from_rect(rect),
+            &paint,
+            FillRule::Winding,
             matrix,
             None,
         );
+    }
+    if let Some(path) = path.finish() {
+        pixmap.stroke_path(&path, ink, &super::styled_stroke(style), matrix, None);
     }
     let Some(table) = table else {
         return;

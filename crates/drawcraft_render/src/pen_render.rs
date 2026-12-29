@@ -1,6 +1,6 @@
 //! Rasterize freehand samples with a consistent, antialiased, round two-point stroke.
 
-use drawcraft_scene::Point;
+use drawcraft_scene::{ObjectStyle, Point};
 use tiny_skia::{FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke, Transform};
 
 /// Use the same painter for draft and committed ink, including a single-point dot.
@@ -9,6 +9,7 @@ pub(super) fn paint(
     mut points: impl Iterator<Item = Point>,
     paint: &Paint<'_>,
     density: f32,
+    style: ObjectStyle,
 ) {
     let Some(first) = points.next() else {
         return;
@@ -16,7 +17,9 @@ pub(super) fn paint(
     let scale = Transform::from_scale(density, density);
     let Some(second) = points.next() else {
         // A click without movement is a round dot with the same diameter as the pen stroke.
-        if let Some(dot) = PathBuilder::from_circle(first.x as f32, first.y as f32, 1.) {
+        if let Some(dot) =
+            PathBuilder::from_circle(first.x as f32, first.y as f32, style.width * 0.5)
+        {
             pixmap.fill_path(&dot, paint, FillRule::Winding, scale, None);
         }
         return;
@@ -28,10 +31,9 @@ pub(super) fn paint(
         path.line_to(point.x as f32, point.y as f32);
     }
     let stroke = Stroke {
-        width: 2.,
         line_cap: LineCap::Round,
         line_join: LineJoin::Round,
-        ..Stroke::default()
+        ..super::styled_stroke(style)
     };
     if let Some(path) = path.finish() {
         pixmap.stroke_path(&path, paint, &stroke, scale, None);

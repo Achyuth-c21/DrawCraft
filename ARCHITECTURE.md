@@ -128,3 +128,7 @@ The eraser uses the shared scene hit test to remove whole objects, including the
 ## Presentation laser milestone (branch 10)
 
 The laser is a desktop-only presentation overlay. It shows a red glowing pointer and draws a short, fading trail during a held mouse gesture; samples expire independently after 0.85 seconds. It never creates or changes a scene object, invalidates the permanent raster cache, or enters document history.
+
+## Object properties (branch 15)
+
+Object appearance is sparse, keyed by stable scene ID and serialized with defaults for older native v1 drawings. The shared engine records complete appearance changes, text formatting/reflow and table count changes in undo history; removal cleans up associated styles. Both CPU rendering and interactive GPU previews resolve theme ink, opacity, width, stroke patterns and fill consistently. Shape rounding, deterministic sketch roughness and clipped hatch segments are generated from shared world geometry. The approved properties panel floats beside the selected object, stays within the viewport, and is conditional on selected object type and excludes its controls from canvas gestures. Text formatting uses actual Parley font family, size, line spacing and alignment; table track count changes append or remove trailing rows and columns and keep retained cells.

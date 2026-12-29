@@ -10,10 +10,16 @@ pub use image_import::{ImportedImage, SUPPORTED_EXTENSIONS, decode_image, load_i
 mod text_render;
 // Grid and cell ink share the saved table geometry.
 mod table_render;
-pub use text_render::{TEXT_SIZE, measure_reflow_text, measure_text, text_reflow_lines, text_size};
+pub use text_render::{
+    TEXT_SIZE, measure_reflow_text, measure_styled_text, measure_text, text_reflow_lines, text_size,
+};
 // Draw line/arrow paths and their two endpoint handles in a focused module.
 mod segment_render;
-use tiny_skia::{Paint, PathBuilder, Pixmap, Stroke, Transform};
+use drawcraft_scene::{
+    ObjectStyle,
+    style::{FillPattern, LineStyle, Roughness, area_polygon, hatch_segments, rough_path},
+};
+use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, Stroke, StrokeDash, Transform};
 
 /// Exactly one live draft can be visible: an existing shape or a freehand pen path.
 #[derive(Clone, Copy)]
@@ -136,10 +142,6 @@ pub fn render_scene_view(
     let mut paint = Paint::default();
     paint.set_color_rgba8(color[0], color[1], color[2], color[3]);
     paint.anti_alias = true;
-    let stroke = Stroke {
-        width: 2.,
-        ..Stroke::default()
-    };
     // Draw draft and committed shapes in order. ID zero is reserved for the unsaved draft,
     // so the scene can supply its straight endpoints without confusing it with saved bends.
     for shape in objects
@@ -171,21 +173,16 @@ pub fn render_scene_view(
         if visible.intersect(rotated_extent(shape)).area() <= 0. {
             continue;
         }
-        // Fade only targets marked in this erasing stroke; other scene objects remain unchanged.
-        let faded = matches!(preview,Some(Preview::Erase(ids)) if ids.contains(&shape.id));
-        let mut faded_paint = Paint::default();
-        let paint = if faded {
-            faded_paint.set_color_rgba8(
-                color[0],
-                color[1],
-                color[2],
-                ((u16::from(color[3]) * 30) / 100) as u8,
-            );
-            faded_paint.anti_alias = true;
-            &faded_paint
-        } else {
-            &paint
-        };
+        // Resolve per-object style once for all committed rendering paths.
+        let faded = matches!(preview, Some(Preview::Erase(ids)) if ids.contains(&shape.id));
+        let fade = if faded { 0.3 } else { 1. };
+        let style = scene.style(shape.id);
+        let ink = style.ink(color, fade);
+        let mut object_paint = Paint::default();
+        object_paint.set_color_rgba8(ink[0], ink[1], ink[2], ink[3]);
+        object_paint.anti_alias = true;
+        let paint = &object_paint;
+        let stroke = styled_stroke(style);
         // Composite original image pixels in the same scene order with the existing transform.
         if shape.kind == ShapeKind::Image {
             if let Some(asset) = scene.image(shape.id) {
@@ -194,7 +191,7 @@ pub fn render_scene_view(
                     asset,
                     shape,
                     pixels_per_point,
-                    if faded { 0.3 } else { 1. },
+                    fade * f32::from(style.opacity) / 100.,
                 );
             }
             continue;
@@ -212,6 +209,7 @@ pub fn render_scene_view(
                 paint,
                 pixels_per_point,
                 hidden,
+                (style, fade),
             );
             continue;
         }
@@ -227,6 +225,7 @@ pub fn render_scene_view(
                     paint,
                     pixels_per_point,
                     scene.text_wraps(shape.id),
+                    style.text,
                 );
             }
             continue;
@@ -238,12 +237,24 @@ pub fn render_scene_view(
                 scene.pen_points(shape),
                 paint,
                 pixels_per_point,
+                style,
             );
             continue;
         }
         // Open paths already supply canvas-space vertices, including bends and arrow direction.
         if shape.kind.is_segment() {
             let points = scene.segment_points(shape);
+            let points = if shape.kind == ShapeKind::Arrow
+                && style.roughness != Roughness::Architect
+                && points.len() >= 2
+            {
+                // Leave the last leg unchanged so the arrowhead direction remains stable.
+                let mut rough = rough_path(&points[..points.len() - 1], style.roughness);
+                rough.push(*points.last().unwrap());
+                rough
+            } else {
+                rough_path(&points, style.roughness)
+            };
             if let Some(path) = segment_render::path(shape.kind, &points) {
                 pixmap.stroke_path(
                     &path,
@@ -263,13 +274,57 @@ pub fn render_scene_view(
             bounds.y1 as f32,
         ) && let Some(path) = shape_path(shape.kind, rect)
         {
-            pixmap.stroke_path(
-                &path,
-                paint,
-                &stroke,
-                object_transform(bounds, shape.angle, pixels_per_point),
-                None,
-            );
+            let matrix = object_transform(bounds, shape.angle, pixels_per_point);
+            let polygon = if style.rounded
+                || style.roughness != Roughness::Architect
+                || style.pattern != FillPattern::Solid
+            {
+                area_polygon(shape, style.rounded)
+            } else {
+                Vec::new()
+            };
+            let custom = style.rounded || style.roughness != Roughness::Architect;
+            let fill_path = if style.rounded {
+                polygon_path(&polygon, true).unwrap_or_else(|| path.clone())
+            } else {
+                path.clone()
+            };
+            if let Some(fill) = style.background(fade) {
+                let mut fill_paint = Paint::default();
+                fill_paint.set_color_rgba8(fill[0], fill[1], fill[2], fill[3]);
+                fill_paint.anti_alias = true;
+                if style.pattern == FillPattern::Solid {
+                    pixmap.fill_path(&fill_path, &fill_paint, FillRule::Winding, matrix, None);
+                } else {
+                    let mut builder = PathBuilder::new();
+                    for [a, b] in hatch_segments(&polygon, style.pattern) {
+                        builder.move_to(a.x as f32, a.y as f32);
+                        builder.line_to(b.x as f32, b.y as f32);
+                    }
+                    if let Some(hatch) = builder.finish() {
+                        pixmap.stroke_path(
+                            &hatch,
+                            &fill_paint,
+                            &Stroke {
+                                width: 1.5,
+                                ..Default::default()
+                            },
+                            matrix,
+                            None,
+                        );
+                    }
+                }
+            }
+            let stroke_path = if custom {
+                let mut points = polygon;
+                if !points.is_empty() {
+                    points.push(points[0]);
+                }
+                polygon_path(&rough_path(&points, style.roughness), false).unwrap_or(path)
+            } else {
+                path
+            };
+            pixmap.stroke_path(&stroke_path, paint, &stroke, matrix, None);
         }
     }
     // Live freehand preview uses exactly the same stroke painter as committed pen objects.
@@ -279,6 +334,7 @@ pub fn render_scene_view(
             points.iter().map(|p| *p + offset),
             &paint,
             pixels_per_point,
+            ObjectStyle::default(),
         );
     }
     // Match the legacy selection: a neutral outline separate from the shape stroke.
@@ -385,6 +441,8 @@ pub fn render_local_content(
     shape.bounds = Rect::from_center_size(Point::new(extent.0 / 2., extent.1 / 2.), (w, h));
     shape.angle = 0.;
     let mut pixmap = Pixmap::new(width, height)?;
+    let style = scene.style(shape.id);
+    let color = style.ink(color, 1.);
     let mut paint = Paint::default();
     paint.set_color_rgba8(color[0], color[1], color[2], color[3]);
     paint.anti_alias = true;
@@ -396,6 +454,7 @@ pub fn render_local_content(
             &paint,
             density,
             scene.text_wraps(shape.id),
+            style.text,
         ),
         ShapeKind::Table => table_render::paint(
             &mut pixmap,
@@ -404,10 +463,49 @@ pub fn render_local_content(
             &paint,
             density,
             None,
+            (style, 1.),
         ),
         _ => return None,
     }
     Some((pixmap, extent))
+}
+
+/// Translate the serializable stroke policy to the CPU renderer.
+fn styled_stroke(style: ObjectStyle) -> Stroke {
+    let width = style.width;
+    Stroke {
+        width,
+        line_cap: if style.rounded || style.line == LineStyle::Dotted {
+            tiny_skia::LineCap::Round
+        } else {
+            tiny_skia::LineCap::Butt
+        },
+        line_join: if style.rounded {
+            tiny_skia::LineJoin::Round
+        } else {
+            tiny_skia::LineJoin::Miter
+        },
+        dash: match style.line {
+            LineStyle::Solid => None,
+            LineStyle::Dashed => StrokeDash::new(vec![width * 4., width * 3.], 0.),
+            LineStyle::Dotted => StrokeDash::new(vec![width, width * 2.], 0.),
+        },
+        ..Stroke::default()
+    }
+}
+
+/// Convert shared world-space sampled geometry to a native raster path.
+fn polygon_path(points: &[Point], close: bool) -> Option<tiny_skia::Path> {
+    let mut b = PathBuilder::new();
+    let p = points.first()?;
+    b.move_to(p.x as f32, p.y as f32);
+    for p in &points[1..] {
+        b.line_to(p.x as f32, p.y as f32);
+    }
+    if close {
+        b.close();
+    }
+    b.finish()
 }
 
 /// Build the outline in local bounds; the shared renderer applies rotation and scale.
@@ -660,5 +758,53 @@ mod viewport_tests {
         assert_eq!(image.pixel(110, 150).unwrap().alpha(), 0);
         assert_eq!(scene, original);
         assert_eq!(scene.shapes(), &[shape]);
+    }
+}
+
+#[cfg(test)]
+mod property_render_tests {
+    use super::*;
+    #[test]
+    fn styled_shape_fill_and_opacity_render_actual_pixels() {
+        let mut scene = Scene::default();
+        let shape = scene
+            .add_shape(ShapeKind::Rectangle, Rect::new(10., 10., 80., 80.))
+            .unwrap();
+        let style = ObjectStyle {
+            stroke: Some([200, 0, 0, 255]),
+            fill: Some([0, 0, 240, 255]),
+            width: 4.,
+            opacity: 50,
+            ..Default::default()
+        };
+        scene.set_style(shape.id, style);
+        let pix = render_scene(&scene, None, None, 100, 100, 1., [0, 0, 0, 255]).unwrap();
+        let center = pix.pixel(40, 40).unwrap();
+        assert!(center.blue() > 100 && center.alpha() >= 127 && center.alpha() <= 129);
+        assert!(pix.pixel(10, 40).unwrap().red() > 90);
+        scene.set_style(
+            shape.id,
+            ObjectStyle {
+                pattern: FillPattern::Crosshatch,
+                ..style
+            },
+        );
+        let patterned = render_scene(&scene, None, None, 100, 100, 1., [0, 0, 0, 255]).unwrap();
+        assert_ne!(patterned.data(), pix.data());
+    }
+    #[test]
+    fn formatted_parley_text_uses_actual_size_and_spacing() {
+        use drawcraft_scene::style::TextFormat;
+        let normal = measure_styled_text("one two\nthree", None, TextFormat::default());
+        let big = measure_styled_text(
+            "one two\nthree",
+            None,
+            TextFormat {
+                size: 40.,
+                spacing: Some(1.6),
+                ..Default::default()
+            },
+        );
+        assert!(big.0 > normal.0 * 1.5 && big.1 > normal.1 * 1.5);
     }
 }

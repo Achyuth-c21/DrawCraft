@@ -13,11 +13,13 @@ mod image;
 // Table content is independent of the desktop and renderer.
 pub mod table;
 // Validation of untrusted serialized geometry remains beside the scene model.
+pub mod style;
 mod validation;
 pub use image::ImageAsset;
 use pen::PenStroke;
 use segment::Segment;
 use std::collections::{HashMap, HashSet};
+pub use style::ObjectStyle;
 use table::Table;
 
 /// Shape geometry determines the outline and interior hit test, not the transform math.
@@ -77,6 +79,9 @@ pub struct Scene {
     images: HashMap<u64, ImageAsset>,
     // Table data shares the scene ID and stacking order.
     tables: HashMap<u64, Table>,
+    // Sparse styles preserve the default appearance of previous native files.
+    #[serde(default)]
+    styles: HashMap<u64, ObjectStyle>,
     next_id: u64,
 }
 
@@ -113,6 +118,24 @@ impl Scene {
         &self.shapes
     }
 
+    /// Read object appearance without allocating a default entry.
+    pub fn style(&self, id: u64) -> ObjectStyle {
+        self.styles.get(&id).copied().unwrap_or_default()
+    }
+
+    /// Store style by stable identifier; keep defaults sparse and reject invalid commands.
+    pub fn set_style(&mut self, id: u64, style: ObjectStyle) -> bool {
+        if !style.valid() || !self.shapes.iter().any(|s| s.id == id) || self.style(id) == style {
+            return false;
+        }
+        if style == ObjectStyle::default() {
+            self.styles.remove(&id);
+        } else {
+            self.styles.insert(id, style);
+        }
+        true
+    }
+
     /// Remove an entire object and all of its associated content, retaining order and stable IDs for survivors.
     pub fn remove_shape(&mut self, id: u64) -> bool {
         let Some(index) = self.shapes.iter().position(|shape| shape.id == id) else {
@@ -126,6 +149,7 @@ impl Scene {
         self.wrapped_text.remove(&id);
         self.images.remove(&id);
         self.tables.remove(&id);
+        self.styles.remove(&id);
         true
     }
 

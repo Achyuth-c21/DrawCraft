@@ -1,0 +1,690 @@
+//! Object-specific controls using the approved floating-panel geometry.
+use super::{Palette, panel};
+use drawcraft_scene::{
+    ObjectStyle, ShapeKind,
+    style::{FillPattern, LineStyle, Roughness, TextAlign, TextFamily},
+};
+use eframe::egui::{
+    self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2,
+};
+
+/// A stable snapshot of the selected object for rendering and command routing.
+#[derive(Clone, Copy)]
+pub(super) struct SelectedProperties {
+    pub id: u64,
+    pub kind: ShapeKind,
+    pub style: ObjectStyle,
+    pub table: Option<(usize, usize)>,
+    // Screen-space extent of the selected object, including rotation and path handles.
+    pub anchor: Rect,
+}
+/// Keep slider edits local until release so one gesture creates one history entry.
+#[derive(Default)]
+pub(super) struct PropertiesPanel {
+    opacity: Option<(u64, u8)>,
+    scroll: f32,
+    selected: Option<u64>,
+}
+
+/// Full height follows the object-specific controls and preserves the approved width.
+fn full_height(kind: ShapeKind) -> f32 {
+    let rows = match kind {
+        ShapeKind::Rectangle | ShapeKind::Triangle | ShapeKind::Circle => 10,
+        ShapeKind::Arrow | ShapeKind::Line => 6,
+        ShapeKind::Pen => 4,
+        ShapeKind::Table => 6,
+        ShapeKind::Text => 6,
+        ShapeKind::Image => 1,
+    };
+    54. + rows as f32 * 39.
+}
+
+/// Place beside the actual selection, preferring its right side, then left,
+/// above or below when the viewport edges leave too little lateral space.
+pub(super) fn bounds(title: Rect, screen: Rect, selection: SelectedProperties) -> Rect {
+    let safe = Rect::from_min_max(
+        Pos2::new(screen.left() + 12., title.bottom() + 12.),
+        Pos2::new(
+            screen.right() - 12.,
+            (screen.bottom() - 84.).max(title.bottom() + 92.),
+        ),
+    );
+    let width = 252_f32.min(safe.width());
+    let height = full_height(selection.kind).min(safe.height());
+    let size = Vec2::new(width, height);
+    let a = selection.anchor;
+    let gap = 16.;
+    let clamp_y = |y: f32| y.clamp(safe.top(), safe.bottom() - height);
+    let clamp_x = |x: f32| x.clamp(safe.left(), safe.right() - width);
+    let x_right = a.right() + gap;
+    let x_left = a.left() - gap - width;
+    let position = if x_right + width <= safe.right() && x_right >= safe.left() {
+        Pos2::new(x_right, clamp_y(a.top()))
+    } else if x_left >= safe.left() && x_left + width <= safe.right() {
+        Pos2::new(x_left, clamp_y(a.top()))
+    } else if a.bottom() + gap + height <= safe.bottom() {
+        Pos2::new(clamp_x(a.center().x - width * 0.5), a.bottom() + gap)
+    } else if a.top() - gap - height >= safe.top() {
+        Pos2::new(clamp_x(a.center().x - width * 0.5), a.top() - gap - height)
+    } else {
+        // For a viewport-spanning selection, prefer whichever side has more free space.
+        let right_space = safe.right() - a.right();
+        let left_space = a.left() - safe.left();
+        Pos2::new(
+            if right_space >= left_space {
+                safe.right() - width
+            } else {
+                safe.left()
+            },
+            clamp_y(a.top()),
+        )
+    };
+    Rect::from_min_size(position, size)
+}
+
+/// A supported user action; desktop routing delegates to the shared engine.
+pub(super) enum PropertyAction {
+    Style(ObjectStyle),
+    Dimensions(usize, usize),
+}
+impl PropertiesPanel {
+    /// Draw matching chrome, color swatches, widths, line styles and opacity.
+    pub(super) fn paint(
+        &mut self,
+        ui: &mut egui::Ui,
+        rect: Rect,
+        colors: Palette,
+        selected: SelectedProperties,
+    ) -> Option<PropertyAction> {
+        panel(ui.painter(), rect, colors, 1.);
+        let kind = match selected.kind {
+            ShapeKind::Rectangle => "Square",
+            ShapeKind::Triangle => "Triangle",
+            ShapeKind::Circle => "Circle",
+            ShapeKind::Line => "Line",
+            ShapeKind::Arrow => "Arrow",
+            ShapeKind::Pen => "Pen",
+            ShapeKind::Text => "Text",
+            ShapeKind::Image => "Image",
+            ShapeKind::Table => "Table",
+        };
+        let left = rect.left() + 12.;
+        label(
+            ui,
+            Pos2::new(left, rect.top() + 23.),
+            "Properties",
+            colors.text,
+            15.,
+        );
+        ui.painter().text(
+            Pos2::new(rect.right() - 12., rect.top() + 23.),
+            Align2::RIGHT_CENTER,
+            kind,
+            FontId::proportional(11.),
+            colors.secondary,
+        );
+        divider(ui, rect, rect.top() + 42., colors);
+        // Short windows scroll the control body while the title and outer panel stay fixed.
+        if self.selected != Some(selected.id) {
+            self.selected = Some(selected.id);
+            self.scroll = 0.;
+        }
+        let max_scroll = (full_height(selected.kind) - rect.height()).max(0.);
+        if ui.input(|i| i.pointer.hover_pos().is_some_and(|p| rect.contains(p))) {
+            self.scroll =
+                (self.scroll - ui.input(|i| i.smooth_scroll_delta.y)).clamp(0., max_scroll);
+        } else {
+            self.scroll = self.scroll.clamp(0., max_scroll);
+        }
+        let old_clip = ui.clip_rect();
+        let body = Rect::from_min_max(Pos2::new(rect.left(), rect.top() + 43.), rect.max);
+        ui.set_clip_rect(old_clip.intersect(body));
+        let mut y = rect.top() + 49. - self.scroll;
+        let mut style = selected.style;
+        let mut action = None;
+        let area = matches!(
+            selected.kind,
+            ShapeKind::Rectangle | ShapeKind::Triangle | ShapeKind::Circle
+        );
+        let stroke = !matches!(selected.kind, ShapeKind::Image);
+        if stroke {
+            label(ui, Pos2::new(left, y + 16.), "Stroke", colors.text, 12.);
+            if let Some(c) = swatches(ui, rect, y, colors, style.stroke, false, "stroke") {
+                style.stroke = c;
+            }
+            y += 39.;
+        }
+        if area || selected.table.is_some() {
+            label(ui, Pos2::new(left, y + 16.), "Fill", colors.text, 12.);
+            if let Some(c) = swatches(ui, rect, y, colors, style.fill, true, "fill") {
+                style.fill = c;
+            }
+            y += 39.;
+        }
+        if stroke && selected.kind != ShapeKind::Text {
+            label(ui, Pos2::new(left, y + 16.), "Width", colors.text, 12.);
+            for (i, w) in [1., 2., 4.].into_iter().enumerate() {
+                let r = control_rect(rect, y, i, 3);
+                if tile(
+                    ui,
+                    r,
+                    colors,
+                    style.width == w,
+                    ("width", i),
+                    &format!("{w} px stroke"),
+                ) {
+                    style.width = w;
+                }
+                ui.painter().line_segment(
+                    [
+                        r.center() - Vec2::new(11., 0.),
+                        r.center() + Vec2::new(11., 0.),
+                    ],
+                    Stroke::new(w, colors.text),
+                );
+            }
+            y += 39.;
+        }
+        if area
+            || matches!(
+                selected.kind,
+                ShapeKind::Line | ShapeKind::Arrow | ShapeKind::Pen
+            )
+        {
+            label(ui, Pos2::new(left, y + 16.), "Style", colors.text, 12.);
+            for (i, line) in [LineStyle::Solid, LineStyle::Dashed, LineStyle::Dotted]
+                .into_iter()
+                .enumerate()
+            {
+                let r = control_rect(rect, y, i, 3);
+                if tile(
+                    ui,
+                    r,
+                    colors,
+                    style.line == line,
+                    ("line", i),
+                    ["Solid", "Dashed", "Dotted"][i],
+                ) {
+                    style.line = line;
+                }
+                let p = r.center() - Vec2::new(11., 0.);
+                match line {
+                    LineStyle::Solid => {
+                        ui.painter().line_segment(
+                            [p, p + Vec2::new(22., 0.)],
+                            Stroke::new(2., colors.text),
+                        );
+                    }
+                    LineStyle::Dashed => {
+                        for j in 0..3 {
+                            let p = p + Vec2::new(j as f32 * 8., 0.);
+                            ui.painter().line_segment(
+                                [p, p + Vec2::new(5., 0.)],
+                                Stroke::new(2., colors.text),
+                            );
+                        }
+                    }
+                    LineStyle::Dotted => {
+                        for j in 0..5 {
+                            ui.painter().circle_filled(
+                                p + Vec2::new(j as f32 * 5., 0.),
+                                1.,
+                                colors.text,
+                            );
+                        }
+                    }
+                }
+            }
+            y += 39.;
+        }
+        if area || matches!(selected.kind, ShapeKind::Line | ShapeKind::Arrow) {
+            label(ui, Pos2::new(left, y + 16.), "Corners", colors.text, 12.);
+            for (i, rounded) in [false, true].into_iter().enumerate() {
+                let r = control_rect(rect, y, i, 2);
+                if tile(
+                    ui,
+                    r,
+                    colors,
+                    style.rounded == rounded,
+                    ("corners", i),
+                    ["Sharp", "Rounded"][i],
+                ) {
+                    style.rounded = rounded;
+                }
+                ui.painter().text(
+                    r.center(),
+                    Align2::CENTER_CENTER,
+                    if rounded { "Rounded" } else { "Sharp" },
+                    FontId::proportional(11.),
+                    colors.text,
+                );
+            }
+            y += 39.;
+            label(ui, Pos2::new(left, y + 16.), "Sloppiness", colors.text, 12.);
+            for (i, rough) in [
+                Roughness::Architect,
+                Roughness::Artist,
+                Roughness::Cartoonist,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let r = control_rect(rect, y, i, 3);
+                if tile(
+                    ui,
+                    r,
+                    colors,
+                    style.roughness == rough,
+                    ("rough", i),
+                    ["Architect", "Artist", "Cartoonist"][i],
+                ) {
+                    style.roughness = rough;
+                }
+                let p = r.center() - Vec2::new(12., 0.);
+                let amplitude = i as f32 * 2.;
+                ui.painter().add(egui::Shape::line(
+                    vec![
+                        p,
+                        p + Vec2::new(6., amplitude),
+                        p + Vec2::new(12., -amplitude),
+                        p + Vec2::new(18., amplitude),
+                        p + Vec2::new(24., 0.),
+                    ],
+                    Stroke::new(1.5, colors.text),
+                ));
+            }
+            y += 39.;
+        }
+        if area {
+            label(
+                ui,
+                Pos2::new(left, y + 10.),
+                "Fill pattern",
+                colors.text,
+                12.,
+            );
+            y += 20.;
+            for (i, pattern) in [
+                FillPattern::Hachure,
+                FillPattern::Backslash,
+                FillPattern::Crosshatch,
+                FillPattern::Horizontal,
+                FillPattern::Vertical,
+                FillPattern::Solid,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let w = 74.;
+                let r = Rect::from_min_size(
+                    Pos2::new(left + (i % 3) as f32 * 77., y + (i / 3) as f32 * 34.),
+                    Vec2::new(w, 30.),
+                );
+                if tile(
+                    ui,
+                    r,
+                    colors,
+                    style.pattern == pattern,
+                    ("fill-pattern", i),
+                    [
+                        "Hachure",
+                        "Backslash",
+                        "Crosshatch",
+                        "Horizontal",
+                        "Vertical",
+                        "Solid",
+                    ][i],
+                ) {
+                    style.pattern = pattern;
+                    if style.fill.is_none() {
+                        style.fill = Some([180, 180, 180, 255]);
+                    }
+                }
+                let inner = r.shrink(8.);
+                let pts = [
+                    inner.left_top(),
+                    inner.right_top(),
+                    inner.right_bottom(),
+                    inner.left_bottom(),
+                ]
+                .map(|p| drawcraft_scene::Point::new(f64::from(p.x), f64::from(p.y)));
+                if pattern == FillPattern::Solid {
+                    ui.painter().rect_filled(inner, 2., colors.secondary);
+                } else {
+                    for [a, b] in drawcraft_scene::style::hatch_segments(&pts, pattern) {
+                        ui.painter().line_segment(
+                            [
+                                Pos2::new(a.x as f32, a.y as f32),
+                                Pos2::new(b.x as f32, b.y as f32),
+                            ],
+                            Stroke::new(1., colors.secondary),
+                        );
+                    }
+                }
+            }
+            y += 68.;
+        }
+        if selected.kind == ShapeKind::Text {
+            label(ui, Pos2::new(left, y + 16.), "Font size", colors.text, 12.);
+            if let Some(n) = step(
+                ui,
+                rect,
+                y,
+                colors,
+                style.text.size.round() as usize,
+                "font size",
+                (8, 128),
+            ) {
+                style.text.size = n as f32;
+            }
+            y += 39.;
+            label(ui, Pos2::new(left, y + 16.), "Font style", colors.text, 12.);
+            let r = control_rect(rect, y, 0, 1);
+            // Three bundled/system generic families retain native Parley fallback.
+            ui.scope_builder(egui::UiBuilder::new().max_rect(r), |ui| {
+                egui::ComboBox::from_id_salt("font-family")
+                    .width(132.)
+                    .selected_text(match style.text.family {
+                        TextFamily::Inter => "Inter",
+                        TextFamily::Serif => "Serif",
+                        TextFamily::Monospace => "Monospace",
+                    })
+                    .show_ui(ui, |ui| {
+                        for (family, name) in [
+                            (TextFamily::Inter, "Inter"),
+                            (TextFamily::Serif, "Serif"),
+                            (TextFamily::Monospace, "Monospace"),
+                        ] {
+                            ui.selectable_value(&mut style.text.family, family, name);
+                        }
+                    });
+            });
+            y += 39.;
+            label(ui, Pos2::new(left, y + 16.), "Alignment", colors.text, 12.);
+            for (i, align) in [TextAlign::Left, TextAlign::Center, TextAlign::Right]
+                .into_iter()
+                .enumerate()
+            {
+                let r = control_rect(rect, y, i, 3);
+                if tile(
+                    ui,
+                    r,
+                    colors,
+                    style.text.align == align,
+                    ("align", i),
+                    ["Left", "Center", "Right"][i],
+                ) {
+                    style.text.align = align;
+                }
+                for j in 0..4 {
+                    let w = if j % 2 == 0 { 21. } else { 12. };
+                    let x = match align {
+                        TextAlign::Left => r.center().x - 11.,
+                        TextAlign::Center => r.center().x - w / 2.,
+                        TextAlign::Right => r.center().x + 11. - w,
+                    };
+                    let pos = Pos2::new(x, r.center().y - 7. + j as f32 * 5.);
+                    ui.painter()
+                        .line_segment([pos, pos + Vec2::new(w, 0.)], Stroke::new(1.5, colors.text));
+                }
+            }
+            y += 39.;
+            label(
+                ui,
+                Pos2::new(left, y + 16.),
+                "Line spacing",
+                colors.text,
+                12.,
+            );
+            let spacing = style.text.spacing.unwrap_or(1.2);
+            for (i, text) in ["−".to_owned(), format!("{spacing:.1}"), "+".to_owned()]
+                .into_iter()
+                .enumerate()
+            {
+                let r = control_rect(rect, y, i, 3);
+                if tile(ui, r, colors, false, ("spacing", i), "Line spacing") {
+                    if i == 0 {
+                        style.text.spacing = Some((spacing - 0.1).max(0.8));
+                    }
+                    if i == 2 {
+                        style.text.spacing = Some((spacing + 0.1).min(3.));
+                    }
+                }
+                ui.painter().text(
+                    r.center(),
+                    Align2::CENTER_CENTER,
+                    text,
+                    FontId::proportional(12.),
+                    colors.text,
+                );
+            }
+            y += 39.;
+        }
+        if let Some((rows, cols)) = selected.table {
+            label(ui, Pos2::new(left, y + 16.), "Rows", colors.text, 12.);
+            if let Some(n) = step(ui, rect, y, colors, rows, "rows", (1, 50)) {
+                action = Some(PropertyAction::Dimensions(n, cols));
+            }
+            y += 39.;
+            label(ui, Pos2::new(left, y + 16.), "Columns", colors.text, 12.);
+            if let Some(n) = step(ui, rect, y, colors, cols, "columns", (1, 50)) {
+                action = Some(PropertyAction::Dimensions(rows, n));
+            }
+            y += 39.;
+        }
+        divider(ui, rect, y - 4., colors);
+        label(ui, Pos2::new(left, y + 16.), "Opacity", colors.text, 12.);
+        let mut opacity = self
+            .opacity
+            .filter(|(id, _)| *id == selected.id)
+            .map_or(style.opacity, |(_, o)| o);
+        let r = Rect::from_min_size(Pos2::new(rect.right() - 144., y), Vec2::new(132., 32.));
+        let response = ui.put(r, egui::Slider::new(&mut opacity, 0..=100).suffix("%"));
+        if response.changed() {
+            self.opacity = Some((selected.id, opacity));
+        }
+        if response.drag_stopped() || (response.changed() && !response.dragged()) {
+            style.opacity = opacity;
+            self.opacity = None;
+        }
+        if style != selected.style {
+            action = Some(PropertyAction::Style(style));
+        }
+        ui.set_clip_rect(old_clip);
+        action
+    }
+}
+
+/// Reuse the approved panel text and divider tokens.
+fn label(ui: &egui::Ui, pos: Pos2, text: &str, color: Color32, size: f32) {
+    ui.painter().text(
+        pos,
+        Align2::LEFT_CENTER,
+        text,
+        FontId::proportional(size),
+        color,
+    );
+}
+fn divider(ui: &egui::Ui, rect: Rect, y: f32, colors: Palette) {
+    ui.painter().line_segment(
+        [
+            Pos2::new(rect.left() + 12., y),
+            Pos2::new(rect.right() - 12., y),
+        ],
+        Stroke::new(1., colors.border),
+    );
+}
+/// Divide the approved 132-point control column into evenly spaced buttons.
+fn control_rect(rect: Rect, y: f32, index: usize, count: usize) -> Rect {
+    let width = (132. - 3. * (count - 1) as f32) / count as f32;
+    Rect::from_min_size(
+        Pos2::new(rect.right() - 144. + index as f32 * (width + 3.), y),
+        Vec2::new(width, 32.),
+    )
+}
+fn tile(
+    ui: &mut egui::Ui,
+    r: Rect,
+    colors: Palette,
+    active: bool,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    hint: &str,
+) -> bool {
+    let response = ui.interact(r, ui.scope_id().with(("properties", id)), Sense::click());
+    ui.painter().rect(
+        r,
+        CornerRadius::same(8),
+        if active || response.hovered() {
+            colors.active
+        } else {
+            colors.button
+        },
+        if active {
+            Stroke::new(1., colors.active_border)
+        } else {
+            Stroke::NONE
+        },
+        StrokeKind::Inside,
+    );
+    response.on_hover_text(hint).clicked()
+}
+fn swatches(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    y: f32,
+    colors: Palette,
+    current: Option<[u8; 4]>,
+    fill: bool,
+    id: &str,
+) -> Option<Option<[u8; 4]>> {
+    let blue = if fill {
+        [191, 220, 255, 255]
+    } else {
+        [25, 113, 194, 255]
+    };
+    let red = if fill {
+        [255, 203, 203, 255]
+    } else {
+        [224, 49, 49, 255]
+    };
+    let mut changed = None;
+    for (i, value) in [None, Some(blue), Some(red)].into_iter().enumerate() {
+        let r = Rect::from_min_size(
+            Pos2::new(rect.right() - 144. + i as f32 * 34., y + 3.),
+            Vec2::new(29., 26.),
+        );
+        if tile(
+            ui,
+            r,
+            colors,
+            current == value,
+            (id, i),
+            if i == 0 {
+                if fill { "No fill" } else { "Theme ink" }
+            } else if i == 1 {
+                "Blue"
+            } else {
+                "Red"
+            },
+        ) {
+            changed = Some(value);
+        }
+        let swatch = value
+            .map(|c| Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3]))
+            .unwrap_or(if fill {
+                Color32::TRANSPARENT
+            } else {
+                colors.text
+            });
+        let inner = r.shrink(5.);
+        ui.painter().rect(
+            inner,
+            CornerRadius::same(4),
+            swatch,
+            Stroke::new(1., colors.border),
+            StrokeKind::Inside,
+        );
+        if fill && value.is_none() {
+            ui.painter().line_segment(
+                [inner.left_bottom(), inner.right_top()],
+                Stroke::new(1., colors.secondary),
+            );
+        }
+    }
+    let r = Rect::from_min_size(Pos2::new(rect.right() - 42., y + 3.), Vec2::new(30., 26.));
+    let c = current.unwrap_or(if fill {
+        [255, 255, 255, 255]
+    } else {
+        colors.text.to_srgba_unmultiplied()
+    });
+    let mut c = Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3]);
+    // The native palette supports arbitrary colors rather than a fake fourth swatch.
+    let response = ui
+        .scope_builder(egui::UiBuilder::new().max_rect(r), |ui| {
+            ui.color_edit_button_srgba(&mut c)
+        })
+        .inner;
+    if response.changed() {
+        changed = Some(Some(c.to_srgba_unmultiplied()));
+    }
+    changed
+}
+fn step(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    y: f32,
+    colors: Palette,
+    value: usize,
+    id: &str,
+    limits: (usize, usize),
+) -> Option<usize> {
+    let (min, max) = limits;
+    let mut next = None;
+    for (i, text) in ["−".to_owned(), value.to_string(), "+".to_owned()]
+        .into_iter()
+        .enumerate()
+    {
+        let r = control_rect(rect, y, i, 3);
+        if tile(ui, r, colors, false, (id, i), id) {
+            if i == 0 && value > min {
+                next = Some(value - 1);
+            }
+            if i == 2 && value < max {
+                next = Some(value + 1);
+            }
+        }
+        ui.painter().text(
+            r.center(),
+            Align2::CENTER_CENTER,
+            text,
+            FontId::proportional(if i == 1 { 12. } else { 18. }),
+            colors.text,
+        );
+    }
+    next
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn floating_panel_tracks_selection_and_flips_at_window_edge() {
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1440., 900.));
+        let title = Rect::from_min_size(Pos2::new(24., 24.), Vec2::new(252., 60.));
+        let mut selected = SelectedProperties {
+            id: 1,
+            kind: ShapeKind::Rectangle,
+            style: Default::default(),
+            table: None,
+            anchor: Rect::from_min_size(Pos2::new(500., 240.), Vec2::new(100., 100.)),
+        };
+        let first = bounds(title, screen, selected);
+        assert!(first.left() > selected.anchor.right());
+        selected.anchor = selected.anchor.translate(Vec2::new(100., 30.));
+        let moved = bounds(title, screen, selected);
+        assert_eq!(moved.min, first.min + Vec2::new(100., 30.));
+        selected.anchor = selected.anchor.translate(Vec2::new(650., 0.));
+        let flipped = bounds(title, screen, selected);
+        assert!(flipped.right() < selected.anchor.left() && screen.contains_rect(flipped));
+    }
+}

@@ -147,6 +147,20 @@ mod tests {
             .add_shape(ShapeKind::Rectangle, Rect::new(1.25, 2.75, 51.2, 79.9))
             .unwrap();
         assert!(scene.set_shape_angle(rect.id, 0.12345678901234567));
+        // Non-default appearance must survive the exact editable-scene round trip.
+        assert!(scene.set_style(
+            rect.id,
+            drawcraft_scene::ObjectStyle {
+                stroke: Some([25, 113, 194, 255]),
+                fill: Some([255, 203, 203, 255]),
+                width: 4.,
+                rounded: true,
+                opacity: 65,
+                pattern: drawcraft_scene::style::FillPattern::Crosshatch,
+                ..Default::default()
+            }
+        ));
+
         let arrow = scene
             .add_segment(
                 ShapeKind::Arrow,

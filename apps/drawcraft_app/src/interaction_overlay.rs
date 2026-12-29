@@ -3,7 +3,11 @@
 use super::canvas_view::{RasterRegion, View};
 use drawcraft_engine::Engine;
 use drawcraft_scene::{
-    Point, Rect as CanvasRect, Shape, ShapeKind, segment::Segment, table::Table, transform,
+    ObjectStyle, Point, Rect as CanvasRect, Shape, ShapeKind,
+    segment::Segment,
+    style::{FillPattern, LineStyle, Roughness, area_polygon, hatch_segments, rough_path},
+    table::Table,
+    transform,
 };
 use eframe::egui::{self, Color32, Pos2, Rect};
 
@@ -153,12 +157,13 @@ impl InteractionOverlay {
             }
         };
         draw_layer(&self.below);
+        let style = engine.scene().style(shape.id);
         // Direct GPU vectors for simple objects and bounded local textures for content.
         if shape.kind.is_segment() {
             self.image = None;
             self.content = None;
             let points = engine.scene().segment_points(shape);
-            paint_segment(&painter, view, shape.kind, &points, color);
+            paint_segment_styled(&painter, view, shape.kind, &points, color, style);
             draw_layer(&self.above);
             paint_segment_handles(&painter, view, &points, color);
         } else {
@@ -166,15 +171,18 @@ impl InteractionOverlay {
                 ShapeKind::Image => {
                     self.content = None;
                     if let Some((_, texture)) = &self.image {
-                        painter.add(image_mesh(shape, view, texture.id()));
+                        painter.add(tinted_image_mesh(shape, view, texture.id(), style.opacity));
                     }
                 }
-                ShapeKind::Text if engine.scene().text_wraps(shape.id) => {
+                ShapeKind::Text
+                    if engine.scene().text_wraps(shape.id)
+                        && style.text == drawcraft_scene::style::TextFormat::default() =>
+                {
                     // Reflowed text uses the native GPU font atlas instead of creating a bitmap per width.
                     self.image = None;
                     self.content = None;
                     if let Some(text) = engine.scene().text(shape.id) {
-                        paint_reflowed_text(&painter, view, shape, text, color);
+                        paint_reflowed_text(&painter, view, shape, text, style_color(style, color));
                     }
                 }
                 ShapeKind::Text | ShapeKind::Table => {
@@ -184,12 +192,18 @@ impl InteractionOverlay {
                 ShapeKind::Pen => {
                     self.image = None;
                     self.content = None;
-                    paint_pen(&painter, view, engine.scene().pen_points(shape), color);
+                    paint_pen_styled(
+                        &painter,
+                        view,
+                        engine.scene().pen_points(shape),
+                        color,
+                        style,
+                    );
                 }
                 _ => {
                     self.image = None;
                     self.content = None;
-                    paint_area(&painter, view, shape, color);
+                    paint_area_styled(&painter, view, shape, color, style);
                 }
             }
             draw_layer(&self.above);
@@ -313,19 +327,23 @@ impl NavigationOverlay {
             if visible.intersect(extent).area() <= 0. {
                 continue;
             }
+            let style = scene.style(shape.id);
             match shape.kind {
-                ShapeKind::Pen => paint_pen(&painter, view, scene.pen_points(shape), color),
+                ShapeKind::Pen => {
+                    paint_pen_styled(&painter, view, scene.pen_points(shape), color, style)
+                }
                 ShapeKind::Line | ShapeKind::Arrow => {
-                    paint_segment(
+                    paint_segment_styled(
                         &painter,
                         view,
                         shape.kind,
                         &scene.segment_points(shape),
                         color,
+                        style,
                     );
                 }
                 ShapeKind::Rectangle | ShapeKind::Triangle | ShapeKind::Circle => {
-                    paint_area(&painter, view, shape, color);
+                    paint_area_styled(&painter, view, shape, color, style);
                 }
                 ShapeKind::Image | ShapeKind::Text | ShapeKind::Table => {
                     // Images retain original pixels; text and table textures are bounded
@@ -374,7 +392,13 @@ impl NavigationOverlay {
                             bounds: CanvasRect::from_center_size(b.center(), *extent),
                             ..shape
                         };
-                        painter.add(image_mesh(padded, view, texture.id()));
+                        // Local content already includes opacity; only original image pixels need tint.
+                        let opacity = if shape.kind == ShapeKind::Image {
+                            style.opacity
+                        } else {
+                            100
+                        };
+                        painter.add(tinted_image_mesh(padded, view, texture.id(), opacity));
                     }
                 }
             }
@@ -451,9 +475,19 @@ fn paint_reflowed_text(
 
 /// Draw simple shapes directly using the same local geometry and rotation as the renderer.
 pub(super) fn paint_area(painter: &egui::Painter, view: View, shape: Shape, color: Color32) {
+    paint_area_styled(painter, view, shape, color, ObjectStyle::default());
+}
+
+fn paint_area_styled(
+    painter: &egui::Painter,
+    view: View,
+    shape: Shape,
+    color: Color32,
+    style: ObjectStyle,
+) {
     let b = shape.bounds;
     let p = |x, y| screen_point(shape, view, Point::new(x, y));
-    let stroke = egui::Stroke::new(view.length(2.), color);
+    let stroke = egui::Stroke::new(view.length(style.width), style_color(style, color));
     if b.width() <= 0. || b.height() <= 0. {
         return;
     }
@@ -479,7 +513,58 @@ pub(super) fn paint_area(painter: &egui::Painter, view: View, shape: Shape, colo
         }
         _ => return,
     };
-    painter.add(egui::Shape::closed_line(points, stroke));
+    let custom = style.rounded || style.roughness != Roughness::Architect;
+    let polygon = if style.rounded
+        || style.roughness != Roughness::Architect
+        || style.pattern != FillPattern::Solid
+    {
+        area_polygon(shape, style.rounded)
+    } else {
+        Vec::new()
+    };
+    let points = if custom && !polygon.is_empty() {
+        polygon
+            .iter()
+            .map(|p| screen_point(shape, view, *p))
+            .collect()
+    } else {
+        points
+    };
+    if let Some(fill) = style.background(1.) {
+        if style.pattern == FillPattern::Solid {
+            painter.add(egui::Shape::convex_polygon(
+                points.clone(),
+                rgba(fill),
+                egui::Stroke::NONE,
+            ));
+        } else {
+            for [a, b] in hatch_segments(&polygon, style.pattern) {
+                painter.line_segment(
+                    [screen_point(shape, view, a), screen_point(shape, view, b)],
+                    egui::Stroke::new(view.length(1.5), rgba(fill)),
+                );
+            }
+        }
+    }
+    if style.roughness != Roughness::Architect && !polygon.is_empty() {
+        let mut closed = polygon;
+        closed.push(closed[0]);
+        styled_path(
+            painter,
+            rough_path(&closed, style.roughness)
+                .into_iter()
+                .map(|p| screen_point(shape, view, p))
+                .collect(),
+            stroke,
+            style.line,
+        );
+    } else if style.line == LineStyle::Solid {
+        painter.add(egui::Shape::closed_line(points, stroke));
+    } else {
+        let mut points = points;
+        points.push(points[0]);
+        styled_path(painter, points, stroke, style.line);
+    }
     // Only unsaved default table drafts use this vector branch; real tables retain shared layout.
     if shape.kind == ShapeKind::Table {
         for col in 1..Table::DEFAULT_COLUMNS {
@@ -500,17 +585,32 @@ pub(super) fn paint_pen(
     points: impl Iterator<Item = Point>,
     color: Color32,
 ) {
+    paint_pen_styled(painter, view, points, color, ObjectStyle::default());
+}
+fn paint_pen_styled(
+    painter: &egui::Painter,
+    view: View,
+    points: impl Iterator<Item = Point>,
+    color: Color32,
+    style: ObjectStyle,
+) {
+    let color = style_color(style, color);
+    let width = view.length(style.width);
     let positions: Vec<_> = points.map(|p| view.project(p)).collect();
     if let (Some(first), Some(last)) = (positions.first().copied(), positions.last().copied()) {
         if positions.len() > 1 {
-            painter.add(egui::Shape::line(
+            styled_path(
+                painter,
                 positions,
-                egui::Stroke::new(view.length(2.), color),
-            ));
+                egui::Stroke::new(width, color),
+                style.line,
+            );
         }
-        painter.circle_filled(first, view.length(1.), color);
-        if last != first {
-            painter.circle_filled(last, view.length(1.), color);
+        if style.line == LineStyle::Solid || first == last {
+            painter.circle_filled(first, width * 0.5, color);
+            if last != first {
+                painter.circle_filled(last, width * 0.5, color);
+            }
         }
     }
 }
@@ -523,13 +623,32 @@ pub(super) fn paint_segment(
     points: &[Point],
     color: Color32,
 ) {
+    paint_segment_styled(painter, view, kind, points, color, ObjectStyle::default());
+}
+fn paint_segment_styled(
+    painter: &egui::Painter,
+    view: View,
+    kind: ShapeKind,
+    points: &[Point],
+    color: Color32,
+    style: ObjectStyle,
+) {
     let project = |point: Point| view.project(point);
-    let stroke = egui::Stroke::new(view.length(2.), color);
+    let stroke = egui::Stroke::new(view.length(style.width), style_color(style, color));
     if points.len() >= 2 {
-        painter.add(egui::Shape::line(
-            points.iter().copied().map(project).collect(),
+        let rough = if kind == ShapeKind::Arrow && style.roughness != Roughness::Architect {
+            let mut p = rough_path(&points[..points.len() - 1], style.roughness);
+            p.push(*points.last().unwrap());
+            p
+        } else {
+            rough_path(points, style.roughness)
+        };
+        styled_path(
+            painter,
+            rough.into_iter().map(project).collect(),
             stroke,
-        ));
+            style.line,
+        );
         if kind == ShapeKind::Arrow {
             let segment = Segment {
                 start: points[points.len() - 2],
@@ -541,6 +660,34 @@ pub(super) fn paint_segment(
                 stroke,
             ));
         }
+    }
+}
+
+/// Convert straight RGBA to egui's premultiplied color.
+fn rgba(c: [u8; 4]) -> Color32 {
+    Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3])
+}
+fn style_color(style: ObjectStyle, theme: Color32) -> Color32 {
+    rgba(style.ink(theme.to_srgba_unmultiplied(), 1.))
+}
+/// Preserve the same style ratios as the CPU painter while zooming or transforming.
+fn styled_path(painter: &egui::Painter, points: Vec<Pos2>, stroke: egui::Stroke, line: LineStyle) {
+    match line {
+        LineStyle::Solid => {
+            painter.add(egui::Shape::line(points, stroke));
+        }
+        LineStyle::Dashed => painter.extend(egui::Shape::dashed_line(
+            &points,
+            stroke,
+            stroke.width * 4.,
+            stroke.width * 3.,
+        )),
+        LineStyle::Dotted => painter.extend(egui::Shape::dotted_line(
+            &points,
+            stroke.color,
+            stroke.width * 3.,
+            stroke.width * 0.5,
+        )),
     }
 }
 
@@ -592,6 +739,20 @@ fn image_mesh(shape: Shape, view: impl Into<View>, texture: egui::TextureId) -> 
             color: Color32::WHITE,
         }));
     mesh.indices.extend([0, 1, 2, 0, 2, 3]);
+    mesh
+}
+
+/// Apply image opacity to a GPU quad without rewriting its source pixels.
+fn tinted_image_mesh(
+    shape: Shape,
+    view: View,
+    texture: egui::TextureId,
+    opacity: u8,
+) -> egui::Mesh {
+    let mut mesh = image_mesh(shape, view, texture);
+    for vertex in &mut mesh.vertices {
+        vertex.color = Color32::WHITE.gamma_multiply(f32::from(opacity) / 100.);
+    }
     mesh
 }
 

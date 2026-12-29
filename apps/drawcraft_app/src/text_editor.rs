@@ -15,6 +15,7 @@ pub(super) struct TextEditor {
     original: Option<Shape>,
     // A manually resized box keeps its chosen width while content determines its height.
     fixed_width: Option<f64>,
+    format: drawcraft_scene::ObjectStyle,
     // Last widget bounds tell outside clicks apart from clicks inside the editor.
     rect: Option<UiRect>,
     // Keep the geometry used to draw the visible handles for matching pointer hit tests.
@@ -30,6 +31,7 @@ impl TextEditor {
             origin,
             original: None,
             fixed_width: None,
+            format: drawcraft_scene::ObjectStyle::default(),
             rect: None,
             selection_bounds: None,
         }
@@ -43,9 +45,16 @@ impl TextEditor {
             origin: Point::new(shape.bounds.x0, shape.bounds.y0),
             original: Some(shape),
             fixed_width: wrapped.then_some(shape.bounds.width()),
+            format: drawcraft_scene::ObjectStyle::default(),
             rect: None,
             selection_bounds: None,
         }
+    }
+
+    /// Respect the selected object's stored formatting when entering editing.
+    pub(super) fn with_format(mut self, format: drawcraft_scene::ObjectStyle) -> Self {
+        self.format = format;
+        self
     }
 
     /// Temporarily hide the original saved text while its editable version is shown.
@@ -99,22 +108,44 @@ impl TextEditor {
     pub(super) fn paint(&mut self, ui: &mut egui::Ui, view: impl Into<View>, color: Color32) {
         let view = view.into();
         let origin = view.project(self.origin);
-        let font = FontId::proportional(view.length(drawcraft_render::TEXT_SIZE));
+        let font = FontId::new(
+            view.length(self.format.text.size),
+            match self.format.text.family {
+                drawcraft_scene::style::TextFamily::Monospace => egui::FontFamily::Monospace,
+                _ => egui::FontFamily::Proportional,
+            },
+        );
+        let ink = self.format.ink(color.to_srgba_unmultiplied(), 1.);
+        let ink = Color32::from_rgba_unmultiplied(ink[0], ink[1], ink[2], ink[3]);
         // Auto text has unconstrained horizontal input; manually resized boxes wrap at their width.
-        let (w, h) = drawcraft_render::measure_reflow_text(&self.content, self.fixed_width);
+        let (w, h) = drawcraft_render::measure_styled_text(
+            &self.content,
+            self.fixed_width,
+            self.format.text,
+        );
         let width = self
             .fixed_width
             .map_or(view.length((w as f32 + 4.).max(24.)), |w| {
                 view.length(w as f32)
             });
-        let height = view.length((h as f32 + 8.).max(drawcraft_render::TEXT_SIZE * 1.4));
+        let height = view.length((h as f32 + 8.).max(self.format.text.size * 1.4));
         let wrap = self
             .fixed_width
             .map(|w| view.length(w as f32))
             .unwrap_or(f32::INFINITY);
         let mut layouter = |ui: &egui::Ui, text: &dyn egui::TextBuffer, _: f32| {
-            let job =
-                egui::text::LayoutJob::simple(text.as_str().to_owned(), font.clone(), color, wrap);
+            let mut job =
+                egui::text::LayoutJob::simple(text.as_str().to_owned(), font.clone(), ink, wrap);
+            job.halign = match self.format.text.align {
+                drawcraft_scene::style::TextAlign::Left => egui::Align::Min,
+                drawcraft_scene::style::TextAlign::Center => egui::Align::Center,
+                drawcraft_scene::style::TextAlign::Right => egui::Align::Max,
+            };
+            if let Some(space) = self.format.text.spacing {
+                for section in &mut job.sections {
+                    section.format.line_height = Some(view.length(self.format.text.size * space));
+                }
+            }
             ui.fonts_mut(|fonts| fonts.layout_job(job))
         };
         let rect = UiRect::from_min_size(Pos2::new(origin.x, origin.y), Vec2::new(width, height));
@@ -130,7 +161,7 @@ impl TextEditor {
             egui::TextEdit::multiline(&mut self.content)
                 .id(id)
                 .font(font.clone())
-                .text_color(color)
+                .text_color(ink)
                 .margin(egui::Margin::ZERO)
                 .frame(egui::Frame::NONE)
                 .desired_width(width)
@@ -184,8 +215,11 @@ impl TextEditor {
 
     /// Measure text in exactly the same bounds used by the live selection and final scene object.
     fn measured_bounds(&self) -> Rect {
-        let (natural_width, height) =
-            drawcraft_render::measure_reflow_text(&self.content, self.fixed_width);
+        let (natural_width, height) = drawcraft_render::measure_styled_text(
+            &self.content,
+            self.fixed_width,
+            self.format.text,
+        );
         let width = self.fixed_width.unwrap_or(natural_width);
         Rect::from_origin_size(self.origin, (width, height))
     }

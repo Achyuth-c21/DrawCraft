@@ -41,7 +41,7 @@ impl ResizeDrag {
         self,
         point: Point,
         text: &str,
-        measure: drawcraft_scene::table::MeasureText,
+        measure: impl Fn(&str, Option<f64>) -> (f64, f64),
     ) -> Option<Rect> {
         use drawcraft_scene::transform::{Corner, rotate_point};
         let original = self.original.bounds;

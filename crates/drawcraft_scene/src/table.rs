@@ -130,6 +130,45 @@ impl Table {
     pub fn columns(&self) -> usize {
         self.columns.len()
     }
+    /// Resize the grid by appending/removing trailing tracks while preserving retained cell data.
+    pub fn set_dimensions(&mut self, rows: usize, columns: usize, measure: MeasureText) -> bool {
+        if !(1..=Self::MAX_DIMENSION).contains(&rows)
+            || !(1..=Self::MAX_DIMENSION).contains(&columns)
+            || (rows == self.rows() && columns == self.columns())
+        {
+            return false;
+        }
+        let old_columns = self.columns();
+        let old_rows = self.rows();
+        let mut cells = vec![Cell::default(); rows * columns];
+        for row in 0..rows.min(old_rows) {
+            for col in 0..columns.min(old_columns) {
+                cells[row * columns + col] = self.cells[row * old_columns + col].clone();
+            }
+        }
+        let row = *self.rows.last().unwrap();
+        let col = *self.columns.last().unwrap();
+        self.rows.resize(
+            rows,
+            Track {
+                size: row.base,
+                ..row
+            },
+        );
+        self.columns.resize(
+            columns,
+            Track {
+                size: col.base,
+                ..col
+            },
+        );
+        self.cells = cells;
+        for col in 0..columns {
+            self.reflow_column(col, measure);
+        }
+        true
+    }
+
     /// A manually constrained column wraps until new typing needs further horizontal space.
     pub fn column_wraps(&self, col: usize) -> bool {
         self.columns.get(col).is_some_and(|track| track.fixed)

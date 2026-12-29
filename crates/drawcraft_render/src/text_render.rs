@@ -1,6 +1,9 @@
 //! Shared text layout and vector glyph rendering, independent of desktop widgets.
 
-use drawcraft_scene::Shape;
+use drawcraft_scene::{
+    Shape,
+    style::{TextAlign, TextFamily, TextFormat},
+};
 use parley::{FontContext, Layout, LayoutContext, PositionedLayoutItem, StyleProperty};
 use skrifa::{
     FontRef, GlyphId, MetadataProvider,
@@ -25,6 +28,7 @@ struct CachedReflow {
     text: String,
     layout: Layout<()>,
     width: Option<f32>,
+    format: TextFormat,
 }
 impl TextLayout {
     /// Initialize the reusable font database and scratch layout resources.
@@ -46,11 +50,23 @@ impl TextLayout {
 
     /// Shape once with the same font and emergency wrapping policy.
     fn shape(&mut self, text: &str, wrap: bool) -> Layout<()> {
+        self.shape_format(text, wrap, TextFormat::default())
+    }
+    fn shape_format(&mut self, text: &str, wrap: bool, format: TextFormat) -> Layout<()> {
         let mut builder = self.context.ranged_builder(&mut self.fonts, text, 1., true);
         builder.push_default(StyleProperty::FontFamily(parley::FontFamily::Source(
-            Cow::Borrowed("Inter, sans-serif"),
+            Cow::Borrowed(match format.family {
+                TextFamily::Inter => "Inter, sans-serif",
+                TextFamily::Serif => "serif",
+                TextFamily::Monospace => "monospace",
+            }),
         )));
-        builder.push_default(StyleProperty::FontSize(TEXT_SIZE));
+        builder.push_default(StyleProperty::FontSize(format.size));
+        if let Some(spacing) = format.spacing {
+            builder.push_default(StyleProperty::LineHeight(
+                parley::LineHeight::FontSizeRelative(spacing),
+            ));
+        }
         if wrap {
             builder.push_default(StyleProperty::OverflowWrap(parley::OverflowWrap::Anywhere));
         }
@@ -66,18 +82,21 @@ impl TextLayout {
 
     /// Only line breaking changes during standalone resize, not font discovery or shaping.
     fn reflow(&mut self, text: &str, wrap: Option<f64>) -> &Layout<()> {
+        self.reflow_format(text, wrap, TextFormat::default())
+    }
+    fn reflow_format(&mut self, text: &str, wrap: Option<f64>, format: TextFormat) -> &Layout<()> {
         let width = wrap.map(|w| w.max(1.) as f32);
-        if !self
-            .reflow
-            .as_ref()
-            .is_some_and(|c| c.text == text && c.width.is_some() == width.is_some())
-        {
-            let mut layout = self.shape(text, width.is_some());
+        if !self.reflow.as_ref().is_some_and(|c| {
+            c.text == text && c.width.is_some() == width.is_some() && c.format == format
+        }) {
+            let mut layout = self.shape_format(text, width.is_some(), format);
             layout.break_all_lines(width);
+            apply_alignment(&mut layout, format);
             self.reflow = Some(CachedReflow {
                 text: text.to_owned(),
                 layout,
                 width,
+                format,
             });
         }
         let cached = self
@@ -86,10 +105,23 @@ impl TextLayout {
             .expect("paragraph was just initialized");
         if cached.width != width {
             cached.layout.break_all_lines(width);
+            apply_alignment(&mut cached.layout, format);
             cached.width = width;
         }
         &cached.layout
     }
+}
+
+/// Align every line to the same container without changing its wrap width.
+fn apply_alignment(layout: &mut Layout<()>, format: TextFormat) {
+    layout.set_alignment(
+        match format.align {
+            TextAlign::Left => parley::Alignment::Left,
+            TextAlign::Center => parley::Alignment::Center,
+            TextAlign::Right => parley::Alignment::Right,
+        },
+        parley::AlignmentOptions::default(),
+    );
 }
 
 thread_local! {
@@ -121,6 +153,18 @@ pub fn measure_reflow_text(text: &str, wrap: Option<f64>) -> (f64, f64) {
         (
             f64::from(layout.width().max(2.)),
             f64::from(layout.height().max(TEXT_SIZE)),
+        )
+    })
+}
+
+/// Measure a formatted standalone paragraph, retaining its selected wrap width.
+pub fn measure_styled_text(text: &str, wrap: Option<f64>, format: TextFormat) -> (f64, f64) {
+    LAYOUT.with(|ctx| {
+        let mut ctx = ctx.borrow_mut();
+        let layout = ctx.reflow_format(text, wrap, format);
+        (
+            f64::from(layout.width().max(2.)),
+            f64::from(layout.height().max(format.size)),
         )
     })
 }
@@ -199,8 +243,9 @@ pub(super) fn paint(
     paint: &Paint<'_>,
     density: f32,
     wrapped: bool,
+    format: TextFormat,
 ) {
-    if wrapped {
+    if wrapped || format != TextFormat::default() {
         paint_layout(
             pixmap,
             text,
@@ -209,8 +254,9 @@ pub(super) fn paint(
             density,
             PaintLayout {
                 mask: None,
-                wrap: Some(shape.bounds.width()),
+                wrap: wrapped.then_some(shape.bounds.width()),
                 fit: false,
+                format,
             },
         );
     } else {
@@ -239,6 +285,7 @@ pub(super) fn paint_with_clip(
             mask,
             wrap,
             fit: true,
+            format: TextFormat::default(),
         },
     );
 }
@@ -248,6 +295,7 @@ struct PaintLayout<'a> {
     mask: Option<&'a Mask>,
     wrap: Option<f64>,
     fit: bool,
+    format: TextFormat,
 }
 
 /// Fit natural glyphs only when requested; wrapping uses a fixed font and a real line width.
@@ -259,7 +307,12 @@ fn paint_layout(
     density: f32,
     options: PaintLayout<'_>,
 ) {
-    let PaintLayout { mask, wrap, fit } = options;
+    let PaintLayout {
+        mask,
+        wrap,
+        fit,
+        format,
+    } = options;
     LAYOUT.with(|ctx| {
         let mut ctx = ctx.borrow_mut();
         let owned;
@@ -267,10 +320,10 @@ fn paint_layout(
             owned = ctx.layout(text, wrap);
             &owned
         } else {
-            ctx.reflow(text, wrap)
+            ctx.reflow_format(text, wrap, format)
         };
         let width = layout.width().max(2.);
-        let height = layout.height().max(TEXT_SIZE);
+        let height = layout.height().max(format.size);
         let mut path = PathBuilder::new();
         for line in layout.lines() {
             for item in line.items() {

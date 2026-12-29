@@ -28,6 +28,7 @@ mod text_editor;
 // Plain table-cell editing stays separate from standalone text.
 mod table_editor;
 // Reuse the approved shape picker without changing toolbar dimensions.
+mod properties;
 mod shape_picker;
 use icons::paint_icon;
 
@@ -173,6 +174,7 @@ struct DrawCraft {
     after_save: Option<FileAction>,
     // Drawing state lives in the shared engine; the adapter handles desktop presentation.
     shape_canvas: shape_canvas::ShapeCanvas,
+    properties: properties::PropertiesPanel,
     #[cfg(target_os = "linux")]
     native_pinch: Option<linux_pinch::LinuxPinch>,
     // Preview the two visual settings directly in the blank canvas.
@@ -196,6 +198,7 @@ impl Default for DrawCraft {
             after_save: None,
             // Initialize the same shared engine and raster cache under the generalized name.
             shape_canvas: shape_canvas::ShapeCanvas::default(),
+            properties: properties::PropertiesPanel::default(),
             #[cfg(target_os = "linux")]
             native_pinch: None,
             dark: false,
@@ -491,6 +494,9 @@ impl eframe::App for DrawCraft {
         // The shape slot is the fourth toolbar button, so use its exact existing hit area.
         let anchor = tool_button_rect(tools_rect, 3, button_width, scale);
         let popup = self.shape_picker.occupied_rect(ui, anchor, tools_rect);
+        // The properties panel follows the selected object and shares its input exclusion rectangle.
+        let props = self.shape_canvas.selected_properties(screen);
+        let props_rect = props.map(|p| properties::bounds(title_rect, screen, p));
         let occupied = [
             title_rect,
             tools_rect,
@@ -498,6 +504,7 @@ impl eframe::App for DrawCraft {
             bottom_controls,
             // When the popup is closed, an empty rectangle blocks no canvas input.
             popup.unwrap_or(Rect::NOTHING),
+            props_rect.unwrap_or(Rect::NOTHING),
         ];
         // Native Wayland pinch is delivered even though winit does not emit Linux PinchGesture.
         #[cfg(target_os = "linux")]
@@ -509,7 +516,10 @@ impl eframe::App for DrawCraft {
             || self.file_menu_open
             || self.file_notice.is_some()
             || self.confirm_file_action.is_some();
+        // A palette/font popup owns its pointer input even outside the panel rectangle.
+        let property_popup = egui::Popup::is_any_open(ui.ctx());
         let navigation = !blocked
+            && !property_popup
             && self.shape_canvas.interact_navigation(
                 ui,
                 screen,
@@ -518,7 +528,7 @@ impl eframe::App for DrawCraft {
             );
         // Grid and content use the transform after this frame's navigation events.
         self.paint_canvas(ui, screen, colors);
-        if blocked || navigation {
+        if blocked || navigation || property_popup {
             // No document changes during file dialogs or camera-only navigation.
         } else if self.shape_canvas.interact_laser(
             ui,
@@ -600,6 +610,14 @@ impl eframe::App for DrawCraft {
         }
         // Reuse the width calculated for popup hit testing above.
         self.paint_title_panel(ui, title_rect, colors, scale);
+        // Draw and dispatch property edits after the scene, never directly mutating UI-owned geometry.
+        if let Some(selected) = self.shape_canvas.selected_properties(screen) {
+            let r = properties::bounds(title_rect, screen, selected);
+            if let Some(action) = self.properties.paint(ui, r, colors, selected) {
+                self.shape_canvas.apply_property(selected.id, action);
+                ui.ctx().request_repaint();
+            }
+        }
         self.paint_tools_panel(ui, tools_rect, colors, button_width, scale);
         self.paint_utility_panel(ui, utility_rect, colors, button_width, scale);
         self.paint_bottom_panels(ui, screen, colors);

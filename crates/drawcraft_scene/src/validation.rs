@@ -43,9 +43,13 @@ impl Scene {
         // Reject payloads detached from a matching shape rather than silently losing data.
         let matches = |id: &u64, kind: ShapeKind| kinds.get(id) == Some(&kind);
         if self
-            .wrapped_text
+            .styles
             .iter()
-            .any(|id| !matches(id, ShapeKind::Text))
+            .any(|(id, style)| !kinds.contains_key(id) || !style.valid())
+            || self
+                .wrapped_text
+                .iter()
+                .any(|id| !matches(id, ShapeKind::Text))
             || self.texts.keys().any(|id| !matches(id, ShapeKind::Text))
             || self.images.keys().any(|id| !matches(id, ShapeKind::Image))
             || self
