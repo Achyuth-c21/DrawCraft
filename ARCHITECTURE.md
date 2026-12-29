@@ -22,7 +22,7 @@ DrawCraft will be a native desktop application written in Rust, with a Cargo wor
 | `drawcraft_engine` | Shared editing commands; pointer gestures; canvas coordinate conversion; selection, resizing, movement, grouping, and undo/redo. | Our own Rust code, using the scene |
 | `drawcraft_render` | Render visible objects into canvas pixels, with regular text shaping, alignment, wrapping and inline layout. | **tiny-skia, Parley**; math layout via `drawcraft_math` |
 | `drawcraft_math` | LaTeX parsing, mathematical layout, baseline metrics, and equation placement for canvas rendering and export. | **RaTeX** (`ratex-parser`, `ratex-layout` and supporting crates as required) |
-| `drawcraft_storage` | Native `.drawcraft` save/open, regular and collaboration autosave, preferences, recent drawings, and persistent Library. | Proposed: `serde`, `serde_json` |
+| `drawcraft_storage` | Native `.drawcraft` save/open, regular and collaboration autosave, preferences, recent drawings, and persistent Library. | `serde`, `ciborium` |
 | `drawcraft_export` | PNG and SVG export from the shared scene; transparent/background, light/dark, scale, and optional native scene metadata. PDF deferred. | **png**, existing shared vector and raster renderer |
 | `drawcraft_cli` | Headless drawing creation, editing, inspection, command execution, and export, usable by people and AI agents. | **clap** |
 | `drawcraft_room` | Host/join rooms, synchronize scene edits and named cursors, and handle disconnect/reconnect. | Networking approach deferred; Tokio/WebSocket transport is a candidate |
@@ -73,7 +73,7 @@ The exact glyph rendering bridge, font selection, and behavior of advanced expre
 
 ## Files, exports and Library
 
-- The native drawing format is `.drawcraft`: a versioned Serde JSON envelope containing the ordered scene, stable IDs, geometry, table state and lossless embedded premultiplied image bytes as hex strings. The storage crate validates incoming files and writes via an atomic sibling temporary file. Undo history and temporary presentation tools are session-only. Older Excalidraw-based files are deliberately unsupported by the new native format.
+- The native drawing format is `.drawcraft`: an eight-byte DrawCraft signature (`DRAWCBR\0`) followed by a versioned CBOR envelope containing the ordered scene, stable IDs, geometry, table state and lossless embedded premultiplied image bytes as hex strings. The storage crate validates incoming files and writes via an atomic sibling temporary file, streaming native documents without an arbitrary file-size cap or whole-document buffer. Undo history and temporary presentation tools are session-only. Old JSON prototype drawings and Excalidraw files are intentionally unsupported. Library catalogs share the signature and CBOR encoding, with their own type marker.
 - Regular-canvas and collaboration-canvas autosave are separate preferences.
 - Use a single persistent Library file `~/.drawcraft/library.drawcraft` (versioned catalog of named editable scene fragments); load it automatically, save updates atomically on add/delete, and insert independent copies with fresh scene-local IDs and remapped group membership. Failed catalog loads preserve the existing file. The native Library panel follows the Toolbar design.
 - PNG and SVG export use the approved Export Image dialog and the shared renderer; SVG uses the same vector geometry, glyph outlines, and RaTeX SVG equations, with raster images embedded. Exports fit only the selected objects (including groups), exclude editor chrome, support 1x/2x/3x, and optionally embed the selected native scene. The Export button is disabled without a selection; successful file writes close the dialog, while cancellation or failure preserves its options. JPEG, WebP and PDF are deferred.
@@ -112,7 +112,7 @@ Each stage should be tested before building the next. No framework selection imp
 - [Parley](https://docs.rs/parley/)
 - [RaTeX](https://github.com/erweixin/RaTeX)
 - [clap](https://docs.rs/clap/)
-- [Serde](https://serde.rs/) and [serde_json](https://docs.rs/serde_json/)
+- [Serde](https://serde.rs/) and [Ciborium](https://docs.rs/ciborium/) (Apache-2.0; CBOR, RFC 8949)
 - [image](https://docs.rs/image/), [svg](https://docs.rs/svg/), and [krilla](https://docs.rs/krilla/)
 - [FigCraft architecture](https://github.com/storytold/figcraft/blob/main/docs/architecture.md)
 - [GridCraft architecture](https://github.com/storytold/gridcraft/blob/main/docs/architecture.md)

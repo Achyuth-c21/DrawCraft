@@ -1,10 +1,9 @@
 //! Versioned local Library catalog; all items contain complete editable scene fragments.
-use super::{MAX_BYTES, VERSION, write_atomic};
+use super::{VERSION, read_native, write_atomic};
 use drawcraft_scene::Scene;
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
-    io::BufReader,
     path::{Path, PathBuf},
 };
 
@@ -36,45 +35,21 @@ pub fn default_path() -> Result<PathBuf, String> {
 
 /// Load and validate every entry; only a missing file is treated as a new empty Library.
 pub fn load(path: &Path) -> Result<Vec<LibraryItem>, String> {
-    // The uncommitted prototype used .json. Only migrate that exact legacy catalog
-    // when no native catalog exists; validate its contents before changing its name.
-    let (file, legacy) = match fs::File::open(path) {
-        Ok(file) => (file, None),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            if path.file_name().is_none_or(|n| n != "library.drawcraft") {
-                return Ok(Vec::new());
-            }
-            let legacy = path.with_file_name("library.json");
-            match fs::File::open(&legacy) {
-                Ok(file) => (file, Some(legacy)),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-                Err(e) => return Err(e.to_string()),
-            }
-        }
-        Err(e) => return Err(e.to_string()),
-    };
-    let info = file.metadata().map_err(|e| e.to_string())?;
-    if !info.is_file() || info.len() > MAX_BYTES {
-        return Err("Invalid Library file size".into());
+    // Only a genuinely absent catalog is empty; binary decoding failures remain errors.
+    if !path.try_exists().map_err(|e| e.to_string())? {
+        return Ok(Vec::new());
     }
-    let catalog: Catalog =
-        serde_json::from_reader(BufReader::new(file)).map_err(|e| e.to_string())?;
+    let catalog: Catalog = read_native(path)?;
     if catalog.format != "drawcraft-library" || catalog.version != VERSION {
         return Err("Unsupported Library format or version".into());
     }
     validate(&catalog.items)?;
-    if let Some(legacy) = legacy {
-        // Create the new name without overwriting an existing native file, then remove
-        // the old name. Both paths are on the same local filesystem.
-        fs::hard_link(&legacy, path).map_err(|e| e.to_string())?;
-        fs::remove_file(legacy).map_err(|e| e.to_string())?;
-    }
     Ok(catalog.items)
 }
 
 /// Validate before atomic replacement; corrupt input is never silently overwritten.
 pub fn save(path: &Path, items: &[LibraryItem]) -> Result<(), String> {
-    // DrawCraft owns the native extension even though the versioned payload is serialized JSON.
+    // Use the same native binary envelope as drawing files with the catalog-specific type.
     if path.extension().is_none_or(|e| e != "drawcraft") {
         return Err("Choose a Library filename ending in .drawcraft".into());
     }
@@ -123,11 +98,8 @@ mod tests {
         }];
         save(&path, &items).unwrap();
         assert_eq!(load(&path).unwrap(), items);
-        // The pre-release JSON file is safely migrated, not discarded or overwritten.
+        // The retired JSON extension cannot silently replace the native catalog.
         let legacy = dir.join("library.json");
-        fs::rename(&path, &legacy).unwrap();
-        assert_eq!(load(&path).unwrap(), items);
-        assert!(path.exists() && !legacy.exists());
         assert!(save(&legacy, &items).is_err());
         save(&path, &[]).unwrap();
         assert!(load(&path).unwrap().is_empty());

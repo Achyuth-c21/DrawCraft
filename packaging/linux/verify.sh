@@ -12,8 +12,21 @@ mkdir -p "$XDG_CONFIG_HOME"
 desktop-file-validate "$XDG_DATA_HOME/applications/com.github.achyuth_c21.drawcraft.desktop"
 update-desktop-database "$XDG_DATA_HOME/applications"
 update-mime-database "$XDG_DATA_HOME/mime"
-printf '%s\n' '{"format":"drawcraft","version":1,"scene":{"shapes":[],"bends":{},"pen_strokes":{},"texts":{},"images":{},"tables":{},"next_id":0}}' > "$work/Valid drawing.drawcraft"
-cp "$work/Valid drawing.drawcraft" "$work/ordinary.json"
+# Encode a minimal valid native CBOR envelope. Explicit bytes avoid a Python dependency on CBOR.
+python3 - "$work/Valid drawing.drawcraft" <<'PYFIX'
+import sys
+from pathlib import Path
+def text(s):
+    b=s.encode()
+    assert len(b)<24
+    return bytes([0x60+len(b)])+b
+def mapping(items):
+    return bytes([0xa0+len(items)])+b"".join(text(k)+v for k,v in items)
+scene=mapping([("shapes",b"\x80"),("bends",b"\xa0"),("pen_strokes",b"\xa0"),
+               ("texts",b"\xa0"),("images",b"\xa0"),("tables",b"\xa0"),("next_id",b"\x00")])
+Path(sys.argv[1]).write_bytes(b"DRAWCBR\0"+mapping([("format",text("drawcraft")),("version",b"\x01"),("scene",scene)]))
+PYFIX
+printf '%s\n' '{"ordinary":true}' > "$work/ordinary.json"
 info="$(gio info -a standard::content-type,standard::icon "$work/Valid drawing.drawcraft")"
 grep -F 'standard::content-type: application/x-drawcraft' <<<"$info"
 grep -F 'standard::icon: application-x-drawcraft' <<<"$info"

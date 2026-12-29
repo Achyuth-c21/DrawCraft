@@ -82,7 +82,7 @@ mod tests {
 }
 
 /// Lossless packed hex is more compact than a JSON array of decimal byte values.
-/// It keeps the document entirely JSON and uses no extra encoding dependency.
+/// Keep the existing lossless pixel representation independent of the native document codec.
 mod hex_pixels {
     use serde::{Deserialize, Deserializer, Serializer, de::Error};
     use std::sync::Arc;

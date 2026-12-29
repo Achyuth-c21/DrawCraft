@@ -1,11 +1,11 @@
-//! Native DrawCraft files: versioned Serde JSON, validated loading and atomic saving.
+//! Native DrawCraft files: versioned CBOR, validated loading and atomic saving.
 use drawcraft_scene::Scene;
 // The reusable-object catalog has its own versioned envelope.
 pub mod library;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     fs::{self, File, OpenOptions},
-    io::{BufReader, BufWriter, Write},
+    io::{self, BufReader, BufWriter, Read, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -13,7 +13,8 @@ use std::{
 /// File version is independent of the app version.
 const VERSION: u32 = 1;
 const FORMAT: &str = "drawcraft";
-const MAX_BYTES: u64 = 512 * 1024 * 1024;
+// A fixed binary signature distinguishes native files from textual prototypes.
+const HEADER: &[u8; 8] = b"DRAWCBR\0";
 static TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
 /// The borrowed envelope avoids cloning the document during serialization.
@@ -35,16 +36,17 @@ struct LoadedDocument {
 /// Serialize the same versioned native document without choosing a filesystem path.
 pub fn encode(scene: &Scene) -> Result<Vec<u8>, String> {
     scene.validate()?;
-    let bytes = serde_json::to_vec(&SavedDocument {
-        format: FORMAT,
-        version: VERSION,
-        scene,
-    })
-    .map_err(|e| e.to_string())?;
-    if bytes.len() as u64 > MAX_BYTES {
-        return Err("Drawing exceeds the native file limit".into());
-    }
-    Ok(bytes)
+    // Encode directly into the same binary envelope used by atomic saving and exports.
+    let mut bytes = FallibleBuffer(Vec::new());
+    write_native(
+        &mut bytes,
+        &SavedDocument {
+            format: FORMAT,
+            version: VERSION,
+            scene,
+        },
+    )?;
+    Ok(bytes.0)
 }
 
 /// Append the native extension once, retaining all characters of the chosen filename.
@@ -80,7 +82,7 @@ pub fn save(path: &Path, scene: &Scene) -> Result<(), String> {
     )
 }
 
-/// Share atomic replacement and size validation between document and Library files.
+/// Share atomic replacement between document and Library files without an arbitrary size cap.
 fn write_atomic(path: &Path, value: &impl Serialize) -> Result<(), String> {
     let parent = path
         .parent()
@@ -97,17 +99,9 @@ fn write_atomic(path: &Path, value: &impl Serialize) -> Result<(), String> {
     };
     let result = (|| {
         let mut writer = BufWriter::new(file);
-        serde_json::to_writer(&mut writer, value).map_err(|e| e.to_string())?;
+        // Store the binary header and CBOR payload before syncing and replacing the file.
+        write_native(&mut writer, value)?;
         writer.flush().map_err(|e| e.to_string())?;
-        if writer
-            .get_ref()
-            .metadata()
-            .map_err(|e| e.to_string())?
-            .len()
-            > MAX_BYTES
-        {
-            return Err("Drawing exceeds the 512 MiB native file limit".into());
-        }
         writer.get_ref().sync_all().map_err(|e| e.to_string())?;
         drop(writer);
         fs::rename(&temp, path).map_err(|e| e.to_string())
@@ -118,15 +112,54 @@ fn write_atomic(path: &Path, value: &impl Serialize) -> Result<(), String> {
     result
 }
 
-/// Load the complete editable scene; reject malformed input and unsupported versions.
-pub fn load(path: &Path) -> Result<Scene, String> {
+/// Native exports that require a complete in-memory payload reserve capacity fallibly.
+/// File saving does not use this buffer: the encoder streams directly to disk.
+struct FallibleBuffer(Vec<u8>);
+impl Write for FallibleBuffer {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.try_reserve(bytes.len()).map_err(io::Error::other)?;
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Write the signature and CBOR directly. The machine's storage capacity, not a fixed
+/// application size cutoff, determines whether a native save can complete.
+fn write_native(mut writer: impl Write, value: &impl Serialize) -> Result<(), String> {
+    writer.write_all(HEADER).map_err(|e| e.to_string())?;
+    ciborium::into_writer(value, writer).map_err(|e| e.to_string())
+}
+
+/// Stream exactly one native document; reject legacy text, truncation and trailing data.
+fn read_native<T: DeserializeOwned>(path: &Path) -> Result<T, String> {
     let file = File::open(path).map_err(|e| e.to_string())?;
     let info = file.metadata().map_err(|e| e.to_string())?;
-    if !info.is_file() || info.len() > MAX_BYTES {
-        return Err("Not a regular DrawCraft file, or file exceeds 512 MiB".into());
+    if !info.is_file() {
+        return Err("Not a regular DrawCraft file".into());
     }
-    let document: LoadedDocument =
-        serde_json::from_reader(BufReader::new(file)).map_err(|e| e.to_string())?;
+    // Do not preallocate a whole file or impose an arbitrary file-size limit.
+    let mut reader = BufReader::new(file);
+    let mut header = [0; HEADER.len()];
+    reader
+        .read_exact(&mut header)
+        .map_err(|_| "Missing DrawCraft binary header".to_owned())?;
+    if &header != HEADER {
+        return Err("Not a supported DrawCraft binary file".into());
+    }
+    let document = ciborium::from_reader(&mut reader).map_err(|e| e.to_string())?;
+    // Reject appended bytes rather than silently treating corrupt or concatenated files as valid.
+    if reader.read(&mut [0]).map_err(|e| e.to_string())? != 0 {
+        return Err("Unexpected trailing drawing data".into());
+    }
+    Ok(document)
+}
+
+/// Load the complete editable scene; reject malformed input and unsupported versions.
+pub fn load(path: &Path) -> Result<Scene, String> {
+    let document: LoadedDocument = read_native(path)?;
     if document.format != FORMAT || document.version != VERSION {
         return Err("Unsupported DrawCraft file format or version".into());
     }
@@ -156,6 +189,16 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    /// In-memory export still returns the same native bytes as the streaming file path.
+    #[test]
+    fn encoded_export_matches_saved_document() {
+        let folder = TestDir::new();
+        let path = folder.0.join("same.drawcraft");
+        let scene = Scene::default();
+        save(&path, &scene).unwrap();
+        assert_eq!(encode(&scene).unwrap(), fs::read(&path).unwrap());
     }
 
     /// The full editable scene (not only rendered pixels) survives a native file round trip.
@@ -277,17 +320,33 @@ mod tests {
             .add_text("hello".into(), Rect::new(1., 1., 50., 50.))
             .unwrap();
         save(&path, &scene).unwrap();
-        let mut json: serde_json::Value =
-            serde_json::from_reader(File::open(&path).unwrap()).unwrap();
-        json["version"] = serde_json::json!(999);
-        fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
+        assert!(fs::read(&path).unwrap().starts_with(HEADER));
+        let original = fs::read(&path).unwrap();
+        // Mutate valid binary data rather than testing JSON parse failures.
+        let mut value: ciborium::Value = read_native(&path).unwrap();
+        *field_mut(&mut value, "version") = ciborium::Value::Integer(999.into());
+        write_atomic(&path, &value).unwrap();
         assert!(load(&path).is_err());
-        json["version"] = serde_json::json!(1);
-        json["scene"]["texts"] = serde_json::json!({});
-        fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
+        *field_mut(&mut value, "version") = ciborium::Value::Integer(VERSION.into());
+        *field_mut(field_mut(&mut value, "scene"), "texts") = ciborium::Value::Map(vec![]);
+        write_atomic(&path, &value).unwrap();
         assert!(load(&path).is_err());
-        fs::write(&path, b"{").unwrap();
+        fs::write(&path, &original[..original.len() - 1]).unwrap();
         assert!(load(&path).is_err());
+        // A valid object followed by extra bytes must not be accepted.
+        fs::write(&path, [original.as_slice(), b"x"].concat()).unwrap();
+        assert!(load(&path).is_err());
+    }
+
+    /// Locate an envelope field when constructing deliberately invalid CBOR fixtures.
+    fn field_mut<'a>(value: &'a mut ciborium::Value, name: &str) -> &'a mut ciborium::Value {
+        &mut value
+            .as_map_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|(key, _)| key.as_text() == Some(name))
+            .unwrap()
+            .1
     }
 
     /// An older DrawCraft/Excalidraw JSON document is intentionally not accepted.
@@ -300,6 +359,8 @@ mod tests {
             br#"{"type":"excalidraw","version":2,"source":"drawcraft","elements":[]}"#,
         )
         .unwrap();
+        assert!(load(&path).is_err());
+        fs::write(&path, br#"{"format":"drawcraft","version":1,"scene":{}}"#).unwrap();
         assert!(load(&path).is_err());
     }
 
@@ -320,7 +381,7 @@ mod tests {
         );
     }
 
-    /// Native Serde JSON preserves group membership, and old files without groups stay valid.
+    /// Native CBOR preserves group membership, including omitted empty group arrays.
     #[test]
     fn grouped_document_round_trip_and_invalid_membership() {
         let folder = TestDir::new();
@@ -337,10 +398,13 @@ mod tests {
         assert!(scene.group_shapes(&[a.id, b.id]));
         save(&path, &scene).unwrap();
         assert_eq!(load(&path).unwrap(), scene);
-        let mut invalid: serde_json::Value =
-            serde_json::from_reader(File::open(&path).unwrap()).unwrap();
-        invalid["scene"]["groups"] = serde_json::json!([[a.id, 999999]]);
-        fs::write(&path, serde_json::to_vec(&invalid).unwrap()).unwrap();
+        let mut invalid: ciborium::Value = read_native(&path).unwrap();
+        *field_mut(field_mut(&mut invalid, "scene"), "groups") =
+            ciborium::Value::Array(vec![ciborium::Value::Array(vec![
+                ciborium::Value::Integer(a.id.into()),
+                ciborium::Value::Integer(999999.into()),
+            ])]);
+        write_atomic(&path, &invalid).unwrap();
         assert!(load(&path).is_err());
     }
 }

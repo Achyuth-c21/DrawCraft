@@ -1,10 +1,12 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- Register the proprietary native extension without taking ownership of unrelated JSON. -->
+<!-- Register the binary native extension and signature, without taking ownership of other binary files. -->
 <mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
   <mime-type type="application/x-drawcraft">
     <comment>DrawCraft drawing</comment>
     <icon name="application-x-drawcraft"/>
-    <sub-class-of type="application/json"/>
+    <magic priority="80">
+      <match type="string" value="DRAWCBR\0" offset="0"/>
+    </magic>
     <glob pattern="*.drawcraft" weight="60"/>
   </mime-type>
 </mime-info>

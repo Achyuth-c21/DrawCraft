@@ -31,7 +31,8 @@ ratex-layout = "0.1.16"
 ratex-types = "0.1.16"
 ratex-svg = { version = "0.1.16", features = ["embed-fonts"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# Native CBOR document serialization, shared by drawing and Library storage.
+ciborium = "0.2.2"
 # Enable static raster import formats explicitly; avoid unrelated encoder-only/native dependencies.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp", "tiff", "ico", "pnm", "tga", "qoi", "hdr", "ff", "dds", "exr"] }
 # SVG shares DrawCraft's tiny-skia CPU renderer; RFD uses the native desktop file picker.

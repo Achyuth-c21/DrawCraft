@@ -272,7 +272,26 @@ mod tests {
             reader.info().uncompressed_latin1_text[0].keyword,
             "DrawCraft"
         );
+        // Embedded export metadata must contain exactly the new native binary document,
+        // not merely a named text chunk with obsolete JSON data.
+        let native_bytes = drawcraft_storage::encode(&scene).unwrap();
+        assert!(native_bytes.starts_with(b"DRAWCBR\0"));
+        assert_eq!(
+            STANDARD
+                .decode(&reader.info().uncompressed_latin1_text[0].text)
+                .unwrap(),
+            native_bytes
+        );
         let xml = String::from_utf8(encode(&scene, Format::Svg, opts).unwrap()).unwrap();
+        let metadata = xml
+            .split_once("<metadata id=\"drawcraft-scene\">")
+            .unwrap()
+            .1
+            .split_once("</metadata>")
+            .unwrap()
+            .0;
+        // SVG's base64 wrapper preserves the same binary document as PNG.
+        assert_eq!(STANDARD.decode(metadata).unwrap(), native_bytes);
         assert!(
             xml.contains("<path") && xml.contains("drawcraft-scene") && !xml.contains("<image")
         );
