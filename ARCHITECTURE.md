@@ -132,3 +132,13 @@ The laser is a desktop-only presentation overlay. It shows a red glowing pointer
 ## Object properties (branch 15)
 
 Object appearance is sparse, keyed by stable scene ID and serialized with defaults for older native v1 drawings. The shared engine records complete appearance changes, text formatting/reflow and table count changes in undo history; removal cleans up associated styles. Both CPU rendering and interactive GPU previews resolve theme ink, opacity, width, stroke patterns and fill consistently. Shape rounding, deterministic sketch roughness and clipped hatch segments are generated from shared world geometry. The approved properties panel floats beside the selected object, stays within the viewport, and is conditional on selected object type and excludes its controls from canvas gestures. Text formatting uses actual Parley font family, size, line spacing and alignment; table track count changes append or remove trailing rows and columns and keep retained cells.
+
+### Linux packaging
+The Linux packaging entry points under `packaging/linux` follow the Craft repository
+pattern: stage one native desktop filesystem tree, use nFPM for DEB/RPM, register
+only `.drawcraft` with a dedicated MIME type and document icon, and refresh desktop
+caches during normal authenticated installation and removal. The desktop request
+queue forwards file-manager paths to the same validated storage routine as File > Open.
+A named or edited drawing is protected by opening another window, while ordinary
+startup remains empty. Windows and macOS packaging is deferred.
+See [packaging/README.md](packaging/README.md).

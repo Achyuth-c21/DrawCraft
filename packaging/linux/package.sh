@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# Build packages from a single FHS tree. This script never installs anything.
+set -euo pipefail
+source "$(dirname "${BASH_SOURCE[0]}")/../env.sh"
+cd "$ROOT"
+formats="tar deb rpm"
+bin_dir=""
+while (( $# )); do
+    case "$1" in
+        --formats) formats="$2"; shift 2 ;;
+        --bin-dir) bin_dir="$2"; shift 2 ;; # Prebuilt copy, strictly for package validation.
+        *) echo "Unknown option: $1" >&2; exit 2 ;;
+    esac
+done
+arch="$(uname -m)"
+case "$arch" in x86_64) NFPM_ARCH=amd64;; aarch64) NFPM_ARCH=arm64;; *) echo "Unsupported architecture $arch" >&2; exit 1;; esac
+export NFPM_ARCH VERSION
+if [[ -z "$bin_dir" ]]; then
+    cargo build --locked --release -j2 -p drawcraft_app
+    bin_dir="$ROOT/target/release"
+fi
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+stage="$work/root"
+install -Dm755 "$bin_dir/drawcraft" "$stage/usr/bin/drawcraft"
+install -Dm644 "packaging/linux/$APP_ID.desktop" "$stage/usr/share/applications/$APP_ID.desktop"
+install -Dm644 "packaging/linux/$APP_ID.mime.xml" "$stage/usr/share/mime/packages/$APP_ID.xml"
+# Application and document icons are distinct entries in the same standard icon tree.
+for size in 16 24 32 48 64 128 256 512; do
+    install -Dm644 "$ICONS/app-$size.png" "$stage/usr/share/icons/hicolor/${size}x${size}/apps/$APP_ID.png"
+    install -Dm644 "$ICONS/document-$size.png" "$stage/usr/share/icons/hicolor/${size}x${size}/mimetypes/application-x-drawcraft.png"
+done
+install -Dm644 assets/logo/svg/app_icon.svg "$stage/usr/share/icons/hicolor/scalable/apps/$APP_ID.svg"
+install -Dm644 assets/logo/document/document.svg "$stage/usr/share/icons/hicolor/scalable/mimetypes/application-x-drawcraft.svg"
+install -Dm644 LICENSE "$stage/usr/share/doc/drawcraft/LICENSE"
+install -Dm644 assets/fonts/inter/OFL.txt "$stage/usr/share/doc/drawcraft/OFL-Inter.txt"
+install -Dm644 packaging/README.md "$stage/usr/share/doc/drawcraft/packaging.md"
+# Derive the runtime floor from the ELF symbols; don't advertise a Fedora build for older glibc.
+GLIBC_VERSION="$(objdump -T "$stage/usr/bin/drawcraft" | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' | sed 's/GLIBC_//' | sort -V | tail -1)"
+test -n "$GLIBC_VERSION"
+export GLIBC_VERSION
+if command -v desktop-file-validate >/dev/null; then desktop-file-validate "$stage/usr/share/applications/$APP_ID.desktop"; fi
+sed "s|@STAGE@|$stage|g" packaging/linux/nfpm.yaml > "$work/nfpm.yaml"
+for format in $formats; do
+    case "$format" in
+        tar) tar --numeric-owner --owner=0 --group=0 -C "$stage" -czf "$DIST/drawcraft-$VERSION-linux-$arch.tar.gz" usr ;;
+        deb|rpm)
+            command -v nfpm >/dev/null || { echo "nFPM is required for $format (https://nfpm.goreleaser.com/install/)" >&2; exit 1; }
+            nfpm package -f "$work/nfpm.yaml" -p "$format" -t "$DIST/drawcraft-$VERSION-linux-$arch.$format"
+            ;;
+        *) echo "Unsupported format: $format" >&2; exit 2 ;;
+    esac
+done
+printf 'Built Linux packages: %s\n' "$DIST"

@@ -1,0 +1,12 @@
+[Desktop Entry]
+Name=DrawCraft
+GenericName=Whiteboard
+Comment=Draw, diagram and write equations
+Type=Application
+Exec=drawcraft %f
+Icon=com.github.achyuth_c21.drawcraft
+Terminal=false
+Categories=Graphics;2DGraphics;VectorGraphics;
+MimeType=application/x-drawcraft;
+StartupWMClass=com.github.achyuth_c21.drawcraft
+StartupNotify=true

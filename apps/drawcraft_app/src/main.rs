@@ -12,6 +12,8 @@ mod laser;
 mod image_import;
 // Native document operations share a background file adapter.
 mod document_files;
+// The desktop shell owns file-manager requests, separate from the shared scene/storage crates.
+mod desktop_open;
 // The approved document menu is a separate, theme-aware overlay.
 mod document_menu;
 use document_files::{DocumentFiles, FileAction, FileResult};
@@ -180,6 +182,7 @@ struct DrawCraft {
     image_import: image_import::ImageImport,
     // Native save/open path, dirty baseline and menu visibility.
     files: DocumentFiles,
+    desktop_open: desktop_open::OpenRequests,
     file_menu_open: bool,
     allow_close: bool,
     file_notice: Option<String>,
@@ -207,6 +210,7 @@ impl Default for DrawCraft {
             // No image dialog is open when DrawCraft starts.
             image_import: image_import::ImageImport::default(),
             files: DocumentFiles::default(),
+            desktop_open: desktop_open::OpenRequests::default(),
             file_menu_open: false,
             allow_close: false,
             file_notice: None,
@@ -447,6 +451,26 @@ impl eframe::App for DrawCraft {
                     self.after_save = None;
                     self.file_notice = Some(message);
                 }
+            }
+        }
+        // Native file requests use the same asynchronous file loader as the File menu.
+        // If this window already contains work, open the requested document separately.
+        if !self.files.busy()
+            && !self.image_import.busy()
+            && !self.export.open()
+            && self.confirm_file_action.is_none()
+            && self.file_notice.is_none()
+            && !self.library.naming()
+            && let Some(path) = self.desktop_open.take(ui.ctx())
+        {
+            let current = self.shape_canvas.document_snapshot();
+            if self.files.is_named() || self.files.dirty(&current) {
+                if let Err(error) = desktop_open::new_window(&path) {
+                    self.file_notice = Some(error);
+                }
+            } else {
+                self.files
+                    .start(FileAction::OpenPath(path), current, ui.ctx());
             }
         }
         // Guard unsaved changes on ordinary operating-system window close.
@@ -722,7 +746,7 @@ impl eframe::App for DrawCraft {
         }
         self.export.paint(ui, screen, colors);
         // Unsaved-change confirmation is inside DrawCraft, never hidden behind the desktop window.
-        if let Some(action) = self.confirm_file_action {
+        if let Some(action) = self.confirm_file_action.clone() {
             let mut choice = None;
             egui::Window::new("Unsaved drawing")
                 .collapsible(false)
@@ -797,7 +821,7 @@ impl DrawCraft {
         // Prompt before opening the native picker; canceling the picker leaves the scene intact.
         if matches!(
             action,
-            FileAction::New | FileAction::Open | FileAction::Close
+            FileAction::New | FileAction::Open | FileAction::OpenPath(_) | FileAction::Close
         ) && self.files.dirty(&scene)
         {
             self.confirm_file_action = Some(action);
@@ -1115,6 +1139,7 @@ fn main() -> eframe::Result<()> {
     // Open the preview maximized so the canvas and floating panels can be inspected.
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("DrawCraft")
+        .with_app_id("com.github.achyuth_c21.drawcraft")
         .with_inner_size([1440., 900.])
         // Allow shorter tiling layouts; the controls keep their original height.
         .with_min_inner_size([MIN_WINDOW_WIDTH, 360.])
@@ -1138,12 +1163,14 @@ fn main() -> eframe::Result<()> {
                 .options_mut(|options| options.zoom_with_keyboard = false);
             cc.egui_ctx.set_zoom_factor(1.);
             #[cfg(target_os = "linux")]
-            let app = DrawCraft {
+            let mut app = DrawCraft {
                 native_pinch: linux_pinch::LinuxPinch::new(cc),
                 ..Default::default()
             };
             #[cfg(not(target_os = "linux"))]
-            let app = DrawCraft::default();
+            let mut app = DrawCraft::default();
+            // No args means a truly blank startup. Explicit opened files are queued for the UI.
+            app.desktop_open = desktop_open::OpenRequests::from_args(std::env::args_os().skip(1));
             Ok(Box::new(app))
         }),
     )

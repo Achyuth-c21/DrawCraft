@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Register the proprietary native extension without taking ownership of unrelated JSON. -->
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-drawcraft">
+    <comment>DrawCraft drawing</comment>
+    <icon name="application-x-drawcraft"/>
+    <sub-class-of type="application/json"/>
+    <glob pattern="*.drawcraft" weight="60"/>
+  </mime-type>
+</mime-info>

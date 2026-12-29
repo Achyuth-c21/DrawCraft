@@ -7,10 +7,11 @@ use std::{
 };
 
 /// Requests are shared by the menu and its keyboard shortcuts.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) enum FileAction {
     New,
     Open,
+    OpenPath(PathBuf),
     Save,
     SaveAs,
     Close,
@@ -92,6 +93,11 @@ impl DocumentFiles {
         self.path = Some(path);
         self.saved = scene;
     }
+    /// A named drawing deserves its own window when another file arrives from the OS.
+    pub(super) fn is_named(&self) -> bool {
+        self.path.is_some()
+    }
+
     /// Compare with the saved scene, so undoing back to the saved state is clean.
     pub(super) fn dirty(&self, scene: &Scene) -> bool {
         scene != &self.saved
@@ -162,18 +168,59 @@ fn execute(
             else {
                 return Ok(None);
             };
-            let scene = drawcraft_storage::load(&path).map_err(|e| format!("Cannot open this file. This version accepts only new native .drawcraft files. {e}"))?;
-            Ok(Some(FileResult::Opened(path, scene)))
+            open_native(path)
         }
+        // A shell open is the same validated operation, minus the selector dialog.
+        FileAction::OpenPath(path) => open_native(path),
         FileAction::New => Ok(Some(FileResult::New)),
         FileAction::Close => Ok(Some(FileResult::Close)),
     }
+}
+
+/// One validated loading route for file picker and file-manager requests.
+fn open_native(path: PathBuf) -> Result<Option<FileResult>, String> {
+    let path = path
+        .canonicalize()
+        .map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
+    // Keep the file manager's actual filename and content; never rebuild an unknown format.
+    let scene = drawcraft_storage::load(&path)
+        .map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
+    Ok(Some(FileResult::Opened(path, scene)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use drawcraft_scene::{Rect, ShapeKind};
+
+    /// External open requests skip only the picker, never storage validation or baseline tracking.
+    #[test]
+    fn opens_native_shell_path() {
+        let dir =
+            std::env::temp_dir().join(format!("drawcraft-native-open-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Circuit γ.drawcraft");
+        let mut scene = Scene::default();
+        scene
+            .add_shape(ShapeKind::Rectangle, Rect::new(2., 3., 60., 90.))
+            .unwrap();
+        drawcraft_storage::save(&path, &scene).unwrap();
+        let result = execute(FileAction::OpenPath(path.clone()), None, Scene::default()).unwrap();
+        let Some(FileResult::Opened(opened, loaded)) = result else {
+            panic!("expected document")
+        };
+        assert_eq!(opened, path.canonicalize().unwrap());
+        assert_eq!(scene, loaded);
+        assert!(
+            execute(
+                FileAction::OpenPath(dir.join("missing.drawcraft")),
+                None,
+                Scene::default()
+            )
+            .is_err()
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     /// Dirty state follows content rather than selection or history changes.
     #[test]
