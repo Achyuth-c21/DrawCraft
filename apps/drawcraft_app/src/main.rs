@@ -27,8 +27,11 @@ mod linux_pinch;
 mod text_editor;
 // Plain table-cell editing stays separate from standalone text.
 mod table_editor;
-// Reuse the approved shape picker without changing toolbar dimensions.
+// The approved custom color picker is shared by stroke and fill controls.
+mod color_picker;
+// Contextual object properties dispatch shared engine appearance commands.
 mod properties;
+// Reuse the approved shape picker without changing toolbar dimensions.
 mod shape_picker;
 use icons::paint_icon;
 
@@ -458,7 +461,13 @@ impl eframe::App for DrawCraft {
             if let Some(action) = action {
                 self.start_file_action(action, ui.ctx());
             }
-            if !self.files.busy() && !self.file_menu_open && self.confirm_file_action.is_none() {
+            // While the custom picker is open, keep undo shortcuts inside its HEX text
+            // field; the drawing history must not consume those editor keystrokes.
+            if !self.files.busy()
+                && !self.file_menu_open
+                && self.confirm_file_action.is_none()
+                && !self.properties.picker_open()
+            {
                 self.shape_canvas.history_shortcuts(ui);
             }
         }
@@ -516,8 +525,8 @@ impl eframe::App for DrawCraft {
             || self.file_menu_open
             || self.file_notice.is_some()
             || self.confirm_file_action.is_some();
-        // A palette/font popup owns its pointer input even outside the panel rectangle.
-        let property_popup = egui::Popup::is_any_open(ui.ctx());
+        // The custom picker owns canvas input while its floating surface is open.
+        let property_popup = egui::Popup::is_any_open(ui.ctx()) || self.properties.picker_open();
         let navigation = !blocked
             && !property_popup
             && self.shape_canvas.interact_navigation(
@@ -617,6 +626,9 @@ impl eframe::App for DrawCraft {
                 self.shape_canvas.apply_property(selected.id, action);
                 ui.ctx().request_repaint();
             }
+        } else {
+            // Never retain the picker after a document change or deselection.
+            self.properties.close_picker();
         }
         self.paint_tools_panel(ui, tools_rect, colors, button_width, scale);
         self.paint_utility_panel(ui, utility_rect, colors, button_width, scale);

@@ -1,0 +1,46 @@
+# Open issues
+
+Reported on 2026-12-29 while testing `feat/18-color-picker`. All are deferred at the user’s request. The observed latencies are not measured benchmarks.
+
+- [ ] **Slow first-time object selection and properties-panel opening** — Selecting a different object (reproduced with two lines and a circle) causes a perceptible delay before selection and its properties panel appear. Deselecting and reselecting the same object repeatedly is fast; switching to another object is slow again. The current interaction-layer cache is keyed to the selected object ID, so a switch requires fresh surrounding layers while a same-object reselect reuses them; profile this suspected bottleneck before changing the renderer. The earlier 118-test preview verified property edits and same-object deselection/reselection, not selection-to-panel latency when switching objects. Measure frame time and inspect first-selection layer rebuilding before making a targeted fix. User asked to defer; no further code changes made for this issue.
+
+- [ ] **Live geometry preview lag** — User reports that a line may not appear during the drag and becomes visible only at the endpoint/release. They reproduced drawing-preview lag with triangle, rectangle, circle and arrow too. Expected: all five tools display their live geometry throughout the gesture. Investigate draft-render scheduling and time spent preparing the stationary canvas independently of the selection-panel issue; measure and reproduce before changing code. Deferred at user's request.
+
+- [ ] **Hand-tool panning lag** — User reports extremely slow canvas movement when dragging with the Hand tool, visually estimated below 1 FPS; this is not a measured benchmark. Expected: continuous responsive panning without re-rasterizing the canvas for every pointer event. Compare the branch 14 viewport behavior, measure frame time and texture uploads, and inspect the panning/cache path before changing code. Deferred at user's request.
+
+## Reopened after returning to the initial color-picker build
+
+The later refinements were backed up and removed from branch 18 at the user's request, to isolate the initial post-design picker implementation. The following earlier issues are therefore open again; reproduce and verify them on the restored baseline before planning a change.
+
+- [ ] **Picker appearance** — gradient square and multicolor hue rail had angular ends; round them to the approved FigCraft design. Center HEX text vertically and round the opacity strip/checkerboard edges.
+- [ ] **Picker color and opacity live feedback** — the stroke/fill swatches and selected shape should update while dragging the color square, hue or picker opacity rail, not only when releasing. One gesture should create one undo step.
+- [ ] **Object-wide properties opacity** — the main opacity rail should update the selected object in real time, independently of color opacity. Originally belongs to branch 15.
+- [ ] **Outside-click deselection** — one click on blank canvas with the picker open should hide both panels and deselect the object.
+- [ ] **Deselection latency** — tapping empty space visibly delayed selection chrome/panel disappearance; measure without discarding/rebuilding unchanged canvas content.
+- [ ] **Discrete properties latency** — changing stroke, fill, width, style, corners, sloppiness or fill pattern visibly lagged; compare with live opacity. Originally belongs to branch 15.
+
+The following three original performance reports were collected on the later branch 18 preview. They remain unverified on the restored checkpoint; re-test them before applying their proposed fixes.
+
+## Proposed fix plan (not started)
+
+Keep the approved color-picker work on branch 18. After the picker-only branch 18 commit, use one follow-up branch, `fix/19-canvas-responsiveness`, for all responsiveness, drawing-preview, and canvas navigation issues. Use separate logical commits only after user verification; retest all related issues after each fix rather than duplicating work. Do not switch backward to older feature branches or redesign the UI. Document which original feature each fix affects. Before making changes, reproduce all three issues in the same native preview and measure CPU frame time, texture uploads and input-to-visible-response time on Fedora. Use the same empty, small mixed-object and larger drawing fixtures before and after. Target responsive interaction at the display refresh rate; for 60 Hz, aim for a frame budget of about 16.7 ms, not an unverified FPS promise.
+
+1. **Live geometry preview lag — drawing tools (original branches 02/03)** — branch 19.
+   - Reproduce each of line, arrow, triangle, rectangle and circle with press/move/release events. Verify the outline appears while the mouse is held.
+   - Inspect `apps/drawcraft_app/src/shape_canvas.rs` (`interact`, `paint`) and `interaction_overlay.rs`. Separate the time spent preparing stationary content from the draft geometry and request repaint on movement.
+   - Reuse the existing live vector renderer for simple drafts; avoid full-canvas rasterization on the first/each draft frame. Keep expensive existing text/table/image content cached only as needed.
+   - Verify all five drafts track the pointer, no persistent objects are created until release, Escape cancels, and final positions/styles match the preview. Measure first-motion and held-drag frame times.
+
+2. **Hand-tool panning lag — viewport (original branch 14)** — branch 19.
+   - Reproduce Hand drag and compare two-finger pan at the same zoom, object count and viewport. Record slow frames and texture uploads when moving inside and beyond the cached region.
+   - Inspect `shape_canvas.rs` (`interact_navigation`, `paint`), `canvas_view.rs` (camera and raster region) and `interaction_overlay.rs` (navigation renderer). Check whether each pointer sample rebuilds raster regions, stationary layers or local textures.
+   - Keep simple objects as live vectors during camera movement and reuse bounded expensive object textures; move the viewport transform rather than rerasterizing unchanged content. Preserve its grid phase and current zoom.
+   - Verify mouse and trackpad pan, crisp vector lines, fixed screen grid spacing, unchanged document geometry, and no repeated full-canvas texture uploads during ordinary dragging. Compare measured frame times.
+
+3. **Slow first-time object selection and properties-panel opening — properties and selection (original branches 15/16)** — branch 19.
+   - Reproduce line A → empty canvas → line A (warm selection), then line B and circle (object switch). Measure selection-to-visible-panel latency and surrounding layer rebuilds.
+   - Inspect `interaction_overlay.rs` (`LayerKey`, `paint`, `cached_object`), `shape_canvas.rs` (selection rendering) and `main.rs` (selection and panel routing).
+   - Test direct vector rendering of simple shapes/lines rather than rebuilding a raster cache around every newly selected object. Keep per-object cached content for images, text and tables where beneficial. Confirm correct stacking and appearance; do not cache a full canvas for every possible selected ID.
+   - Verify first and repeat selection of different objects respond similarly, click away dismisses both panels, resize handles stay screen-sized, and every property/opacity control remains live and undoable. Check that edits still render and save correctly.
+
+Run focused regressions after each change; format, test, strict Clippy and build the native executable with at most two build jobs. Review measured results and the actual preview with the user before marking the corresponding issue complete or committing. Keep explanatory comments at each changed logical block and identify file/line locations to the user before editing. Start branch 19 from the verified picker-only baseline. The earlier completed refinements are backed up; recover the appropriate focused changes after reproducing the issues, rather than blindly redoing them. The picker-only baseline passed 113 tests, strict lint and the debug build.

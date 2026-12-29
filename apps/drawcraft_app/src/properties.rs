@@ -1,5 +1,5 @@
 //! Object-specific controls using the approved floating-panel geometry.
-use super::{Palette, panel};
+use super::{Palette, color_picker::ColorPicker, panel};
 use drawcraft_scene::{
     ObjectStyle, ShapeKind,
     style::{FillPattern, LineStyle, Roughness, TextAlign, TextFamily},
@@ -24,6 +24,8 @@ pub(super) struct PropertiesPanel {
     opacity: Option<(u64, u8)>,
     scroll: f32,
     selected: Option<u64>,
+    // A single shared custom picker follows the active stroke or fill swatch.
+    picker: Option<ColorPicker>,
 }
 
 /// Full height follows the object-specific controls and preserves the approved width.
@@ -90,6 +92,15 @@ pub(super) enum PropertyAction {
     Dimensions(usize, usize),
 }
 impl PropertiesPanel {
+    /// While open, the picker owns canvas input and text shortcuts.
+    pub(super) fn picker_open(&self) -> bool {
+        self.picker.is_some()
+    }
+    /// Discard transient controls when the selection disappears.
+    pub(super) fn close_picker(&mut self) {
+        self.picker = None;
+    }
+
     /// Draw matching chrome, color swatches, widths, line styles and opacity.
     pub(super) fn paint(
         &mut self,
@@ -130,6 +141,8 @@ impl PropertiesPanel {
         if self.selected != Some(selected.id) {
             self.selected = Some(selected.id);
             self.scroll = 0.;
+            // A new selection must not inherit the previous object’s color draft.
+            self.picker = None;
         }
         let max_scroll = (full_height(selected.kind) - rect.height()).max(0.);
         if ui.input(|i| i.pointer.hover_pos().is_some_and(|p| rect.contains(p))) {
@@ -151,14 +164,14 @@ impl PropertiesPanel {
         let stroke = !matches!(selected.kind, ShapeKind::Image);
         if stroke {
             label(ui, Pos2::new(left, y + 16.), "Stroke", colors.text, 12.);
-            if let Some(c) = swatches(ui, rect, y, colors, style.stroke, false, "stroke") {
+            if let Some(c) = swatches(ui, rect, y, colors, style.stroke, false, &mut self.picker) {
                 style.stroke = c;
             }
             y += 39.;
         }
         if area || selected.table.is_some() {
             label(ui, Pos2::new(left, y + 16.), "Fill", colors.text, 12.);
-            if let Some(c) = swatches(ui, rect, y, colors, style.fill, true, "fill") {
+            if let Some(c) = swatches(ui, rect, y, colors, style.fill, true, &mut self.picker) {
                 style.fill = c;
             }
             y += 39.;
@@ -481,14 +494,14 @@ impl PropertiesPanel {
             }
             y += 39.;
         }
-        divider(ui, rect, y - 4., colors);
+        // The approved revised design removes the footer divider before Opacity.
         label(ui, Pos2::new(left, y + 16.), "Opacity", colors.text, 12.);
         let mut opacity = self
             .opacity
             .filter(|(id, _)| *id == selected.id)
             .map_or(style.opacity, |(_, o)| o);
         let r = Rect::from_min_size(Pos2::new(rect.right() - 144., y), Vec2::new(132., 32.));
-        // Constrain the native rail and percentage together so the value cannot escape the panel.
+        // Keep the pre-picker opacity behavior; no shared rendering changes in this branch.
         let response = opacity_slider(ui, r, &mut opacity);
         if response.changed() {
             self.opacity = Some((selected.id, opacity));
@@ -497,10 +510,16 @@ impl PropertiesPanel {
             style.opacity = opacity;
             self.opacity = None;
         }
+        // Restore the clip so the picker can render outside the properties panel.
+        ui.set_clip_rect(old_clip);
+        if let Some(picker) = &mut self.picker
+            && !picker.paint(ui, rect, colors, &mut style)
+        {
+            self.picker = None;
+        }
         if style != selected.style {
             action = Some(PropertyAction::Style(style));
         }
-        ui.set_clip_rect(old_clip);
         action
     }
 }
@@ -565,8 +584,10 @@ fn swatches(
     colors: Palette,
     current: Option<[u8; 4]>,
     fill: bool,
-    id: &str,
+    picker: &mut Option<ColorPicker>,
 ) -> Option<Option<[u8; 4]>> {
+    // Stable control IDs distinguish stroke and fill without another call argument.
+    let id = if fill { "fill" } else { "stroke" };
     let blue = if fill {
         [191, 220, 255, 255]
     } else {
@@ -598,6 +619,8 @@ fn swatches(
             },
         ) {
             changed = Some(value);
+            // Preset choices dismiss the arbitrary-color editor.
+            *picker = None;
         }
         let swatch = value
             .map(|c| Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3]))
@@ -627,22 +650,51 @@ fn swatches(
     } else {
         colors.text.to_srgba_unmultiplied()
     });
-    let mut c = Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3]);
-    // Keep the native arbitrary-color picker, but fit its trigger to the fourth swatch slot.
-    let response = custom_color_button(ui, r, &mut c);
-    if response.changed() {
-        changed = Some(Some(c.to_srgba_unmultiplied()));
+    // Use a matching custom swatch rather than egui's default native color editor.
+    let active = picker.as_ref().is_some_and(|p| p.targets(fill));
+    if custom_color_button(ui, r, colors, c, active, id).clicked() {
+        *picker = if active {
+            None
+        } else {
+            Some(ColorPicker::new(fill, r, c))
+        };
     }
     changed
 }
-/// Size the native color button to its swatch slot instead of its larger default width.
-fn custom_color_button(ui: &mut egui::Ui, r: Rect, color: &mut Color32) -> egui::Response {
-    ui.scope_builder(egui::UiBuilder::new().max_rect(r.shrink(1.)), |ui| {
-        // Keep the native picker and reserve one point for the hover outline.
-        ui.spacing_mut().interact_size.x = r.width() - 2.;
-        ui.color_edit_button_srgba(color)
-    })
-    .inner
+/// Fit the fourth swatch and reuse the reference's rounded active border.
+fn custom_color_button(
+    ui: &mut egui::Ui,
+    r: Rect,
+    colors: Palette,
+    rgba: [u8; 4],
+    active: bool,
+    id: &str,
+) -> egui::Response {
+    let response = ui.interact(r, ui.scope_id().with(("custom-color", id)), Sense::click());
+    ui.painter().rect(
+        r,
+        8.,
+        if active || response.hovered() {
+            colors.active
+        } else {
+            colors.button
+        },
+        if active {
+            Stroke::new(1., colors.active_border)
+        } else {
+            Stroke::NONE
+        },
+        StrokeKind::Inside,
+    );
+    let [rr, g, b, a] = rgba;
+    ui.painter().rect(
+        r.shrink(5.),
+        4.,
+        Color32::from_rgba_unmultiplied(rr, g, b, a),
+        Stroke::new(1., colors.border),
+        StrokeKind::Inside,
+    );
+    response.on_hover_text("Custom color")
 }
 
 /// Fit both the slider rail and editable percent value in the existing control column.
@@ -714,15 +766,23 @@ mod tests {
             ..Default::default()
         };
         let mut output = ctx.run_ui(input, |ui| {
-            // Exercise egui's actual native widgets, including the widest displayed value.
+            // Exercise the custom swatch and native opacity widget, including the widest displayed value.
             let color_slot = Rect::from_min_size(
                 Pos2::new(panel.right() - 42., panel.top() + 52.),
                 Vec2::new(30., 26.),
             );
-            let mut color = Color32::RED;
+            let color = [255, 0, 0, 255];
             for row in 0..2 {
                 let color_slot = color_slot.translate(Vec2::new(0., row as f32 * 39.));
-                let response = custom_color_button(ui, color_slot, &mut color);
+                // Each row uses its own stable custom swatch ID.
+                let response = custom_color_button(
+                    ui,
+                    color_slot,
+                    Palette::new(false),
+                    color,
+                    false,
+                    if row == 0 { "stroke" } else { "fill" },
+                );
                 assert!(
                     color_slot.contains_rect(response.rect),
                     "{:?}",
