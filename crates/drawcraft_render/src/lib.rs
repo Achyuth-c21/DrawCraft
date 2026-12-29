@@ -11,8 +11,8 @@ mod text_render;
 // Grid and cell ink share the saved table geometry.
 mod table_render;
 pub use text_render::{
-    TEXT_SIZE, measure_reflow_text, measure_source_text, measure_styled_text, measure_text,
-    text_reflow_lines, text_size,
+    TEXT_SIZE, math_preview, measure_reflow_text, measure_source_text, measure_styled_text,
+    measure_text, text_reflow_lines, text_size,
 };
 // Draw line/arrow paths and their two endpoint handles in a focused module.
 mod segment_render;

@@ -35,6 +35,10 @@ The following three original performance reports were collected on the later bra
 
 - [ ] **Corner resizing enlarges the text box but not its content** — User verified inline/display LaTeX, including a multi-line `aligned` derivation. Dragging a corner of the selected standalone equation enlarges the selection rectangle horizontally, leaving the equation at its original size and producing empty space. Before dragging, the selection closely fits the equation. User also confirmed the same behavior for ordinary text boxes: all text boxes are affected, not just standalone math. Investigate the existing text-resize logic in `drawcraft_engine/src/resize.rs` (`text_bounds`) and `update_formatted_text_resize` in `drawcraft_engine/src/lib.rs`: normal text reflow intentionally changes width at fixed font size. Expected: corner handles proportionally scale the entire text or equation content; preserve wrapping via horizontal edge handles. Confirm the interaction design before implementation. Deferred at the user’s request; no code changes.
 
+## Text properties — UI design mismatch
+
+- [ ] **Font-style selection dropdown uses default widget styling** — During review of branch 22, the user reported that the font selection dropdown in the text properties panel renders with the generic Rust UI styling rather than the approved DrawCraft design. Compare the existing text properties design with the native dropdown and restore its approved appearance without changing font selection behavior. Record and verify the original affected feature branch before implementing. Deferred; no application code changes.
+
 ## Development workflow (decided 2026-12-29)
 
 - Finish implementing the planned application features on their own numbered feature branches. Test whether each feature behaves correctly and fix functional blockers on that feature's branch before moving on.

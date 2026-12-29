@@ -466,6 +466,24 @@ fn paint_layout(
     });
 }
 
+/// Rasterize a bounded, transparent equation preview using the paragraph's RaTeX vector path.
+/// Fixed dimensions avoid reallocating the suggestion menu for differently sized symbols.
+pub fn math_preview(source: &str, ink: [u8; 4]) -> Option<tiny_skia::Pixmap> {
+    let equation = drawcraft_math::Equation::parse(source, true, 48.)?;
+    let svg = equation.svg(ink.map(|component| f32::from(component) / 255.));
+    let tree = resvg::usvg::Tree::from_str(&svg, &resvg::usvg::Options::default()).ok()?;
+    let mut pixmap = tiny_skia::Pixmap::new(104, 64)?;
+    let size = tree.size();
+    let scale = (100. / size.width()).min(60. / size.height()).min(1.);
+    // Center the actual equation ink on a consistent preview surface.
+    let transform = tiny_skia::Transform::from_scale(scale, scale).post_translate(
+        (104. - size.width() * scale) / 2.,
+        (64. - size.height() * scale) / 2.,
+    );
+    resvg::render(&tree, transform, &mut pixmap.as_mut());
+    Some(pixmap)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -547,7 +565,9 @@ Text";
         assert!(
             image
                 .data()
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .filter(|pixel| pixel[3] > 0)
                 .count()
                 > 100

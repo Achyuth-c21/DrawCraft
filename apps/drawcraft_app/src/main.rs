@@ -25,6 +25,8 @@ mod canvas_view;
 mod linux_pinch;
 // Native text input is isolated from existing toolbar and transform gestures.
 mod text_editor;
+// LaTeX suggestions are an independent native input component.
+mod latex_autocomplete;
 // Plain table-cell editing stays separate from standalone text.
 mod table_editor;
 // The approved custom color picker is shared by stroke and fill controls.

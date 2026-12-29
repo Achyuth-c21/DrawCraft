@@ -1,6 +1,6 @@
 //! Native canvas text input, using the shared engine for committing and editing content.
 
-use super::canvas_view::View;
+use super::{canvas_view::View, latex_autocomplete::Autocomplete};
 use drawcraft_engine::Engine;
 use drawcraft_scene::{Point, Rect, Shape, transform};
 use eframe::egui::{self, Color32, FontId, Pos2, Rect as UiRect, Vec2};
@@ -20,6 +20,8 @@ pub(super) struct TextEditor {
     rect: Option<UiRect>,
     // Keep the geometry used to draw the visible handles for matching pointer hit tests.
     selection_bounds: Option<Rect>,
+    // Suggestions live only while this source editor is active.
+    autocomplete: Autocomplete,
 }
 
 impl TextEditor {
@@ -34,6 +36,7 @@ impl TextEditor {
             format: drawcraft_scene::ObjectStyle::default(),
             rect: None,
             selection_bounds: None,
+            autocomplete: Autocomplete::default(),
         }
     }
 
@@ -48,6 +51,7 @@ impl TextEditor {
             format: drawcraft_scene::ObjectStyle::default(),
             rect: None,
             selection_bounds: None,
+            autocomplete: Autocomplete::default(),
         }
     }
 
@@ -67,7 +71,19 @@ impl TextEditor {
         let view = view.into();
         ui.input(|input| {
             if input.key_pressed(egui::Key::Escape) {
-                return EditAction::Cancel;
+                // Escape dismisses the suggestion menu first, not the entire math edit.
+                return if self.autocomplete.open {
+                    EditAction::Continue
+                } else {
+                    EditAction::Cancel
+                };
+            }
+            if input.pointer.any_pressed()
+                && let Some(pos) = input.pointer.interact_pos()
+                && self.autocomplete.contains(pos)
+            {
+                // A click on a completion must reach the popup instead of committing/deselecting.
+                return EditAction::Continue;
             }
             if input.modifiers.command && input.key_pressed(egui::Key::Enter) {
                 return EditAction::Commit;
@@ -164,19 +180,35 @@ impl TextEditor {
         if !ui.memory(|memory| memory.has_focus(id)) {
             ui.memory_mut(|memory| memory.request_focus(id));
         }
-        let response = ui.put(
-            rect,
-            egui::TextEdit::multiline(&mut self.content)
-                .id(id)
-                .font(font.clone())
-                .text_color(ink)
-                .margin(egui::Margin::ZERO)
-                .frame(egui::Frame::NONE)
-                .desired_width(width)
-                .desired_rows(1)
-                .lock_focus(true)
-                .layouter(&mut layouter),
-        );
+        // Wrap the same native multiline input with completion; normal prose still uses
+        // the existing widget, layout and commit path whenever no math command matches.
+        let output = ui
+            .scope_builder(
+                egui::UiBuilder::new()
+                    .max_rect(rect)
+                    .layout(egui::Layout::centered_and_justified(
+                        egui::Direction::TopDown,
+                    )),
+                |ui| {
+                    self.autocomplete.show(
+                        ui,
+                        id,
+                        egui::TextEdit::multiline(&mut self.content)
+                            .id(id)
+                            .font(font.clone())
+                            .text_color(ink)
+                            .margin(egui::Margin::ZERO)
+                            .frame(egui::Frame::NONE)
+                            .desired_width(width)
+                            .desired_rows(1)
+                            .lock_focus(true)
+                            .layouter(&mut layouter),
+                        color,
+                    )
+                },
+            )
+            .inner;
+        let response = output.response.response;
         // Ordinary text shares its measured commit bounds. While editing LaTeX, the literal
         // source can be much wider than its rendered equation: follow the actual input widget
         // so the source stays inside the outline, then measure mathematical layout on commit.
@@ -263,6 +295,112 @@ pub(super) enum EditAction {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Exercise the actual native input widget, not only the catalog's string matching.
+    #[test]
+    fn autocomplete_accept_escape_and_normal_prose() {
+        let ctx = egui::Context::default();
+        let screen = UiRect::from_min_size(Pos2::ZERO, Vec2::new(800., 600.));
+        let mut editor = TextEditor::new(Point::new(100., 100.));
+        let key = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut frame = |events: Vec<egui::Event>| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    assert!(matches!(editor.action(ui, screen), EditAction::Continue));
+                    editor.paint(ui, screen, Color32::BLACK);
+                },
+            );
+            // Headless tests consume texture deltas without a GPU; the actual window uploads them.
+            output.textures_delta.clear();
+            (editor.content.clone(), editor.autocomplete.open)
+        };
+        frame(vec![]);
+        assert_eq!(
+            frame(vec![egui::Event::Paste(r"$\int".into())]),
+            (r"$\int".into(), true)
+        );
+        let (content, open) = frame(vec![key(egui::Key::Enter)]);
+        assert_eq!(content, r"$\int_{0}^{\pi}");
+        assert!(!open);
+        assert!(frame(vec![egui::Event::Text(r"\fr".into())]).1);
+        let (content, open) = frame(vec![key(egui::Key::Escape)]);
+        assert_eq!(content, r"$\int_{0}^{\pi}\fr");
+        assert!(!open);
+        // Closing the math delimiter restores ordinary editing, even when prose contains a slash.
+        assert!(!frame(vec![egui::Event::Text(r"$ prose \int".into())]).1);
+        assert!(frame(vec![key(egui::Key::Enter)]).0.ends_with('\n'));
+    }
+
+    /// Reproduce the tiny input box in the original screenshot: the actual popup must
+    /// have the designed width, colors and readable previews independent of that box.
+    #[test]
+    fn autocomplete_panel_stays_full_width_and_mouse_selects() {
+        let ctx = egui::Context::default();
+        let screen = UiRect::from_min_size(Pos2::ZERO, Vec2::new(800., 600.));
+        let mut editor = TextEditor::new(Point::new(100., 100.));
+        let frame = |editor: &mut TextEditor, events: Vec<egui::Event>| {
+            let mut popup_id = None;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    popup_id = Some(
+                        ui.scope_id()
+                            .with("canvas-text-edit")
+                            .with("latex-suggestions"),
+                    );
+                    // A panel click must continue the edit instead of committing the math.
+                    assert!(matches!(editor.action(ui, screen), EditAction::Continue));
+                    editor.paint(ui, screen, super::super::Palette::new(false).text);
+                },
+            );
+            output.textures_delta.clear();
+            (output.shapes, popup_id.unwrap())
+        };
+        frame(&mut editor, vec![]);
+        frame(&mut editor, vec![egui::Event::Paste(r"$\int".into())]);
+        let (shapes, popup_id) = frame(&mut editor, vec![]);
+        assert!(editor.autocomplete.open);
+        let popup = ctx.memory(|m| m.area_rect(popup_id)).unwrap();
+        // The approved draft width is 384 points even though the source box is much narrower.
+        assert!((popup.width() - 384.).abs() <= 1., "{popup:?}");
+        assert!(screen.contains_rect(popup), "{popup:?}");
+        assert!(
+            shapes.iter().any(|shape| match &shape.shape {
+                egui::Shape::Rect(r) =>
+                    r.fill == Color32::WHITE && (r.rect.width() - 384.).abs() < 1.,
+                _ => false,
+            }),
+            "The first FigCraft layout uses the light DrawCraft panel background"
+        );
+        // Select the second (ordinary integral) row with a genuine press and release.
+        let pos = popup.min + Vec2::new(130., 37. + 60. + 20.);
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(&mut editor, vec![egui::Event::PointerMoved(pos)]);
+        frame(&mut editor, vec![button(true)]);
+        frame(&mut editor, vec![button(false)]);
+        assert_eq!(editor.content, r"$\int ");
+        assert!(!editor.autocomplete.open);
+    }
 
     /// A real egui clipboard paste event enters a normal canvas text widget.
     #[test]

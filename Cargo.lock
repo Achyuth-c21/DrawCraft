@@ -839,6 +839,7 @@ name = "drawcraft_app"
 version = "0.1.0"
 dependencies = [
  "drawcraft_engine",
+ "drawcraft_math",
  "drawcraft_render",
  "drawcraft_scene",
  "drawcraft_storage",

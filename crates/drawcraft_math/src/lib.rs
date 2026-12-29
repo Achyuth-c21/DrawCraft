@@ -1,4 +1,5 @@
 //! Native LaTeX parsing and layout, independent of the desktop and document storage.
+pub mod completion;
 use ratex_layout::{LayoutOptions, layout, to_display_list, validate_layout};
 use ratex_types::{
     color::Color,
