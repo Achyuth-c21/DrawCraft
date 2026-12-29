@@ -182,16 +182,29 @@ impl RasterRegion {
     }
 }
 
-/// The approved grid uses solid 100-point major lines and dashed 20-point subdivisions.
-/// Draw one repeating tile on the GPU, rather than thousands of line segments per pan frame.
+/// Reference grid: 50 logical screen points per dashed square, five per solid major interval.
+const GRID_TILE_POINTS: f64 = 250.;
+
+/// Map one fixed-size screen tile across the viewport. The projected world origin controls
+/// the phase so panning still moves the grid, but zoom never changes its spacing or dash size.
+fn grid_uv(view: View) -> Rect {
+    let zoom = f64::from(view.camera.zoom);
+    // Apply zoom only to the origin's screen position, not to the tile dimensions.
+    // Wrapping the origin preserves precision for large positive or negative pan offsets.
+    let u = (view.camera.origin.x * zoom / GRID_TILE_POINTS).rem_euclid(1.) as f32;
+    let v = (view.camera.origin.y * zoom / GRID_TILE_POINTS).rem_euclid(1.) as f32;
+    Rect::from_min_max(
+        Pos2::new(u, v),
+        Pos2::new(
+            u + (f64::from(view.screen.width()) / GRID_TILE_POINTS) as f32,
+            v + (f64::from(view.screen.height()) / GRID_TILE_POINTS) as f32,
+        ),
+    )
+}
+
+/// Draw one repeating reference grid tile on the GPU, leaving document rendering untouched.
 pub(super) fn paint_grid(painter: &egui::Painter, view: View, color: egui::Color32) {
-    let mut step = 20.;
-    while step * f64::from(view.camera.zoom) < 8. {
-        step *= 2.;
-    }
-    let tile_world = step * 5.;
-    let world = view.world_rect();
-    let id = egui::Id::unique("drawcraft.world-grid.tile");
+    let id = egui::Id::unique("drawcraft.fixed-grid.tile");
     let cached = painter
         .ctx()
         .data_mut(|data| data.get_temp::<(egui::Color32, egui::TextureHandle)>(id));
@@ -209,22 +222,17 @@ pub(super) fn paint_grid(painter: &egui::Painter, view: View, color: egui::Color
             texture
         }
     };
-    // Keep UVs near zero at large or negative world origins without changing the grid phase.
-    let u = (world.x0 / tile_world).rem_euclid(1.) as f32;
-    let v = (world.y0 / tile_world).rem_euclid(1.) as f32;
-    let uv = Rect::from_min_max(
-        Pos2::new(u, v),
-        Pos2::new(
-            u + (world.width() / tile_world) as f32,
-            v + (world.height() / tile_world) as f32,
-        ),
+    // The tile is reused at every camera zoom; the mesh changes only its phase and visible coverage.
+    painter.with_clip_rect(view.screen).image(
+        texture.id(),
+        view.screen,
+        grid_uv(view),
+        egui::Color32::WHITE,
     );
-    painter
-        .with_clip_rect(view.screen)
-        .image(texture.id(), view.screen, uv, egui::Color32::WHITE);
 }
 
-/// Pre-rasterize the actual FigCraft grid design with 2× coverage for crisp scaling.
+/// Preserve the approved FigCraft dashed/solid pattern. Present this tile at 250 screen points,
+/// matching the reference screenshot at roughly 250% of the former world-grid scale.
 fn grid_tile(theme: egui::Color32) -> egui::ColorImage {
     const N: usize = 200;
     let light = theme.r() > 128;
@@ -273,6 +281,31 @@ mod tests {
         assert_ne!(pixel(40, 1).a(), 0);
         assert_eq!(pixel(40, 9).a(), 0);
         assert_eq!(pixel(15, 15).a(), 0);
+    }
+
+    /// Grid spacing stays fixed even while actual canvas geometry scales; panning shifts the phase.
+    #[test]
+    fn grid_matches_reference_spacing_at_all_zoom_levels() {
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1000., 750.));
+        for zoom in [0.1, 0.25, 1., 2.52, 5.] {
+            let mut camera = Camera {
+                origin: Point::new(-83., 47.),
+                zoom,
+            };
+            let view = camera.view(screen);
+            let uv = grid_uv(view);
+            // Four major tiles across 1000 points, with five dashed squares per tile.
+            assert!((uv.width() - 4.).abs() < 1e-5 && (uv.height() - 3.).abs() < 1e-5);
+            assert!((screen.width() / uv.width() / 5. - 50.).abs() < 1e-4);
+            let object = WorldRect::new(20., 30., 120., 90.);
+            assert!((view.project_rect(object).width() - 100. * zoom).abs() < 1e-3);
+            // Panning by a single square moves the repeat phase by exactly one fifth of a tile.
+            camera.pan(Vec2::new(50., -50.));
+            let panned = grid_uv(camera.view(screen));
+            let normalize = |v: f32| (v + 0.5).rem_euclid(1.) - 0.5;
+            assert!((normalize(panned.min.x - uv.min.x) + 0.2).abs() < 1e-5);
+            assert!((normalize(panned.min.y - uv.min.y) - 0.2).abs() < 1e-5);
+        }
     }
 
     #[test]

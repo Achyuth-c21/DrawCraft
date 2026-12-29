@@ -677,7 +677,7 @@ impl DrawCraft {
         // Fill the full viewport before drawing floating controls on top.
         ui.painter().rect_filled(screen, 0, colors.canvas);
 
-        // The grid lives in document coordinates and follows both pan and zoom.
+        // The reference grid follows canvas panning but retains its screen spacing at every zoom.
         if self.grid {
             canvas_view::paint_grid(ui.painter(), self.shape_canvas.view(screen), colors.grid);
         }
