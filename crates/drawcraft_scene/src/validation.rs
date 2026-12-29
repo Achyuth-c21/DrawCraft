@@ -65,6 +65,10 @@ impl Scene {
         {
             return Err("Unexpected or invalid object payload".into());
         }
+        // Persistent groups must reference only existing, uniquely grouped objects.
+        if !self.groups_valid(&kinds.keys().copied().collect()) {
+            return Err("Invalid group membership".into());
+        }
         Ok(())
     }
 }

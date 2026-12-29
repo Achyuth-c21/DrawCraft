@@ -207,6 +207,15 @@ fn coverage(icon: Icon, scale: usize) -> &'static [u8] {
             include_bytes!("../../../assets/icons/mask/settings@1x.alpha"),
             include_bytes!("../../../assets/icons/mask/settings@2x.alpha"),
         ),
+        // The two approved grouping glyphs differ only at the central diagonal gap.
+        Icon::Group => (
+            include_bytes!("../../../assets/icons/mask/group@1x.alpha"),
+            include_bytes!("../../../assets/icons/mask/group@2x.alpha"),
+        ),
+        Icon::Ungroup => (
+            include_bytes!("../../../assets/icons/mask/ungroup@1x.alpha"),
+            include_bytes!("../../../assets/icons/mask/ungroup@2x.alpha"),
+        ),
         Icon::Circle => (&[], &[]),
     };
     if scale == 2 { pair.1 } else { pair.0 }

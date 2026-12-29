@@ -15,6 +15,8 @@ pub mod table;
 // Validation of untrusted serialized geometry remains beside the scene model.
 pub mod style;
 mod validation;
+// Group membership is document data, independent of temporary selection.
+mod grouping;
 pub use image::ImageAsset;
 use pen::PenStroke;
 use segment::Segment;
@@ -82,6 +84,9 @@ pub struct Scene {
     // Sparse styles preserve the default appearance of previous native files.
     #[serde(default)]
     styles: HashMap<u64, ObjectStyle>,
+    // Persistent flat groups store stable member IDs without changing object geometry or stacking.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    groups: Vec<Vec<u64>>,
     next_id: u64,
 }
 
@@ -150,6 +155,8 @@ impl Scene {
         self.images.remove(&id);
         self.tables.remove(&id);
         self.styles.remove(&id);
+        // A removed member cannot leave a dangling group or singleton group.
+        self.remove_group_member(id);
         true
     }
 

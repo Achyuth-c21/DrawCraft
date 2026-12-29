@@ -22,6 +22,48 @@ impl Engine {
         &self.multi_selected
     }
 
+    /// The floating action is Ungroup only when the selection is exactly one persistent group.
+    pub fn selection_is_group(&self) -> bool {
+        self.multi_selected
+            .first()
+            .and_then(|id| self.scene.group_of(*id))
+            .is_some_and(|group| group == self.multi_selected)
+    }
+
+    /// Group or ungroup the selected set as one document edit, keeping the set selected.
+    pub fn toggle_group(&mut self) -> bool {
+        if self.multi_selected.len() < 2 {
+            return false;
+        }
+        self.cancel_selection_drag();
+        let before = self.scene.clone();
+        let changed = if self.selection_is_group() {
+            self.scene.ungroup(self.multi_selected[0])
+        } else {
+            self.scene.group_shapes(&self.multi_selected)
+        };
+        if changed {
+            self.history.record(before, &self.scene);
+            self.revision = self.revision.wrapping_add(1);
+        }
+        changed
+    }
+
+    /// Populate the same movement gesture for a temporary selection or persistent group.
+    pub(super) fn start_collective_move(&mut self, point: Point) {
+        let originals = self
+            .scene
+            .shapes()
+            .iter()
+            .filter(|shape| self.multi_selected.contains(&shape.id))
+            .copied()
+            .collect();
+        self.movement = Some(SelectionDrag::Move {
+            anchor: point,
+            originals,
+        });
+    }
+
     /// Current selection rectangle while the pointer is held on empty canvas.
     pub fn marquee(&self) -> Option<Rect> {
         match &self.movement {
@@ -65,6 +107,13 @@ impl Engine {
             .filter(|shape| contains_rect(rect, world_bounds(&self.scene, **shape)))
             .map(|shape| shape.id)
             .collect();
+        // A marquee may not split a persistent group. Every member must be enclosed.
+        let enclosed = self.multi_selected.clone();
+        self.multi_selected.retain(|id| {
+            self.scene
+                .group_of(*id)
+                .is_none_or(|group| group.iter().all(|member| enclosed.contains(member)))
+        });
         if self.multi_selected.len() == 1 {
             self.selected = self.multi_selected.pop();
         }
@@ -183,5 +232,58 @@ mod tests {
             engine.scene().shapes()[0].bounds,
             originals[0].bounds + delta
         );
+    }
+
+    /// Group membership persists across deselection and moving any member, and is independently undoable.
+    #[test]
+    fn persistent_group_select_move_ungroup_and_history() {
+        let mut scene = Scene::default();
+        let a = scene
+            .add_shape(ShapeKind::Rectangle, Rect::new(20., 20., 50., 50.))
+            .unwrap();
+        let b = scene
+            .add_shape(ShapeKind::Circle, Rect::new(80., 20., 110., 50.))
+            .unwrap();
+        let c = scene
+            .add_shape(ShapeKind::Triangle, Rect::new(140., 20., 170., 50.))
+            .unwrap();
+        let mut engine = Engine::default();
+        engine.open_scene(scene.clone()).unwrap();
+        engine.begin_selection(Point::new(10., 10.));
+        engine.update_move(Point::new(120., 60.));
+        engine.finish_selection_drag();
+        assert_eq!(engine.multi_selected(), &[a.id, b.id]);
+        assert!(engine.toggle_group());
+        assert!(engine.selection_is_group());
+        let grouped = engine.scene().clone();
+        assert_eq!(grouped.shapes(), scene.shapes());
+        engine.clear_selection();
+        // A partially enclosed existing group never splits under the marquee.
+        engine.begin_selection(Point::new(10., 10.));
+        engine.update_move(Point::new(60., 60.));
+        engine.finish_selection_drag();
+        assert!(engine.multi_selected().is_empty());
+        assert!(engine.selected().is_none());
+        // Click any member to move all members immediately; outsider remains unchanged.
+        let p = b.bounds.center();
+        let delta = drawcraft_scene::Point::new(15., 30.).to_vec2();
+        engine.begin_selection(p);
+        assert!(engine.selection_is_group());
+        engine.update_move(p + delta);
+        engine.finish_selection_drag();
+        assert_eq!(engine.scene().shapes()[0].bounds, a.bounds + delta);
+        assert_eq!(engine.scene().shapes()[1].bounds, b.bounds + delta);
+        assert_eq!(engine.scene().shapes()[2], c);
+        assert!(engine.toggle_group());
+        assert!(!engine.selection_is_group());
+        assert!(engine.scene().group_of(a.id).is_none());
+        assert!(engine.undo());
+        assert!(engine.scene().group_of(b.id).is_some());
+        assert!(engine.undo());
+        assert_eq!(engine.scene(), &grouped);
+        assert!(engine.undo());
+        assert_eq!(engine.scene(), &scene);
+        assert!(engine.redo());
+        assert_eq!(engine.scene(), &grouped);
     }
 }

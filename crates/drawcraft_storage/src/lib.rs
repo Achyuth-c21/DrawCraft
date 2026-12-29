@@ -298,4 +298,28 @@ mod tests {
             PathBuf::from("file.drawcraft")
         );
     }
+
+    /// Native Serde JSON preserves group membership, and old files without groups stay valid.
+    #[test]
+    fn grouped_document_round_trip_and_invalid_membership() {
+        let folder = TestDir::new();
+        let path = folder.0.join("group.drawcraft");
+        let mut scene = Scene::default();
+        let a = scene
+            .add_shape(ShapeKind::Rectangle, Rect::new(0., 0., 20., 20.))
+            .unwrap();
+        let b = scene
+            .add_shape(ShapeKind::Circle, Rect::new(40., 0., 60., 20.))
+            .unwrap();
+        save(&path, &scene).unwrap();
+        assert_eq!(load(&path).unwrap(), scene);
+        assert!(scene.group_shapes(&[a.id, b.id]));
+        save(&path, &scene).unwrap();
+        assert_eq!(load(&path).unwrap(), scene);
+        let mut invalid: serde_json::Value =
+            serde_json::from_reader(File::open(&path).unwrap()).unwrap();
+        invalid["scene"]["groups"] = serde_json::json!([[a.id, 999999]]);
+        fs::write(&path, serde_json::to_vec(&invalid).unwrap()).unwrap();
+        assert!(load(&path).is_err());
+    }
 }

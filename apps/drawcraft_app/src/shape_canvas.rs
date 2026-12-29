@@ -59,6 +59,26 @@ pub(super) struct ShapeCanvas {
 }
 
 impl ShapeCanvas {
+    /// Project the same collective selection box used by both movement and painting.
+    pub(super) fn grouping_selection(&self, screen: Rect) -> Option<(Rect, bool)> {
+        if self.text_editor.is_some()
+            || self.table_editor.is_some()
+            || self.engine.marquee().is_some()
+        {
+            return None;
+        }
+        Some((
+            self.view(screen)
+                .project_rect(self.engine.multi_selection_box()?),
+            self.engine.selection_is_group(),
+        ))
+    }
+
+    /// Dispatch the contextual button to the shared engine and its document history.
+    pub(super) fn toggle_group(&mut self) -> bool {
+        self.engine.toggle_group()
+    }
+
     /// Read selected style and table dimensions from the shared scene.
     pub(super) fn selected_properties(
         &self,
@@ -421,11 +441,10 @@ impl ShapeCanvas {
         if self.engine.table_divider_at(point).is_some() {
             return false;
         }
-        let Some(shape) = self
-            .engine
-            .scene()
-            .shape_at(point)
-            .filter(|s| s.kind == ShapeKind::Table)
+        let Some(shape) =
+            self.engine.scene().shape_at(point).filter(|s| {
+                s.kind == ShapeKind::Table && self.engine.scene().group_of(s.id).is_none()
+            })
         else {
             return false;
         };
@@ -507,11 +526,10 @@ impl ShapeCanvas {
             return false;
         }
         let point = view.unproject(pos);
-        if let Some(shape) = self
-            .engine
-            .scene()
-            .shape_at(point)
-            .filter(|s| s.kind == ShapeKind::Text)
+        if let Some(shape) =
+            self.engine.scene().shape_at(point).filter(|s| {
+                s.kind == ShapeKind::Text && self.engine.scene().group_of(s.id).is_none()
+            })
             && let Some(content) = self.engine.scene().text(shape.id)
         {
             self.text_editor = Some(
@@ -919,7 +937,7 @@ impl ShapeCanvas {
                 egui::StrokeKind::Inside,
             );
         } else if let Some(rect) = self.engine.multi_selection_box() {
-            // The resulting single shared outline is movable; no permanent group or resize handles.
+            // The resulting single shared outline is movable; shared by temporary selection and persistent groups; no individual resize handles.
             painter.rect_stroke(
                 view.project_rect(rect),
                 0.,
@@ -2147,5 +2165,93 @@ mod tests {
             );
         }
         assert!(canvas.engine.finish_shape().is_some());
+    }
+
+    /// Real pointer clicks on the contextual control never deselect the canvas or start a marquee.
+    #[test]
+    fn grouping_button_toggles_selected_set() {
+        use drawcraft_scene::{Rect as WorldRect, Scene};
+        let mut scene = Scene::default();
+        let a = scene
+            .add_shape(ShapeKind::Rectangle, WorldRect::new(140., 160., 185., 205.))
+            .unwrap();
+        let b = scene
+            .add_shape(ShapeKind::Circle, WorldRect::new(230., 160., 275., 205.))
+            .unwrap();
+        let mut canvas = ShapeCanvas::default();
+        canvas.open_document(scene).unwrap();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(900., 600.));
+        let title = Rect::from_min_size(Pos2::new(12., 12.), Vec2::new(252., 60.));
+        let ctx = egui::Context::default();
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let run = |canvas: &mut ShapeCanvas, events| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    focused: true,
+                    ..Default::default()
+                },
+                |ui| {
+                    let occupied = canvas
+                        .grouping_selection(screen)
+                        .map(|(anchor, _)| super::super::grouping::bounds(title, screen, anchor));
+                    let blocked = [occupied.unwrap_or(Rect::NOTHING)];
+                    canvas.interact_selection(ui, screen, &blocked, true);
+                    if let Some((anchor, grouped)) = canvas.grouping_selection(screen) {
+                        let rect = super::super::grouping::bounds(title, screen, anchor);
+                        if super::super::grouping::paint(
+                            ui,
+                            rect,
+                            super::super::Palette::new(false),
+                            grouped,
+                        ) {
+                            canvas.toggle_group();
+                        }
+                    }
+                },
+            );
+            output.textures_delta.clear();
+        };
+        let start = canvas.view(screen).project(Point::new(120., 140.));
+        let end = canvas.view(screen).project(Point::new(295., 225.));
+        run(
+            &mut canvas,
+            vec![egui::Event::PointerMoved(start), button(start, true)],
+        );
+        run(&mut canvas, vec![egui::Event::PointerMoved(end)]);
+        run(&mut canvas, vec![button(end, false)]);
+        assert_eq!(canvas.engine.multi_selected(), &[a.id, b.id]);
+        let r = super::super::grouping::bounds(
+            title,
+            screen,
+            canvas.grouping_selection(screen).unwrap().0,
+        );
+        assert_eq!(r.size(), Vec2::new(124., 60.));
+        let p = r.center();
+        run(
+            &mut canvas,
+            vec![egui::Event::PointerMoved(p), button(p, true)],
+        );
+        run(&mut canvas, vec![button(p, false)]);
+        assert!(canvas.engine.selection_is_group());
+        assert_eq!(canvas.engine.multi_selected(), &[a.id, b.id]);
+        assert_eq!(
+            super::super::grouping::bounds(
+                title,
+                screen,
+                canvas.grouping_selection(screen).unwrap().0
+            ),
+            r
+        );
+        run(&mut canvas, vec![button(p, true)]);
+        run(&mut canvas, vec![button(p, false)]);
+        assert!(!canvas.engine.selection_is_group());
+        assert_eq!(canvas.engine.multi_selected(), &[a.id, b.id]);
     }
 }

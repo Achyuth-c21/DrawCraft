@@ -434,17 +434,7 @@ impl Engine {
             .multi_selection_box()
             .is_some_and(|bounds| bounds.contains(point))
         {
-            let originals = self
-                .scene
-                .shapes()
-                .iter()
-                .filter(|shape| self.multi_selected.contains(&shape.id))
-                .copied()
-                .collect();
-            self.movement = Some(SelectionDrag::Move {
-                anchor: point,
-                originals,
-            });
+            self.start_collective_move(point);
             return;
         }
         // Outside the shared box, ordinary single-object selection or marquee starts afresh.
@@ -536,6 +526,19 @@ impl Engine {
                 self.rotating = Some(RotationDrag::new(original, point));
                 return;
             }
+        }
+        // A member hit selects the whole persistent group, before the table-divider path.
+        // Reuse the collective gesture instead of introducing a separate movement model.
+        if let Some(group) = self
+            .scene
+            .shape_at(point)
+            .and_then(|shape| self.scene.group_of(shape.id))
+        {
+            self.multi_selected = group.to_vec();
+            self.selected = None;
+            self.revision = self.revision.wrapping_add(1);
+            self.start_collective_move(point);
+            return;
         }
         // A border just outside an unselected table can be grabbed directly as well.
         if let Some((original, divider)) = self.table_divider_hit(point)
@@ -783,7 +786,7 @@ impl Engine {
             }
         }
         if let Some(shape) = self.scene.shape_at(point) {
-            if shape.kind != ShapeKind::Table {
+            if shape.kind != ShapeKind::Table || self.scene.group_of(shape.id).is_some() {
                 return None;
             }
             return Some((shape, self.scene.table(shape.id)?.divider_at(shape, point)?));
@@ -793,7 +796,7 @@ impl Engine {
             .shapes()
             .iter()
             .rev()
-            .filter(|s| s.kind == ShapeKind::Table)
+            .filter(|s| s.kind == ShapeKind::Table && self.scene.group_of(s.id).is_none())
             .find_map(|shape| {
                 self.scene
                     .table(shape.id)?

@@ -25,6 +25,12 @@ The following three original performance reports were collected on the later bra
 
 - [ ] **Multi-selection performance** — The user confirmed marquee selection and collective movement work in the rebuilt `feat/19-multi-selection` preview, but reported performance issues. Exact interaction and latency are not yet isolated. Reproduce and measure marquee drawing, selection completion and mixed-object dragging before identifying the root cause. Expected: responsive selection and collective movement without changing selection behavior. Deferred until feature implementation is complete.
 
+## Branch 20 — Grouping
+
+- [ ] **Select an individual object inside a group** — The user verified Group and Ungroup work, and a single click selects the complete persistent group. After selecting a group, they want a double-click/tap (or another approved gesture) on one member to select that object independently, without dissolving the group. Reproduce with a mixed group; preserve whole-group single-click selection and movement, and resolve conflicts with text/table double-click editing. Deferred at the user’s request; no code changes for this enhancement.
+
+- [ ] **Grouping responsiveness** — Grouping and ungrouping are functionally verified, but the user reported sluggish interaction. Exact timings and specific bottlenecks are not yet measured. Reproduce selecting a persistent group, toggling Group/Ungroup, and dragging a mixed-object group; measure input-to-visible response and frame times, then isolate the responsible path. Deferred to the performance pass after feature implementation.
+
 ## Development workflow (decided 2026-12-29)
 
 - Finish implementing the planned application features on their own numbered feature branches. Test whether each feature behaves correctly and fix functional blockers on that feature's branch before moving on.

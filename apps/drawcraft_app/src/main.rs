@@ -31,6 +31,8 @@ mod table_editor;
 mod color_picker;
 // Contextual object properties dispatch shared engine appearance commands.
 mod properties;
+// Contextual Group/Ungroup control uses the approved compact toolbar design.
+mod grouping;
 // Reuse the approved shape picker without changing toolbar dimensions.
 mod shape_picker;
 use icons::paint_icon;
@@ -88,6 +90,8 @@ enum Icon {
     Plus,
     Undo,
     Redo,
+    Group,
+    Ungroup,
 }
 
 // Display order and shortcut hints; tool behavior will be supplied by the engine later.
@@ -506,6 +510,11 @@ impl eframe::App for DrawCraft {
         // The properties panel follows the selected object and shares its input exclusion rectangle.
         let props = self.shape_canvas.selected_properties(screen);
         let props_rect = props.map(|p| properties::bounds(title_rect, screen, p));
+        // The grouping control blocks the same pointer region that it paints, so clicking it never starts a marquee.
+        let group_rect = (self.active == Icon::Select)
+            .then(|| self.shape_canvas.grouping_selection(screen))
+            .flatten()
+            .map(|(anchor, _)| grouping::bounds(title_rect, screen, anchor));
         let occupied = [
             title_rect,
             tools_rect,
@@ -514,6 +523,7 @@ impl eframe::App for DrawCraft {
             // When the popup is closed, an empty rectangle blocks no canvas input.
             popup.unwrap_or(Rect::NOTHING),
             props_rect.unwrap_or(Rect::NOTHING),
+            group_rect.unwrap_or(Rect::NOTHING),
         ];
         // Native Wayland pinch is delivered even though winit does not emit Linux PinchGesture.
         #[cfg(target_os = "linux")]
@@ -632,6 +642,15 @@ impl eframe::App for DrawCraft {
         } else {
             // Never retain the picker after a document change or deselection.
             self.properties.close_picker();
+        }
+        // Group and Ungroup are alternate states of one contextual action; no permanent toolbar slot is added.
+        if self.active == Icon::Select
+            && let Some((anchor, grouped)) = self.shape_canvas.grouping_selection(screen)
+        {
+            let r = grouping::bounds(title_rect, screen, anchor);
+            if grouping::paint(ui, r, colors, grouped) && self.shape_canvas.toggle_group() {
+                ui.ctx().request_repaint();
+            }
         }
         self.paint_tools_panel(ui, tools_rect, colors, button_width, scale);
         self.paint_utility_panel(ui, utility_rect, colors, button_width, scale);

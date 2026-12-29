@@ -46,6 +46,23 @@ fn full_height(kind: ShapeKind) -> f32 {
 /// Place beside the actual selection, preferring its right side, then left,
 /// above or below when the viewport edges leave too little lateral space.
 pub(super) fn bounds(title: Rect, screen: Rect, selection: SelectedProperties) -> Rect {
+    floating_bounds(
+        title,
+        screen,
+        selection.anchor,
+        252.,
+        full_height(selection.kind),
+    )
+}
+
+/// Use the same safe viewport placement for both properties and contextual group controls.
+pub(super) fn floating_bounds(
+    title: Rect,
+    screen: Rect,
+    anchor: Rect,
+    desired_width: f32,
+    desired_height: f32,
+) -> Rect {
     let safe = Rect::from_min_max(
         Pos2::new(screen.left() + 12., title.bottom() + 12.),
         Pos2::new(
@@ -53,10 +70,10 @@ pub(super) fn bounds(title: Rect, screen: Rect, selection: SelectedProperties) -
             (screen.bottom() - 84.).max(title.bottom() + 92.),
         ),
     );
-    let width = 252_f32.min(safe.width());
-    let height = full_height(selection.kind).min(safe.height());
+    let width = desired_width.min(safe.width());
+    let height = desired_height.min(safe.height());
     let size = Vec2::new(width, height);
-    let a = selection.anchor;
+    let a = anchor;
     let gap = 16.;
     let clamp_y = |y: f32| y.clamp(safe.top(), safe.bottom() - height);
     let clamp_x = |x: f32| x.clamp(safe.left(), safe.right() - width);
