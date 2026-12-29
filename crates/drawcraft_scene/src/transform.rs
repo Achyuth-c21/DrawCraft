@@ -49,32 +49,79 @@ impl Corner {
     }
 }
 
-/// Selection outline lies outside the shape; it does not modify the shape dimensions.
+/// Selection adornments use logical screen points, converted back into world units for hit tests.
+/// The default keeps the headless renderer and existing 100% editing behavior unchanged.
+#[derive(Clone, Copy, Debug)]
+pub struct SelectionMetrics {
+    world_per_point: f64,
+}
+impl Default for SelectionMetrics {
+    fn default() -> Self {
+        Self {
+            world_per_point: 1.,
+        }
+    }
+}
+impl SelectionMetrics {
+    /// The desktop camera supplies its zoom, never the monitor's physical-pixel density.
+    pub fn for_zoom(zoom: f64) -> Self {
+        if zoom.is_finite() && zoom > 0. {
+            Self {
+                world_per_point: 1. / zoom,
+            }
+        } else {
+            Self::default()
+        }
+    }
+    /// Convert a fixed screen length into the document coordinates used by geometry.
+    pub fn world_size(self, points: f64) -> f64 {
+        points * self.world_per_point
+    }
+    /// Keep a constant screen-space gap between the object and its selection outline.
+    pub fn selection_bounds(self, bounds: Rect) -> Rect {
+        let padding = self.world_size(SELECTION_PADDING);
+        bounds.inflate(padding, padding)
+    }
+    /// Corner dots are centered on the visible selection outline.
+    pub fn corner_handle(self, bounds: Rect, corner: Corner) -> Point {
+        corner.point(self.selection_bounds(bounds))
+    }
+    /// Rotation dot stays the same screen distance above the top edge.
+    pub fn rotation_handle(self, bounds: Rect) -> Point {
+        let outline = self.selection_bounds(bounds);
+        Point::new(
+            outline.center().x,
+            outline.y0 - self.world_size(ROTATION_OFFSET),
+        )
+    }
+    /// Find the nearest handle within the fixed screen-space grab radius.
+    pub fn hit_resize_handle(self, bounds: Rect, point: Point) -> Option<Corner> {
+        Corner::ALL
+            .into_iter()
+            .filter_map(|corner| {
+                let distance = self.corner_handle(bounds, corner).distance(point);
+                (distance <= self.world_size(HANDLE_HIT_RADIUS)).then_some((corner, distance))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(corner, _)| corner)
+    }
+}
+
+/// Preserve the original 100% geometry API for headless and renderer callers.
 pub fn selection_bounds(bounds: Rect) -> Rect {
-    bounds.inflate(SELECTION_PADDING, SELECTION_PADDING)
+    SelectionMetrics::default().selection_bounds(bounds)
 }
-
-/// A corner dot is centered exactly on the visible selection outline.
+/// Return a corner handle at the default zoom.
 pub fn corner_handle(bounds: Rect, corner: Corner) -> Point {
-    corner.point(selection_bounds(bounds))
+    SelectionMetrics::default().corner_handle(bounds, corner)
 }
-
-/// Position of the future rotation handle, measured from the selection outline.
+/// Return the rotation handle at the default zoom.
 pub fn rotation_handle(bounds: Rect) -> Point {
-    let outline = selection_bounds(bounds);
-    Point::new(outline.center().x, outline.y0 - ROTATION_OFFSET)
+    SelectionMetrics::default().rotation_handle(bounds)
 }
-
-/// Find the closest visible handle inside the hit radius, even on small rectangles.
+/// Hit-test the default zoom's resize handles.
 pub fn hit_resize_handle(bounds: Rect, point: Point) -> Option<Corner> {
-    Corner::ALL
-        .into_iter()
-        .filter_map(|corner| {
-            let distance = corner_handle(bounds, corner).distance(point);
-            (distance <= HANDLE_HIT_RADIUS).then_some((corner, distance))
-        })
-        .min_by(|a, b| a.1.total_cmp(&b.1))
-        .map(|(corner, _)| corner)
+    SelectionMetrics::default().hit_resize_handle(bounds, point)
 }
 
 /// The four outline edges allow one-axis resizing without adding extra visible handles.
@@ -95,37 +142,44 @@ pub enum ResizeTarget {
 
 /// Check corners first, then the nearest outline edge, using the same bounds as rendering.
 pub fn hit_resize_target(bounds: Rect, point: Point) -> Option<ResizeTarget> {
-    if let Some(corner) = hit_resize_handle(bounds, point) {
-        return Some(ResizeTarget::Corner(corner));
+    SelectionMetrics::default().hit_resize_target(bounds, point)
+}
+
+impl SelectionMetrics {
+    /// Check corners first, then the nearest edge within a five-point screen tolerance.
+    pub fn hit_resize_target(self, bounds: Rect, point: Point) -> Option<ResizeTarget> {
+        if let Some(corner) = self.hit_resize_handle(bounds, point) {
+            return Some(ResizeTarget::Corner(corner));
+        }
+        let r = self.selection_bounds(bounds);
+        let candidates = [
+            (
+                Edge::Left,
+                (point.x - r.x0).abs(),
+                point.y >= r.y0 && point.y <= r.y1,
+            ),
+            (
+                Edge::Right,
+                (point.x - r.x1).abs(),
+                point.y >= r.y0 && point.y <= r.y1,
+            ),
+            (
+                Edge::Top,
+                (point.y - r.y0).abs(),
+                point.x >= r.x0 && point.x <= r.x1,
+            ),
+            (
+                Edge::Bottom,
+                (point.y - r.y1).abs(),
+                point.x >= r.x0 && point.x <= r.x1,
+            ),
+        ];
+        candidates
+            .into_iter()
+            .filter(|(_, distance, within)| *within && *distance <= self.world_size(5.))
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(edge, _, _)| ResizeTarget::Edge(edge))
     }
-    let r = selection_bounds(bounds);
-    let candidates = [
-        (
-            Edge::Left,
-            (point.x - r.x0).abs(),
-            point.y >= r.y0 && point.y <= r.y1,
-        ),
-        (
-            Edge::Right,
-            (point.x - r.x1).abs(),
-            point.y >= r.y0 && point.y <= r.y1,
-        ),
-        (
-            Edge::Top,
-            (point.y - r.y0).abs(),
-            point.x >= r.x0 && point.x <= r.x1,
-        ),
-        (
-            Edge::Bottom,
-            (point.y - r.y1).abs(),
-            point.x >= r.x0 && point.x <= r.x1,
-        ),
-    ];
-    candidates
-        .into_iter()
-        .filter(|(_, distance, within)| *within && *distance <= 5.)
-        .min_by(|a, b| a.1.total_cmp(&b.1))
-        .map(|(edge, _, _)| ResizeTarget::Edge(edge))
 }
 
 /// Rotate a point about a fixed center; use a negative angle for local hit testing.

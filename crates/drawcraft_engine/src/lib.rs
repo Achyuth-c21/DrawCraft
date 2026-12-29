@@ -2,7 +2,7 @@
 
 use drawcraft_scene::{
     ImageAsset, Point, Rect, Scene, Shape, ShapeKind,
-    segment::{PathHandle, Segment, hit_handle},
+    segment::{PathHandle, Segment, hit_handle_at_radius},
     transform,
 };
 // Isolate endpoint editing; area shape resizing remains unchanged.
@@ -63,6 +63,8 @@ pub struct Engine {
     // Count live-preview geometry updates separately so static layers can stay cached.
     live_motion_revision: u64,
     selected: Option<u64>,
+    // View-dependent handle metrics affect pointer hit testing only, never scene/history data.
+    selection_metrics: transform::SelectionMetrics,
     movement: Option<MoveDrag>,
     // Resize is a separate gesture so it never competes with dragging the whole object.
     resizing: Option<ResizeDrag>,
@@ -404,6 +406,12 @@ impl Engine {
         self.selected
     }
 
+    /// Update the pointer grab geometry to match fixed screen-space handles at the current zoom.
+    /// Headless callers retain the default 100% behavior without setting any viewport state.
+    pub fn set_selection_zoom(&mut self, zoom: f64) {
+        self.selection_metrics = transform::SelectionMetrics::for_zoom(zoom);
+    }
+
     /// Select the topmost object under the pointer and begin a potential move.
     /// Pressing an empty area clears the selection without changing the scene.
     pub fn begin_selection(&mut self, point: Point) {
@@ -421,11 +429,14 @@ impl Engine {
             .find(|r| Some(r.id) == self.selected)
             .copied()
         {
-            // Hit-test handles in the shape's local axes, even after rotation.
+            // Hit-test the fixed-size screen handles in local world axes, even after rotation.
             let local = transform::rotate_point(point, original.bounds.center(), -original.angle);
             // An interior table divider consumes the gesture before whole-object movement.
             if original.kind == ShapeKind::Table
-                && transform::hit_resize_handle(original.bounds, local).is_none()
+                && self
+                    .selection_metrics
+                    .hit_resize_handle(original.bounds, local)
+                    .is_none()
                 && let Some(table) = self.scene.table(original.id)
                 && let Some(divider) = table.divider_at(original, point)
             {
@@ -440,7 +451,12 @@ impl Engine {
             // Both vertices and midpoints can be grabbed; moving a midpoint inserts a new vertex.
             if original.kind.is_segment() {
                 let points = self.scene.segment_points(original);
-                if let Some(handle) = hit_handle(&points, point) {
+                if let Some(handle) = hit_handle_at_radius(
+                    &points,
+                    point,
+                    self.selection_metrics
+                        .world_size(transform::HANDLE_HIT_RADIUS),
+                ) {
                     // Capture the original path before either kind of drag. A real vertex
                     // responds immediately; a midpoint waits for movement before inserting.
                     self.vertex = Some(VertexDrag {
@@ -452,7 +468,10 @@ impl Engine {
                     });
                     return;
                 }
-            } else if let Some(target) = transform::hit_resize_target(original.bounds, local) {
+            } else if let Some(target) = self
+                .selection_metrics
+                .hit_resize_target(original.bounds, local)
+            {
                 let resize = ResizeDrag {
                     original,
                     target,
@@ -477,8 +496,13 @@ impl Engine {
             // The previously inactive circle now starts a center-pivot rotation gesture.
             // The rotation circle remains only for closed area shapes.
             if !original.kind.is_segment()
-                && transform::rotation_handle(original.bounds).distance(local)
-                    <= transform::HANDLE_HIT_RADIUS
+                && self
+                    .selection_metrics
+                    .rotation_handle(original.bounds)
+                    .distance(local)
+                    <= self
+                        .selection_metrics
+                        .world_size(transform::HANDLE_HIT_RADIUS)
             {
                 self.rotating = Some(RotationDrag::new(original, point));
                 return;
@@ -573,7 +597,7 @@ impl Engine {
                     if r.kind.is_segment() {
                         return None;
                     }
-                    transform::hit_resize_target(
+                    self.selection_metrics.hit_resize_target(
                         r.bounds,
                         transform::rotate_point(point, r.bounds.center(), -r.angle),
                     )
@@ -591,7 +615,13 @@ impl Engine {
                 .find(|r| Some(r.id) == self.selected)
                 .is_some_and(|r| {
                     r.kind.is_segment()
-                        && hit_handle(&self.scene.segment_points(*r), point).is_some()
+                        && hit_handle_at_radius(
+                            &self.scene.segment_points(*r),
+                            point,
+                            self.selection_metrics
+                                .world_size(transform::HANDLE_HIT_RADIUS),
+                        )
+                        .is_some()
                 })
     }
 
@@ -607,7 +637,12 @@ impl Engine {
             return false;
         };
         let mut points = self.scene.segment_points(shape);
-        let Some(PathHandle::Midpoint(index)) = hit_handle(&points, point) else {
+        let Some(PathHandle::Midpoint(index)) = hit_handle_at_radius(
+            &points,
+            point,
+            self.selection_metrics
+                .world_size(transform::HANDLE_HIT_RADIUS),
+        ) else {
             return false;
         };
         let midpoint = points[index].midpoint(points[index + 1]);
@@ -637,8 +672,12 @@ impl Engine {
                         return false;
                     }
                     let local = transform::rotate_point(point, r.bounds.center(), -r.angle);
-                    transform::rotation_handle(r.bounds).distance(local)
-                        <= transform::HANDLE_HIT_RADIUS
+                    self.selection_metrics
+                        .rotation_handle(r.bounds)
+                        .distance(local)
+                        <= self
+                            .selection_metrics
+                            .world_size(transform::HANDLE_HIT_RADIUS)
                 })
     }
 
@@ -671,7 +710,11 @@ impl Engine {
             .copied();
         if let Some(shape) = selected {
             let local = transform::rotate_point(point, shape.bounds.center(), -shape.angle);
-            if transform::hit_resize_handle(shape.bounds, local).is_some() {
+            if self
+                .selection_metrics
+                .hit_resize_handle(shape.bounds, local)
+                .is_some()
+            {
                 return None;
             }
             if let Some(divider) = self.scene.table(shape.id)?.divider_at(shape, point) {
@@ -945,6 +988,51 @@ mod tests {
             assert_eq!(resized.bounds.width(), 150.);
             assert_eq!(resized.bounds.height(), 150.);
             assert_eq!(engine.selected(), Some(original.id));
+        }
+    }
+
+    /// Actual corner, rotation and open-path hits use a constant seven-screen-point tolerance.
+    #[test]
+    fn selection_handle_hits_stay_screen_sized_at_every_zoom() {
+        for zoom in [0.25, 1., 5.] {
+            let mut engine = Engine::default();
+            engine.set_selection_zoom(zoom);
+            let metrics = transform::SelectionMetrics::for_zoom(zoom);
+            engine.begin_shape(ShapeKind::Rectangle, Point::new(100., 100.));
+            engine.update_shape(Point::new(300., 240.));
+            let original = engine.finish_shape().unwrap();
+            let corner = transform::Corner::BottomRight;
+            let center = metrics.corner_handle(original.bounds, corner);
+            // Six screen points away is still a corner hit; eight is outside the grab radius.
+            let within = center + (Point::new(6. / zoom, 0.) - Point::ZERO);
+            let outside = center + (Point::new(8. / zoom, 0.) - Point::ZERO);
+            assert_eq!(
+                engine.resize_target_at(within),
+                Some(transform::ResizeTarget::Corner(corner))
+            );
+            assert_eq!(engine.resize_target_at(outside), None);
+            engine.begin_selection(within);
+            engine.update_selection_drag(within + (Point::new(20., 10.) - Point::ZERO));
+            engine.finish_selection_drag();
+            let resized = engine.scene().shapes()[0];
+            assert!((resized.bounds.width() - 220.).abs() < 1e-8);
+            let rotation = metrics.rotation_handle(resized.bounds);
+            assert!(
+                engine.rotation_handle_at(rotation + (Point::new(6. / zoom, 0.) - Point::ZERO))
+            );
+            assert!(
+                !engine.rotation_handle_at(rotation + (Point::new(8. / zoom, 0.) - Point::ZERO))
+            );
+            // Vertices and midpoint hit testing also follow screen size, not stroke width.
+            engine.begin_shape(ShapeKind::Line, Point::new(400., 100.));
+            engine.update_shape(Point::new(600., 100.));
+            let line = engine.finish_shape().unwrap();
+            for x in [400., 500., 600.] {
+                assert!(engine.endpoint_handle_at(Point::new(x, 100. + 6. / zoom)));
+                assert!(!engine.endpoint_handle_at(Point::new(x, 100. + 8. / zoom)));
+            }
+            assert!(engine.insert_path_vertex_at(Point::new(500., 100. + 6. / zoom)));
+            assert_eq!(engine.scene().segment_points(line).len(), 3);
         }
     }
 

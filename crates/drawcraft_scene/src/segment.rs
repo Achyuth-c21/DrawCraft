@@ -18,17 +18,26 @@ pub enum PathHandle {
 
 /// Shared hit targets for all path handles, with real vertices taking priority.
 pub fn hit_handle(points: &[Point], point: Point) -> Option<PathHandle> {
-    // Search borrowed vertices/midpoints directly, without allocating on pointer hover.
-    fn nearest(centers: impl Iterator<Item = (usize, Point)>, point: Point) -> Option<usize> {
+    hit_handle_at_radius(points, point, transform::HANDLE_HIT_RADIUS)
+}
+
+/// Hit-test path handles with a world radius derived from the current viewport zoom.
+pub fn hit_handle_at_radius(points: &[Point], point: Point, radius: f64) -> Option<PathHandle> {
+    // Search borrowed vertices/midpoints directly, keeping vertex priority at all zoom levels.
+    fn nearest(
+        centers: impl Iterator<Item = (usize, Point)>,
+        point: Point,
+        radius: f64,
+    ) -> Option<usize> {
         centers
             .filter_map(|(i, p)| {
                 let distance = p.distance(point);
-                (distance <= transform::HANDLE_HIT_RADIUS).then_some((i, distance))
+                (distance <= radius).then_some((i, distance))
             })
             .min_by(|a, b| a.1.total_cmp(&b.1))
             .map(|(i, _)| i)
     }
-    nearest(points.iter().copied().enumerate(), point)
+    nearest(points.iter().copied().enumerate(), point, radius)
         .map(PathHandle::Vertex)
         .or_else(|| {
             nearest(
@@ -37,6 +46,7 @@ pub fn hit_handle(points: &[Point], point: Point) -> Option<PathHandle> {
                     .enumerate()
                     .map(|(i, p)| (i, p[0].midpoint(p[1]))),
                 point,
+                radius,
             )
             .map(PathHandle::Midpoint)
         })

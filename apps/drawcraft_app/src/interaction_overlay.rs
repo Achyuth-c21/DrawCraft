@@ -709,23 +709,24 @@ fn styled_path(painter: &egui::Painter, points: Vec<Pos2>, stroke: egui::Stroke,
 }
 
 /// Midpoint and vertex dots follow the real path, retaining the approved hollow handle style.
-fn paint_segment_handles(painter: &egui::Painter, view: View, points: &[Point], color: Color32) {
+pub(super) fn paint_segment_handles(
+    painter: &egui::Painter,
+    view: View,
+    points: &[Point],
+    color: Color32,
+) {
     let project = |point: Point| view.project(point);
-    let stroke = egui::Stroke::new(view.length(1.), color);
+    // Draw UI dots in logical screen points rather than magnifying them with canvas ink.
+    let stroke = egui::Stroke::new(1., color);
     let fill = Color32::from_gray(if color.r() > 128 { 23 } else { 255 });
     // Draw small midpoints first, then actual vertices so they remain visually distinct.
     for pair in points.windows(2) {
-        painter.circle(
-            project(pair[0].midpoint(pair[1])),
-            view.length(3.),
-            fill,
-            stroke,
-        );
+        painter.circle(project(pair[0].midpoint(pair[1])), 3., fill, stroke);
     }
     for point in points {
         painter.circle(
             project(*point),
-            view.length(transform::HANDLE_RADIUS as f32),
+            transform::HANDLE_RADIUS as f32,
             fill,
             stroke,
         );
@@ -774,10 +775,12 @@ fn tinted_image_mesh(
 }
 
 /// Reproduce the shared selection geometry with vector drawing rather than rasterizing the canvas.
-fn paint_handles(painter: &egui::Painter, shape: Shape, view: View, color: Color32) {
-    let b = transform::selection_bounds(shape.bounds);
+pub(super) fn paint_handles(painter: &egui::Painter, shape: Shape, view: View, color: Color32) {
+    // Convert the fixed screen padding and rotated square handle dimensions back to world units.
+    let metrics = view.selection_metrics();
+    let b = metrics.selection_bounds(shape.bounds);
     let project = |p| screen_point(shape, view, p);
-    let stroke = egui::Stroke::new(view.length(1.), color);
+    let stroke = egui::Stroke::new(1., color);
     let fill = Color32::from_gray(if color.r() > 128 { 23 } else { 255 });
     let outline = [
         Point::new(b.x0, b.y0),
@@ -789,12 +792,12 @@ fn paint_handles(painter: &egui::Painter, shape: Shape, view: View, color: Color
         outline.into_iter().map(project).collect(),
         stroke,
     ));
-    let radius = transform::HANDLE_RADIUS;
+    let radius = metrics.world_size(transform::HANDLE_RADIUS);
     for corner in transform::Corner::ALL {
-        let p = transform::corner_handle(shape.bounds, corner);
+        let p = metrics.corner_handle(shape.bounds, corner);
         // Generate the same rounded square shape in rotated local coordinates.
         let b = CanvasRect::new(p.x - radius, p.y - radius, p.x + radius, p.y + radius);
-        let q = 1.5;
+        let q = metrics.world_size(1.5);
         let mut points = Vec::with_capacity(16);
         for (center, start) in [
             (Point::new(b.x1 - q, b.y0 + q), -std::f64::consts::FRAC_PI_2),
@@ -814,8 +817,8 @@ fn paint_handles(painter: &egui::Painter, shape: Shape, view: View, color: Color
     }
     // The same unconnected rotation dot follows the object angle.
     painter.circle(
-        project(transform::rotation_handle(shape.bounds)),
-        view.length(radius as f32),
+        project(metrics.rotation_handle(shape.bounds)),
+        transform::HANDLE_RADIUS as f32,
         fill,
         stroke,
     );
@@ -875,6 +878,70 @@ mod tests {
                     .collect();
                 assert_eq!(**actual, expected);
             }
+            output.textures_delta.clear();
+        }
+    }
+
+    /// Compare the actual vector primitives, not just calculated handle metrics, at three zooms.
+    #[test]
+    fn selection_dots_and_corner_squares_remain_screen_sized() {
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(1800., 1200.));
+        let shape = Shape {
+            id: 1,
+            kind: ShapeKind::Rectangle,
+            bounds: CanvasRect::new(20., 20., 180., 140.),
+            angle: 0.,
+        };
+        let points = [Point::new(220., 20.), Point::new(320., 60.)];
+        for zoom in [0.25, 1., 5.] {
+            let cam = super::super::canvas_view::Camera {
+                origin: Point::ZERO,
+                zoom,
+            };
+            let view = cam.view(screen);
+            let ctx = egui::Context::default();
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    paint_handles(ui.painter(), shape, view, Color32::BLACK);
+                    paint_segment_handles(ui.painter(), view, &points, Color32::BLACK);
+                },
+            );
+            let circles: Vec<_> = output
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Circle(c) => Some(c),
+                    _ => None,
+                })
+                .collect();
+            // Rotation, midpoint and two endpoints are all fixed-size screen circles.
+            assert_eq!(circles.len(), 4);
+            assert_eq!(
+                circles.iter().map(|c| c.radius).collect::<Vec<_>>(),
+                vec![4., 3., 4., 4.]
+            );
+            assert!(circles.iter().all(|c| c.stroke.width == 1.));
+            let squares: Vec<_> = output
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Path(p) if p.fill != Color32::TRANSPARENT => Some(p),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(squares.len(), 4);
+            for square in squares {
+                let bounds = Rect::from_points(&square.points);
+                assert!(
+                    (bounds.width() - 8.).abs() < 0.001 && (bounds.height() - 8.).abs() < 0.001
+                );
+                assert_eq!(square.stroke.width, 1.);
+            }
+            // Headless primitive inspection does not upload the font atlas.
             output.textures_delta.clear();
         }
     }

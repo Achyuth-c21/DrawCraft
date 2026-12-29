@@ -78,9 +78,11 @@ impl TextEditor {
                     (self.selection_bounds, input.pointer.interact_pos())
             {
                 let point = view.unproject(pos);
-                if transform::hit_resize_handle(bounds, point).is_some()
-                    || transform::rotation_handle(bounds).distance(point)
-                        <= transform::HANDLE_HIT_RADIUS
+                // Use the same zoom-adjusted grab geometry as the committed selection.
+                let metrics = view.selection_metrics();
+                if metrics.hit_resize_handle(bounds, point).is_some()
+                    || metrics.rotation_handle(bounds).distance(point)
+                        <= metrics.world_size(transform::HANDLE_HIT_RADIUS)
                 {
                     if self.content.trim().is_empty() {
                         return EditAction::Continue;
@@ -179,21 +181,23 @@ impl TextEditor {
         } else {
             self.measured_bounds()
         };
-        let outline = transform::selection_bounds(bounds);
+        // Keep the editor outline and handles screen-sized, matching committed text boxes.
+        let metrics = view.selection_metrics();
+        let outline = metrics.selection_bounds(bounds);
         let screen_point = |point: Point| view.project(point);
         let outline = UiRect::from_min_max(
             screen_point(Point::new(outline.x0, outline.y0)),
             screen_point(Point::new(outline.x1, outline.y1)),
         );
         let painter = ui.painter();
-        let stroke = egui::Stroke::new(view.length(1.), color);
+        let stroke = egui::Stroke::new(1., color);
         painter.rect_stroke(outline, 0., stroke, egui::StrokeKind::Middle);
         // Match the existing outlined squares and separate rotation circle in both themes.
         let surface = if color.r() > 128 { 23 } else { 255 };
         let fill = Color32::from_gray(surface);
-        let radius = view.length(transform::HANDLE_RADIUS as f32);
+        let radius = transform::HANDLE_RADIUS as f32;
         for corner in transform::Corner::ALL {
-            let point = screen_point(transform::corner_handle(bounds, corner));
+            let point = screen_point(metrics.corner_handle(bounds, corner));
             painter.rect(
                 UiRect::from_center_size(point, Vec2::splat(radius * 2.)),
                 egui::CornerRadius::same(2),
@@ -203,7 +207,7 @@ impl TextEditor {
             );
         }
         painter.circle(
-            screen_point(transform::rotation_handle(bounds)),
+            screen_point(metrics.rotation_handle(bounds)),
             radius,
             fill,
             stroke,

@@ -3,7 +3,8 @@
 
 use super::canvas_view::{Camera, RasterRegion, View};
 use super::interaction_overlay::{
-    InteractionOverlay, NavigationOverlay, paint_area, paint_pen, paint_segment,
+    InteractionOverlay, NavigationOverlay, paint_area, paint_handles, paint_pen, paint_segment,
+    paint_segment_handles,
 };
 use super::table_editor::TableEditor;
 use super::text_editor::{EditAction, TextEditor};
@@ -388,6 +389,8 @@ impl ShapeCanvas {
         enabled: bool,
     ) -> bool {
         let view = self.view(screen);
+        // Match the engine's grab radius to the camera before routing any handle input.
+        self.engine.set_selection_zoom(f64::from(view.camera.zoom));
         self.table_guide = None;
         if self.table_editor.is_some() {
             // The editor lets presses on dividers finish the text session and start a drag.
@@ -436,6 +439,8 @@ impl ShapeCanvas {
     /// Finish or draw the single-cell input overlay.
     pub(super) fn paint_table_editor(&mut self, ui: &mut egui::Ui, screen: Rect, color: Color32) {
         let view = self.view(screen);
+        // Match the engine's grab radius to the camera before routing any handle input.
+        self.engine.set_selection_zoom(f64::from(view.camera.zoom));
         let Some(editor) = &mut self.table_editor else {
             return;
         };
@@ -525,6 +530,8 @@ impl ShapeCanvas {
     /// Paint or finish the text editor. Outside clicks never create a second drawing beneath it.
     pub(super) fn paint_text_editor(&mut self, ui: &mut egui::Ui, screen: Rect, color: Color32) {
         let view = self.view(screen);
+        // Match the engine's grab radius to the camera before routing any handle input.
+        self.engine.set_selection_zoom(f64::from(view.camera.zoom));
         let Some(editor) = &mut self.text_editor else {
             return;
         };
@@ -748,6 +755,8 @@ impl ShapeCanvas {
         enabled: bool,
     ) {
         let view = self.view(screen);
+        // Match the engine's grab radius to the camera before routing any handle input.
+        self.engine.set_selection_zoom(f64::from(view.camera.zoom));
         if !enabled || !ui.input(|i| i.focused) {
             // Cancel either a move or resize, not just movement.
             self.engine.cancel_selection_drag();
@@ -967,8 +976,8 @@ impl ShapeCanvas {
                                 drawcraft_render::Preview::Erase(self.engine.erase_marks()),
                             )
                         }),
-                    // Tell the renderer which shape needs its selection outline.
-                    self.engine.selected(),
+                    // Selection chrome is drawn at fixed screen size above this cached ink.
+                    None,
                     drawcraft_render::RenderViewport {
                         width: size[0],
                         height: size[1],
@@ -1005,6 +1014,29 @@ impl ShapeCanvas {
                 Rect::from_min_max(Pos2::ZERO, Pos2::new(1., 1.)),
                 Color32::WHITE,
             );
+        }
+        // When native table editing or erasing uses a cached raster, selection chrome must
+        // still remain screen-sized. The live text editor draws its own identical handles.
+        if self.text_editor.is_none()
+            && let Some(shape) = self
+                .engine
+                .scene()
+                .shapes()
+                .iter()
+                .find(|s| Some(s.id) == self.engine.selected())
+                .copied()
+        {
+            let painter = ui.painter().with_clip_rect(screen);
+            if shape.kind.is_segment() {
+                paint_segment_handles(
+                    &painter,
+                    view,
+                    &self.engine.scene().segment_points(shape),
+                    color,
+                );
+            } else {
+                paint_handles(&painter, shape, view, color);
+            }
         }
         // Direct vector preview for every draft leaves the committed canvas texture untouched.
         if let Some((kind, bounds, angle)) = self.engine.preview() {

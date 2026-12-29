@@ -91,6 +91,10 @@ impl View {
     pub fn length(self, n: f32) -> f32 {
         n * self.camera.zoom
     }
+    /// UI adornments use screen points; their world sizes shrink as the camera zooms in.
+    pub fn selection_metrics(self) -> drawcraft_scene::transform::SelectionMetrics {
+        drawcraft_scene::transform::SelectionMetrics::for_zoom(f64::from(self.camera.zoom))
+    }
     pub fn density(self, dpi: f32) -> f32 {
         dpi * self.camera.zoom
     }
