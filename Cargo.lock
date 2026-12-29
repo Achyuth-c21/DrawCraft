@@ -882,7 +882,6 @@ version = "0.1.0"
 dependencies = [
  "ratex-layout",
  "ratex-parser",
- "ratex-render",
  "ratex-svg",
  "ratex-types",
 ]
@@ -891,6 +890,7 @@ dependencies = [
 name = "drawcraft_render"
 version = "0.1.0"
 dependencies = [
+ "drawcraft_math",
  "drawcraft_scene",
  "image",
  "parley",
@@ -3215,26 +3215,6 @@ dependencies = [
  "serde_json",
  "thiserror 1.0.69",
  "unicode-normalization",
-]
-
-[[package]]
-name = "ratex-render"
-version = "0.1.16"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4432c7cde8e7b7b4fe3005fe42a886cd1f794bc251b4eeab6ab53f0c81245e76"
-dependencies = [
- "ab_glyph",
- "png 0.17.16",
- "ratex-font",
- "ratex-font-loader",
- "ratex-katex-fonts",
- "ratex-layout",
- "ratex-parser",
- "ratex-types",
- "ratex-unicode-font",
- "serde_json",
- "tiny-skia",
- "ttf-parser",
 ]
 
 [[package]]

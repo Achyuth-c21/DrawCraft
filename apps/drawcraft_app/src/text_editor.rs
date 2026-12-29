@@ -87,8 +87,12 @@ impl TextEditor {
                     if self.content.trim().is_empty() {
                         return EditAction::Continue;
                     }
-                    // Existing rotated text edits upright; commit before exposing its actual rotated handles.
-                    return if self.original.is_some_and(|shape| shape.angle != 0.) {
+                    // Raw LaTeX editing and rendered math have different extents. Commit first;
+                    // the preview's handle position is not a valid handle on the rendered object.
+                    // Existing rotated text likewise commits before exposing its rotated handles.
+                    return if self.content.contains('$')
+                        || self.original.is_some_and(|shape| shape.angle != 0.)
+                    {
                         EditAction::Commit
                     } else {
                         EditAction::Transform(point)
@@ -120,11 +124,13 @@ impl TextEditor {
         let ink = self.format.ink(color.to_srgba_unmultiplied(), 1.);
         let ink = Color32::from_rgba_unmultiplied(ink[0], ink[1], ink[2], ink[3]);
         // Auto text has unconstrained horizontal input; manually resized boxes wrap at their width.
-        let (w, h) = drawcraft_render::measure_styled_text(
-            &self.content,
-            self.fixed_width,
-            self.format.text,
-        );
+        // Editing uses literal source so cursor and selection offsets are never replaced by math boxes.
+        let measure = if self.content.contains('$') {
+            drawcraft_render::measure_source_text
+        } else {
+            drawcraft_render::measure_styled_text
+        };
+        let (w, h) = measure(&self.content, self.fixed_width, self.format.text);
         let width = self
             .fixed_width
             .map_or(view.length((w as f32 + 4.).max(24.)), |w| {
@@ -171,9 +177,10 @@ impl TextEditor {
                 .lock_focus(true)
                 .layouter(&mut layouter),
         );
-        // Use the same measured text bounds as the committed object so its handles stay put
-        // when typing ends. An empty editor uses its minimal input rectangle until text exists.
-        let bounds = if self.content.is_empty() {
+        // Ordinary text shares its measured commit bounds. While editing LaTeX, the literal
+        // source can be much wider than its rendered equation: follow the actual input widget
+        // so the source stays inside the outline, then measure mathematical layout on commit.
+        let bounds = if self.content.is_empty() || self.content.contains('$') {
             Rect::from_points(
                 view.unproject(response.rect.min),
                 view.unproject(response.rect.max),
@@ -217,14 +224,17 @@ impl TextEditor {
         self.rect = Some(response.rect.union(outline));
     }
 
-    /// Measure text in exactly the same bounds used by the live selection and final scene object.
+    /// Measure the committed drawing, including the rendered extent of any complete equation.
     fn measured_bounds(&self) -> Rect {
         let (natural_width, height) = drawcraft_render::measure_styled_text(
             &self.content,
             self.fixed_width,
             self.format.text,
         );
-        let width = self.fixed_width.unwrap_or(natural_width);
+        // Atomic equations may need more room than the requested wrap width.
+        let width = self
+            .fixed_width
+            .map_or(natural_width, |w| w.max(natural_width));
         Rect::from_origin_size(self.origin, (width, height))
     }
 
@@ -363,5 +373,77 @@ Second line"
             )
         );
         assert!(edited.bounds.height() > shape.bounds.height());
+    }
+
+    /// Engineering labels keep their original source through reflow, edits, undo, and native files.
+    #[test]
+    fn latex_text_reflow_edit_and_native_round_trip() {
+        let source = r"NAND output: $Y=\overline{A\cdot B}$ when powered by $V_{DD}$.";
+        let mut engine = Engine::default();
+        let mut editor = TextEditor::new(Point::new(100., 100.));
+        editor.content = source.into();
+        editor.commit(&mut engine);
+        let original = engine.scene().shapes()[0];
+        let outline = transform::selection_bounds(original.bounds);
+        let right = Point::new(outline.x1, outline.center().y);
+        engine.begin_selection(right);
+        engine.update_formatted_text_resize(
+            Point::new(right.x - original.bounds.width() * 0.6, right.y),
+            drawcraft_render::measure_styled_text,
+        );
+        engine.finish_selection_drag();
+        let narrow = engine.scene().shapes()[0];
+        assert!(narrow.bounds.width() < original.bounds.width());
+        assert!(narrow.bounds.height() > original.bounds.height());
+        assert_eq!(engine.scene().text(narrow.id), Some(source));
+        let mut editor = TextEditor::existing(narrow, source, true);
+        editor.content = source.replace("V_{DD}", "V_{SS}");
+        editor.commit(&mut engine);
+        assert!(engine.undo());
+        assert_eq!(engine.scene().text(narrow.id), Some(source));
+        let folder = std::env::temp_dir().join(format!("drawcraft-latex-{}", std::process::id()));
+        std::fs::create_dir(&folder).unwrap();
+        let path = folder.join("engineering.drawcraft");
+        drawcraft_storage::save(&path, engine.scene()).unwrap();
+        let restored = drawcraft_storage::load(&path).unwrap();
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert_eq!(&restored, engine.scene());
+        // Re-entering a half-typed formula must preserve the literal source, not drop it.
+        let mut editor = TextEditor::existing(narrow, source, true);
+        editor.content = r"Incomplete $\frac{a".into();
+        editor.commit(&mut engine);
+        assert_eq!(engine.scene().text(narrow.id), Some(r"Incomplete $\frac{a"));
+    }
+
+    /// The literal integral source must fit the live editing outline, then commit at the rendered extent.
+    #[test]
+    fn latex_source_stays_inside_live_editor_outline() {
+        let source = r"$\displaystyle\int_{1}^{0} \sin(x)\, dx=-\cos(x)+C$";
+        let screen = UiRect::from_min_size(Pos2::ZERO, Vec2::new(1200., 800.));
+        let mut editor = TextEditor::new(Point::new(100., 100.));
+        editor.content = source.into();
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| editor.paint(ui, screen, Color32::BLACK),
+        );
+        output.textures_delta.clear();
+        let source_width =
+            drawcraft_render::measure_source_text(source, None, editor.format.text).0;
+        let bounds = editor.selection_bounds.unwrap();
+        assert!(
+            bounds.width() >= source_width - 1.,
+            "live outline {} is narrower than the source {}",
+            bounds.width(),
+            source_width
+        );
+        let mut engine = Engine::default();
+        editor.commit(&mut engine);
+        let rendered = engine.scene().shapes()[0];
+        assert!(rendered.bounds.width() < bounds.width());
+        assert_eq!(engine.scene().text(rendered.id), Some(source));
     }
 }

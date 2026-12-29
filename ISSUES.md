@@ -31,6 +31,10 @@ The following three original performance reports were collected on the later bra
 
 - [ ] **Grouping responsiveness** — Grouping and ungrouping are functionally verified, but the user reported sluggish interaction. Exact timings and specific bottlenecks are not yet measured. Reproduce selecting a persistent group, toggling Group/Ungroup, and dragging a mixed-object group; measure input-to-visible response and frame times, then isolate the responsible path. Deferred to the performance pass after feature implementation.
 
+## Branch 21 — LaTeX and text sizing
+
+- [ ] **Corner resizing enlarges the text box but not its content** — User verified inline/display LaTeX, including a multi-line `aligned` derivation. Dragging a corner of the selected standalone equation enlarges the selection rectangle horizontally, leaving the equation at its original size and producing empty space. Before dragging, the selection closely fits the equation. User also confirmed the same behavior for ordinary text boxes: all text boxes are affected, not just standalone math. Investigate the existing text-resize logic in `drawcraft_engine/src/resize.rs` (`text_bounds`) and `update_formatted_text_resize` in `drawcraft_engine/src/lib.rs`: normal text reflow intentionally changes width at fixed font size. Expected: corner handles proportionally scale the entire text or equation content; preserve wrapping via horizontal edge handles. Confirm the interaction design before implementation. Deferred at the user’s request; no code changes.
+
 ## Development workflow (decided 2026-12-29)
 
 - Finish implementing the planned application features on their own numbered feature branches. Test whether each feature behaves correctly and fix functional blockers on that feature's branch before moving on.

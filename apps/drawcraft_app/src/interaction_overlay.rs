@@ -179,7 +179,9 @@ impl InteractionOverlay {
                 }
                 ShapeKind::Text
                     if engine.scene().text_wraps(shape.id)
-                        && style.text == drawcraft_scene::style::TextFormat::default() =>
+                        && style.text == drawcraft_scene::style::TextFormat::default()
+                        // Math placeholders cannot use source-string glyph ranges. The existing content renderer paints their actual equations.
+                        && engine.scene().text(shape.id).is_some_and(|text| !text.contains('$')) =>
                 {
                     // Reflowed text uses the native GPU font atlas instead of creating a bitmap per width.
                     self.image = None;

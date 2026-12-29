@@ -195,7 +195,10 @@ impl Engine {
         if !self.scene.set_style(id, style) {
             return false;
         }
-        let bounds = Rect::from_origin_size(shape.bounds.origin(), (wrap.unwrap_or(w), h));
+        let bounds = Rect::from_origin_size(
+            shape.bounds.origin(),
+            (wrap.map_or(w, |width| width.max(w)), h),
+        );
         self.scene.set_shape_bounds(id, bounds);
         self.history.record(before, &self.scene);
         self.revision = self.revision.wrapping_add(1);

@@ -11,6 +11,8 @@ parley.workspace = true
 # Use the already-locked font outline crate to rasterize Parley's positioned glyphs.
 skrifa = "=0.49.0"
 drawcraft_scene = { path = "../drawcraft_scene" }
+# Math layout shares the native RaTeX crate; no desktop or browser runtime.
+drawcraft_math = { path = "../drawcraft_math" }
 
 # Decode raster and SVG images in the shared renderer so desktop and future CLI can import them.
 image.workspace = true

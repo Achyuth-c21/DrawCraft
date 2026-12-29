@@ -9,5 +9,4 @@ publish.workspace = true
 ratex-parser.workspace = true
 ratex-layout.workspace = true
 ratex-types.workspace = true
-ratex-render.workspace = true
 ratex-svg.workspace = true

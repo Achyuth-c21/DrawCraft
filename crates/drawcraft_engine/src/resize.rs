@@ -60,7 +60,9 @@ impl ResizeDrag {
         if (width - original.width()).abs() < 1e-6 {
             return Some(original);
         }
-        let (_, height) = measure(text, Some(width));
+        // The measurement may widen an atomic inline equation rather than clip it.
+        let (required_width, height) = measure(text, Some(width));
+        let width = width.max(required_width);
         let x = if left {
             original.x1 - width
         } else {

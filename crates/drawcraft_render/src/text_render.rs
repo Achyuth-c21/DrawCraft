@@ -29,6 +29,8 @@ struct CachedReflow {
     layout: Layout<()>,
     width: Option<f32>,
     format: TextFormat,
+    // Equation boxes retain their display lists across successive wrap widths.
+    equations: Vec<drawcraft_math::InlineEquation>,
 }
 impl TextLayout {
     /// Initialize the reusable font database and scratch layout resources.
@@ -53,6 +55,17 @@ impl TextLayout {
         self.shape_format(text, wrap, TextFormat::default())
     }
     fn shape_format(&mut self, text: &str, wrap: bool, format: TextFormat) -> Layout<()> {
+        self.shape_with_equations(text, wrap, format, &[])
+    }
+
+    /// Shape prose and reserve true inline boxes for laid-out equations using their baselines.
+    fn shape_with_equations(
+        &mut self,
+        text: &str,
+        wrap: bool,
+        format: TextFormat,
+        equations: &[drawcraft_math::InlineEquation],
+    ) -> Layout<()> {
         let mut builder = self.context.ranged_builder(&mut self.fonts, text, 1., true);
         builder.push_default(StyleProperty::FontFamily(parley::FontFamily::Source(
             Cow::Borrowed(match format.family {
@@ -70,6 +83,16 @@ impl TextLayout {
         if wrap {
             builder.push_default(StyleProperty::OverflowWrap(parley::OverflowWrap::Anywhere));
         }
+        for (id, item) in equations.iter().enumerate() {
+            builder.push_inline_box(parley::InlineBox {
+                id: id as u64,
+                index: item.index,
+                width: item.equation.width(),
+                height: item.equation.height(),
+                baseline: Some(item.equation.baseline()),
+                vertical_align: Default::default(),
+            });
+        }
         builder.build(text)
     }
 
@@ -82,21 +105,34 @@ impl TextLayout {
 
     /// Only line breaking changes during standalone resize, not font discovery or shaping.
     fn reflow(&mut self, text: &str, wrap: Option<f64>) -> &Layout<()> {
-        self.reflow_format(text, wrap, TextFormat::default())
+        &self.reflow_format(text, wrap, TextFormat::default()).layout
     }
-    fn reflow_format(&mut self, text: &str, wrap: Option<f64>, format: TextFormat) -> &Layout<()> {
+    fn reflow_format(
+        &mut self,
+        text: &str,
+        wrap: Option<f64>,
+        format: TextFormat,
+    ) -> &CachedReflow {
         let width = wrap.map(|w| w.max(1.) as f32);
         if !self.reflow.as_ref().is_some_and(|c| {
             c.text == text && c.width.is_some() == width.is_some() && c.format == format
         }) {
-            let mut layout = self.shape_format(text, width.is_some(), format);
-            layout.break_all_lines(width);
+            // The replacement characters belong only to layout; the source string stays intact.
+            let prepared = drawcraft_math::paragraph(text, format.size);
+            let mut layout = self.shape_with_equations(
+                &prepared.text,
+                width.is_some(),
+                format,
+                &prepared.equations,
+            );
+            layout.break_all_lines(math_wrap_width(width, &prepared.equations));
             apply_alignment(&mut layout, format);
             self.reflow = Some(CachedReflow {
                 text: text.to_owned(),
                 layout,
                 width,
                 format,
+                equations: prepared.equations,
             });
         }
         let cached = self
@@ -104,12 +140,22 @@ impl TextLayout {
             .as_mut()
             .expect("paragraph was just initialized");
         if cached.width != width {
-            cached.layout.break_all_lines(width);
+            cached
+                .layout
+                .break_all_lines(math_wrap_width(width, &cached.equations));
             apply_alignment(&mut cached.layout, format);
             cached.width = width;
         }
-        &cached.layout
+        cached
     }
+}
+
+/// An equation is an atomic inline item, so its minimum width prevents clipped fractions and radicals.
+fn math_wrap_width(
+    width: Option<f32>,
+    equations: &[drawcraft_math::InlineEquation],
+) -> Option<f32> {
+    width.map(|w| equations.iter().fold(w, |w, e| w.max(e.equation.width())))
 }
 
 /// Align every line to the same container without changing its wrap width.
@@ -161,7 +207,24 @@ pub fn measure_reflow_text(text: &str, wrap: Option<f64>) -> (f64, f64) {
 pub fn measure_styled_text(text: &str, wrap: Option<f64>, format: TextFormat) -> (f64, f64) {
     LAYOUT.with(|ctx| {
         let mut ctx = ctx.borrow_mut();
-        let layout = ctx.reflow_format(text, wrap, format);
+        let cached = ctx.reflow_format(text, wrap, format);
+        // Report the max of measured paragraph and atomic equation width to the shared resize logic.
+        let layout = &cached.layout;
+        let width = math_wrap_width(wrap.map(|w| w as f32), &cached.equations)
+            .map_or(layout.width(), |w| layout.width().max(w));
+        (
+            f64::from(width.max(2.)),
+            f64::from(layout.height().max(format.size)),
+        )
+    })
+}
+
+/// Measure editable source, not substituted equations, while the native text editor owns the caret.
+pub fn measure_source_text(text: &str, wrap: Option<f64>, format: TextFormat) -> (f64, f64) {
+    LAYOUT.with(|ctx| {
+        let mut ctx = ctx.borrow_mut();
+        let mut layout = ctx.shape_format(text, wrap.is_some(), format);
+        layout.break_all_lines(wrap.map(|w| w.max(1.) as f32));
         (
             f64::from(layout.width().max(2.)),
             f64::from(layout.height().max(format.size)),
@@ -245,7 +308,8 @@ pub(super) fn paint(
     wrapped: bool,
     format: TextFormat,
 ) {
-    if wrapped || format != TextFormat::default() {
+    // Potential math uses the same reflow layout even for an unconstrained, default-format box.
+    if wrapped || format != TextFormat::default() || text.contains('$') {
         paint_layout(
             pixmap,
             text,
@@ -316,19 +380,63 @@ fn paint_layout(
     LAYOUT.with(|ctx| {
         let mut ctx = ctx.borrow_mut();
         let owned;
-        let layout = if fit {
+        let (layout, equations) = if fit {
             owned = ctx.layout(text, wrap);
-            &owned
+            (&owned, &[][..])
         } else {
-            ctx.reflow_format(text, wrap, format)
+            let cached = ctx.reflow_format(text, wrap, format);
+            (&cached.layout, cached.equations.as_slice())
         };
         let width = layout.width().max(2.);
         let height = layout.height().max(format.size);
+        // Compose one common world-to-device transform for both ordinary and mathematical glyphs.
+        let bounds = shape.bounds;
+        let center = bounds.center();
+        let (sx, sy) = if fit {
+            (
+                bounds.width() as f32 / width,
+                bounds.height() as f32 / height,
+            )
+        } else {
+            (1., 1.)
+        };
+        let transform = Transform::from_scale(sx, sy)
+            .post_translate(bounds.x0 as f32, bounds.y0 as f32)
+            .post_concat(Transform::from_rotate_at(
+                shape.angle.to_degrees() as f32,
+                center.x as f32,
+                center.y as f32,
+            ))
+            .post_scale(density, density);
         let mut path = PathBuilder::new();
         for line in layout.lines() {
             for item in line.items() {
-                let PositionedLayoutItem::GlyphRun(run) = item else {
-                    continue;
+                let run = match item {
+                    PositionedLayoutItem::InlineBox(b) => {
+                        // Draw RaTeX's self-contained vector SVG at Parley's exact positioned inline box.
+                        if let Some(item) = equations.get(b.id as usize) {
+                            let rgba = if let tiny_skia::Shader::SolidColor(color) = &paint.shader {
+                                [color.red(), color.green(), color.blue(), color.alpha()]
+                            } else {
+                                [0., 0., 0., 1.]
+                            };
+                            let svg = item.equation.svg(rgba);
+                            if let Ok(tree) =
+                                resvg::usvg::Tree::from_str(&svg, &resvg::usvg::Options::default())
+                            {
+                                // RaTeX SVG uses pt units; normalize to the measured pixel box before rotation and zoom.
+                                let local = Transform::from_scale(
+                                    b.width / tree.size().width(),
+                                    b.height / tree.size().height(),
+                                )
+                                .post_translate(b.x, b.y)
+                                .post_concat(transform);
+                                resvg::render(&tree, local, &mut pixmap.as_mut());
+                            }
+                        }
+                        continue;
+                    }
+                    PositionedLayoutItem::GlyphRun(run) => run,
                 };
                 let font = run.run().font();
                 let Ok(font_ref) = FontRef::from_index(font.data.as_ref(), font.index) else {
@@ -353,25 +461,6 @@ fn paint_layout(
             }
         }
         if let Some(path) = path.finish() {
-            let bounds = shape.bounds;
-            let center = bounds.center();
-            // A wrapped paragraph preserves actual glyph sizes, unlike the former stretched text.
-            let (sx, sy) = if fit {
-                (
-                    bounds.width() as f32 / width,
-                    bounds.height() as f32 / height,
-                )
-            } else {
-                (1., 1.)
-            };
-            let transform = Transform::from_scale(sx, sy)
-                .post_translate(bounds.x0 as f32, bounds.y0 as f32)
-                .post_concat(Transform::from_rotate_at(
-                    shape.angle.to_degrees() as f32,
-                    center.x as f32,
-                    center.y as f32,
-                ))
-                .post_scale(density, density);
             pixmap.fill_path(&path, paint, FillRule::Winding, transform, mask);
         }
     });
@@ -480,5 +569,57 @@ Text";
         scene.set_shape_angle(shape.id, std::f64::consts::FRAC_PI_2);
         let rotated = render_scene(&scene, None, None, 250, 140, 1., color).unwrap();
         assert_ne!(rotated.data(), image.data());
+    }
+
+    /// Check Parley's positioned inline boxes, measured baselines and real rendered math pixels.
+    #[test]
+    fn latex_inline_layout_and_display_rasterization() {
+        let source = r"NAND output: $Y=\overline{A\cdot B}$ when powered by $V_{DD}$.";
+        let format = TextFormat::default();
+        let (width, height) = measure_styled_text(source, None, format);
+        LAYOUT.with(|ctx| {
+            let mut ctx = ctx.borrow_mut();
+            let cached = ctx.reflow_format(source, None, format);
+            assert_eq!(cached.equations.len(), 2);
+            assert_eq!(cached.layout.lines().count(), 1);
+            let line = cached.layout.lines().next().unwrap();
+            let baseline = line.metrics().baseline;
+            let boxes: Vec<_> = line
+                .items()
+                .filter_map(|item| match item {
+                    PositionedLayoutItem::InlineBox(b) => Some(b),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(boxes.len(), 2);
+            for b in boxes {
+                assert!((b.y + b.baseline.unwrap() - baseline).abs() < 0.02);
+            }
+        });
+        let (_, narrow_height) = measure_styled_text(source, Some(width * 0.4), format);
+        assert!(narrow_height > height);
+        let math = r"$$\frac{a}{b}+\sqrt{x}$$";
+        let (mw, mh) = measure_styled_text(math, None, format);
+        assert!(mh > f64::from(format.size));
+        let mut scene = Scene::default();
+        let shape = scene
+            .add_text(math.into(), Rect::new(10., 10., 10. + mw, 10. + mh))
+            .unwrap();
+        let raster = render_scene(&scene, None, None, 320, 200, 1., [25, 90, 200, 255]).unwrap();
+        let ink = raster
+            .pixels()
+            .iter()
+            .filter(|p| p.alpha() > 100 && p.blue() > p.red())
+            .count();
+        assert!(
+            ink > 20,
+            "formula-only text must paint colored vector ink, not just an empty box"
+        );
+        assert_eq!(scene.text(shape.id), Some(math));
+        let (required, _) = measure_styled_text(math, Some(16.), format);
+        assert!(
+            required >= mw - 0.1,
+            "an oversized equation must retain its width"
+        );
     }
 }
