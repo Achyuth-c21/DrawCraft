@@ -1,5 +1,7 @@
 //! Native DrawCraft files: versioned Serde JSON, validated loading and atomic saving.
 use drawcraft_scene::Scene;
+// The reusable-object catalog has its own versioned envelope.
+pub mod library;
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File, OpenOptions},
@@ -53,6 +55,18 @@ pub fn save(path: &Path, scene: &Scene) -> Result<(), String> {
     if path.extension().is_none_or(|e| e != "drawcraft") {
         return Err("Choose a filename ending in .drawcraft".into());
     }
+    write_atomic(
+        path,
+        &SavedDocument {
+            format: FORMAT,
+            version: VERSION,
+            scene,
+        },
+    )
+}
+
+/// Share atomic replacement and size validation between document and Library files.
+fn write_atomic(path: &Path, value: &impl Serialize) -> Result<(), String> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -68,15 +82,7 @@ pub fn save(path: &Path, scene: &Scene) -> Result<(), String> {
     };
     let result = (|| {
         let mut writer = BufWriter::new(file);
-        serde_json::to_writer(
-            &mut writer,
-            &SavedDocument {
-                format: FORMAT,
-                version: VERSION,
-                scene,
-            },
-        )
-        .map_err(|e| e.to_string())?;
+        serde_json::to_writer(&mut writer, value).map_err(|e| e.to_string())?;
         writer.flush().map_err(|e| e.to_string())?;
         if writer
             .get_ref()

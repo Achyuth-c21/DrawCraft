@@ -59,6 +59,45 @@ pub(super) struct ShapeCanvas {
 }
 
 impl ShapeCanvas {
+    /// Use the same world-space hit testing as selection to distinguish blank canvas.
+    pub(super) fn empty_at(&self, screen: Rect, pos: Pos2) -> bool {
+        let point = self.view(screen).unproject(pos);
+        self.engine.scene().shape_at(point).is_none()
+            && self
+                .engine
+                .multi_selection_box()
+                .is_none_or(|r| !r.contains(point))
+    }
+
+    /// A saved Library fragment comes from the committed selected objects, not UI pixels.
+    pub(super) fn library_selection(
+        &self,
+        screen: Rect,
+        pos: Pos2,
+    ) -> Result<drawcraft_scene::Scene, String> {
+        if self.text_editor.is_some() || self.table_editor.is_some() {
+            return Err("Finish editing before adding to the Library".into());
+        }
+        if !self
+            .engine
+            .library_selection_contains(self.view(screen).unproject(pos))
+        {
+            return Err("Right-click a selected object".into());
+        }
+        self.engine.selected_fragment()
+    }
+
+    /// Insert a fresh editable instance at the visible canvas center, through the shared engine.
+    pub(super) fn insert_library(
+        &mut self,
+        scene: &drawcraft_scene::Scene,
+        screen: Rect,
+    ) -> Result<(), String> {
+        self.document_snapshot();
+        self.engine
+            .insert_fragment(scene, self.view(screen).unproject(screen.center()))
+    }
+
     /// Project the same collective selection box used by both movement and painting.
     pub(super) fn grouping_selection(&self, screen: Rect) -> Option<(Rect, bool)> {
         if self.text_editor.is_some()

@@ -17,6 +17,8 @@ pub mod style;
 mod validation;
 // Group membership is document data, independent of temporary selection.
 mod grouping;
+// Library copies retain all editable scene payloads and remap scene-local IDs.
+mod library;
 pub use image::ImageAsset;
 use pen::PenStroke;
 use segment::Segment;

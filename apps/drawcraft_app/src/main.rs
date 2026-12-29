@@ -35,6 +35,8 @@ mod color_picker;
 mod properties;
 // Contextual Group/Ungroup control uses the approved compact toolbar design.
 mod grouping;
+// The Library UI follows the approved Toolbar panel and owns only local catalog state.
+mod library_panel;
 // Reuse the approved shape picker without changing toolbar dimensions.
 mod shape_picker;
 use icons::paint_icon;
@@ -94,6 +96,7 @@ enum Icon {
     Redo,
     Group,
     Ungroup,
+    Trash,
 }
 
 // Display order and shortcut hints; tool behavior will be supplied by the engine later.
@@ -184,6 +187,7 @@ struct DrawCraft {
     // Drawing state lives in the shared engine; the adapter handles desktop presentation.
     shape_canvas: shape_canvas::ShapeCanvas,
     properties: properties::PropertiesPanel,
+    library: library_panel::LibraryPanel,
     #[cfg(target_os = "linux")]
     native_pinch: Option<linux_pinch::LinuxPinch>,
     // Preview the two visual settings directly in the blank canvas.
@@ -208,6 +212,7 @@ impl Default for DrawCraft {
             // Initialize the same shared engine and raster cache under the generalized name.
             shape_canvas: shape_canvas::ShapeCanvas::default(),
             properties: properties::PropertiesPanel::default(),
+            library: library_panel::LibraryPanel::default(),
             #[cfg(target_os = "linux")]
             native_pinch: None,
             dark: false,
@@ -473,6 +478,7 @@ impl eframe::App for DrawCraft {
                 && !self.file_menu_open
                 && self.confirm_file_action.is_none()
                 && !self.properties.picker_open()
+                && !self.library.editing(ui.ctx())
             {
                 self.shape_canvas.history_shortcuts(ui);
             }
@@ -517,6 +523,26 @@ impl eframe::App for DrawCraft {
             .then(|| self.shape_canvas.grouping_selection(screen))
             .flatten()
             .map(|(anchor, _)| grouping::bounds(title_rect, screen, anchor));
+        // Share the exact Library/context-menu bounds with canvas gesture routing.
+        let library_rect = self
+            .library
+            .open
+            .then(|| self.library.bounds(screen, utility_rect));
+        self.library.interact_context(
+            ui,
+            screen,
+            &[
+                title_rect,
+                tools_rect,
+                utility_rect,
+                bottom_controls,
+                props_rect.unwrap_or(Rect::NOTHING),
+                group_rect.unwrap_or(Rect::NOTHING),
+                library_rect.unwrap_or(Rect::NOTHING),
+            ],
+            self.active == Icon::Select,
+            &self.shape_canvas,
+        );
         let occupied = [
             title_rect,
             tools_rect,
@@ -526,14 +552,27 @@ impl eframe::App for DrawCraft {
             popup.unwrap_or(Rect::NOTHING),
             props_rect.unwrap_or(Rect::NOTHING),
             group_rect.unwrap_or(Rect::NOTHING),
+            library_rect.unwrap_or(Rect::NOTHING),
+            self.library.context_bounds().unwrap_or(Rect::NOTHING),
         ];
+        // A blank canvas click dismisses Library in the same frame as ordinary deselection.
+        if !self.file_menu_open
+            && !self.properties.picker_open()
+            && !self.files.busy()
+            && self.file_notice.is_none()
+            && self.confirm_file_action.is_none()
+        {
+            self.library
+                .dismiss_on_empty_canvas(ui, screen, &occupied, &self.shape_canvas);
+        }
         // Native Wayland pinch is delivered even though winit does not emit Linux PinchGesture.
         #[cfg(target_os = "linux")]
         if let Some(pinch) = &self.native_pinch {
             self.shape_canvas.add_native_pinch(pinch.factor());
         }
         // Navigation owns its gesture before editing tools receive pointer events.
-        let blocked = self.files.busy()
+        let blocked = self.library.naming()
+            || self.files.busy()
             || self.file_menu_open
             || self.file_notice.is_some()
             || self.confirm_file_action.is_some();
@@ -657,6 +696,15 @@ impl eframe::App for DrawCraft {
         self.paint_tools_panel(ui, tools_rect, colors, button_width, scale);
         self.paint_utility_panel(ui, utility_rect, colors, button_width, scale);
         self.paint_bottom_panels(ui, screen, colors);
+        // Paint the approved Library on top of the canvas and dispatch insertion through the engine.
+        if let Some(fragment) = self.library.paint(ui, screen, utility_rect, colors) {
+            if let Err(message) = self.shape_canvas.insert_library(&fragment, screen) {
+                self.file_notice = Some(message);
+            } else {
+                self.active = Icon::Select;
+            }
+            ui.ctx().request_repaint();
+        }
         // Unsaved-change confirmation is inside DrawCraft, never hidden behind the desktop window.
         if let Some(action) = self.confirm_file_action {
             let mut choice = None;
@@ -893,7 +941,7 @@ impl DrawCraft {
         panel(&p, utility_rect, colors, scale);
         for (i, (icon, name, active)) in [
             (Icon::Grid, "Grid", self.grid),
-            (Icon::Library, "Library", false),
+            (Icon::Library, "Library", self.library.open),
             (
                 if self.dark { Icon::Sun } else { Icon::Moon },
                 "Dark mode",
@@ -911,6 +959,7 @@ impl DrawCraft {
             if button(ui, rect, icon, "", name, (active, true), colors) {
                 match icon {
                     Icon::Grid => self.grid = !self.grid,
+                    Icon::Library => self.library.open = !self.library.open,
                     Icon::Sun | Icon::Moon => self.dark = !self.dark,
                     _ => {}
                 }

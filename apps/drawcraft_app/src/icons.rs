@@ -127,6 +127,11 @@ fn coverage(icon: Icon, scale: usize) -> &'static [u8] {
             include_bytes!("../../../assets/icons/mask/laser@1x.alpha"),
             include_bytes!("../../../assets/icons/mask/laser@2x.alpha"),
         ),
+        // Approved Library Trash option B: rounded bin and balanced lid.
+        Icon::Trash => (
+            include_bytes!("../../../assets/icons/mask/trash@1x.alpha"),
+            include_bytes!("../../../assets/icons/mask/trash@2x.alpha"),
+        ),
         // Approved source node 50: Library icon.
         Icon::Library => (
             include_bytes!("../../../assets/icons/mask/library@1x.alpha"),

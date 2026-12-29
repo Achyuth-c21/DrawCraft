@@ -1,0 +1,732 @@
+//! Approved Toolbar Library panel (frame 1346) and contextual Add to Library (3907).
+use super::{Palette, panel, shape_canvas::ShapeCanvas, title_label};
+use drawcraft_scene::Scene;
+use drawcraft_storage::library::{self, LibraryItem};
+use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
+use std::{collections::HashMap, path::PathBuf};
+
+/// Local catalog, search, transient naming dialog, and visible thumbnail cache.
+pub(super) struct LibraryPanel {
+    pub open: bool,
+    path: Result<PathBuf, String>,
+    items: Vec<LibraryItem>,
+    load_failed: bool,
+    notice: Option<String>,
+    search: String,
+    context: Option<(Rect, Scene)>,
+    pending: Option<Scene>,
+    name: String,
+    thumbnails: HashMap<(usize, Color32), Option<egui::TextureHandle>>,
+}
+
+impl Default for LibraryPanel {
+    fn default() -> Self {
+        let path = library::default_path();
+        let loaded = path
+            .as_ref()
+            .map_err(Clone::clone)
+            .and_then(|p| library::load(p));
+        let (items, notice, load_failed) = match loaded {
+            Ok(items) => (items, None, false),
+            Err(e) => (Vec::new(), Some(e), true),
+        };
+        Self {
+            open: false,
+            path,
+            items,
+            load_failed,
+            notice,
+            search: String::new(),
+            context: None,
+            pending: None,
+            name: String::new(),
+            thumbnails: HashMap::new(),
+        }
+    }
+}
+
+// Keep one set of measured dimensions for the shared painting and hit-testing bounds.
+const WIDTH: f32 = 420.;
+const HEADER: f32 = 105.6;
+const CARD_HEIGHT: f32 = 132.;
+const GAP: f32 = 6.;
+const PAD: f32 = 7.2;
+const EMPTY_HEIGHT: f32 = 70.;
+
+impl LibraryPanel {
+    /// Size the panel to the visible rows, not the screen bottom. Only overflow scrolls.
+    pub fn bounds(&self, screen: Rect, utility: Rect) -> Rect {
+        let right = screen.right() - 24.;
+        let top = utility.bottom() + 12.;
+        let query = self.search.to_lowercase();
+        let count = self
+            .items
+            .iter()
+            .filter(|item| item.name.to_lowercase().contains(&query))
+            .count();
+        let rows = count.div_ceil(3);
+        let content = if rows == 0 {
+            EMPTY_HEIGHT
+        } else {
+            rows as f32 * CARD_HEIGHT + (rows - 1) as f32 * GAP
+        };
+        let notice = if self.notice.is_some() { 38. } else { 0. };
+        let height =
+            (HEADER + content + notice + PAD).min((screen.bottom() - 24. - top).max(HEADER + PAD));
+        Rect::from_min_size(
+            Pos2::new(right - WIDTH.min(screen.width() - 48.), top),
+            Vec2::new(WIDTH.min(screen.width() - 48.), height),
+        )
+    }
+
+    /// Keep naming/search keystrokes out of document shortcuts.
+    pub fn editing(&self, ctx: &egui::Context) -> bool {
+        self.pending.is_some() || (self.open && ctx.egui_wants_keyboard_input())
+    }
+    pub fn naming(&self) -> bool {
+        self.pending.is_some()
+    }
+    pub fn context_bounds(&self) -> Option<Rect> {
+        self.context.as_ref().map(|(r, _)| *r)
+    }
+
+    /// A single empty-canvas press closes the panel without consuming the canvas gesture.
+    /// Use the same occupied rectangles as all drawing tools, including the Library itself.
+    pub fn dismiss_on_empty_canvas(
+        &mut self,
+        ui: &egui::Ui,
+        screen: Rect,
+        occupied: &[Rect],
+        canvas: &ShapeCanvas,
+    ) {
+        if self.open
+            && !self.naming()
+            && ui.input(|i| {
+                i.pointer.primary_pressed()
+                    && i.pointer.interact_pos().is_some_and(|p| {
+                        screen.contains(p)
+                            && !occupied.iter().any(|r| r.contains(p))
+                            && canvas.empty_at(screen, p)
+                    })
+            })
+        {
+            self.open = false;
+        }
+    }
+
+    /// Right-click on a selected object/set opens the approved contextual action.
+    pub fn interact_context(
+        &mut self,
+        ui: &egui::Ui,
+        screen: Rect,
+        occupied: &[Rect],
+        enabled: bool,
+        canvas: &ShapeCanvas,
+    ) {
+        if self.pending.is_some() || !enabled {
+            self.context = None;
+            return;
+        }
+        let (right, primary, escape, pos) = ui.input(|i| {
+            (
+                i.pointer.secondary_clicked(),
+                i.pointer.primary_pressed(),
+                i.key_pressed(egui::Key::Escape),
+                i.pointer.interact_pos(),
+            )
+        });
+        if escape
+            || primary && pos.is_some_and(|p| self.context_bounds().is_some_and(|r| !r.contains(p)))
+        {
+            self.context = None;
+        }
+        if right
+            && let Some(pos) = pos
+            && screen.contains(pos)
+            && !occupied.iter().any(|r| r.contains(pos))
+        {
+            self.context = canvas.library_selection(screen, pos).ok().map(|scene| {
+                let size = Vec2::new(190., 48.);
+                let at = Pos2::new(
+                    pos.x.min(screen.right() - size.x),
+                    pos.y.min(screen.bottom() - size.y),
+                );
+                (Rect::from_min_size(at, size), scene)
+            });
+        }
+    }
+
+    /// Only replace memory after atomic save succeeds; failed load never overwrites a catalog.
+    fn store(&mut self, items: Vec<LibraryItem>) {
+        if self.load_failed {
+            self.notice = Some("Library could not be loaded; existing file was preserved".into());
+            return;
+        }
+        match self
+            .path
+            .as_ref()
+            .map_err(Clone::clone)
+            .and_then(|p| library::save(p, &items))
+        {
+            Ok(()) => {
+                self.items = items;
+                self.thumbnails.clear();
+                self.notice = None;
+            }
+            Err(e) => self.notice = Some(e),
+        }
+    }
+
+    /// Paint the persistent grid and return an independent insert request, not a document mutation.
+    pub fn paint(
+        &mut self,
+        ui: &mut egui::Ui,
+        screen: Rect,
+        utility: Rect,
+        colors: Palette,
+    ) -> Option<Scene> {
+        let ctx = ui.ctx().clone();
+        let mut insert = None;
+        let mut delete = None;
+        if self.open {
+            let r = self.bounds(screen, utility);
+            egui::Area::new(egui::Id::unique("drawcraft-library"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(r.min)
+                .movable(false)
+                .fade_in(false)
+                .show(&ctx, |ui| {
+                    let (r, _) = ui.allocate_exact_size(r.size(), Sense::hover());
+                    panel(ui.painter(), r, colors, 1.);
+                    let title_font =
+                        FontId::new(16., egui::FontFamily::Name("Inter SemiBold".into()));
+                    ui.painter().text(
+                        r.min + Vec2::new(14.4, 20.4),
+                        Align2::LEFT_CENTER,
+                        "Library",
+                        title_font,
+                        colors.text,
+                    );
+                    ui.painter().text(
+                        Pos2::new(r.right() - 14., r.top() + 20.4),
+                        Align2::RIGHT_CENTER,
+                        format!("{} items", self.items.len()),
+                        FontId::proportional(12.),
+                        colors.secondary,
+                    );
+                    let search = Rect::from_min_size(
+                        r.min + Vec2::new(7.2, 40.8),
+                        Vec2::new(r.width() - 14.4, 43.2),
+                    );
+                    ui.painter().rect(
+                        search,
+                        8.,
+                        colors.panel,
+                        Stroke::new(1., colors.border),
+                        StrokeKind::Inside,
+                    );
+                    let c = search.left_center() + Vec2::new(22., -2.);
+                    ui.painter()
+                        .circle_stroke(c, 6., Stroke::new(1.5, colors.secondary));
+                    ui.painter().line_segment(
+                        [c + Vec2::new(4., 4.), c + Vec2::new(10., 10.)],
+                        Stroke::new(1.5, colors.secondary),
+                    );
+                    ui.visuals_mut().override_text_color = Some(colors.text);
+                    // The text editor owns the full search height. A Center alignment
+                    // now centers both the placeholder and typed text vertically.
+                    let input = Rect::from_min_max(
+                        search.min + Vec2::new(43., 0.),
+                        search.max - Vec2::new(7., 0.),
+                    );
+                    ui.put(
+                        input,
+                        egui::TextEdit::singleline(&mut self.search)
+                            .hint_text("Search library…")
+                            .frame(egui::Frame::NONE)
+                            .min_size(input.size())
+                            .margin(egui::Margin::ZERO)
+                            .align(Align2::LEFT_CENTER)
+                            .font(FontId::proportional(14.)),
+                    );
+                    ui.painter().line_segment(
+                        [
+                            r.min + Vec2::new(7.2, 95.),
+                            Pos2::new(r.right() - 7.2, r.top() + 95.),
+                        ],
+                        Stroke::new(1., colors.border),
+                    );
+                    let rows = Rect::from_min_max(
+                        r.min + Vec2::new(PAD, HEADER),
+                        r.max - Vec2::splat(PAD),
+                    );
+                    let query = self.search.to_lowercase();
+                    let filtered: Vec<_> = self
+                        .items
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, item)| item.name.to_lowercase().contains(&query))
+                        .map(|(i, _)| i)
+                        .collect();
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(rows), |ui| {
+                        ui.set_clip_rect(ui.clip_rect().intersect(rows));
+                        ui.spacing_mut().item_spacing = Vec2::splat(GAP);
+                        // Reserve the full hover width so animation never changes card spacing.
+                        // The default floating scrollbar fades and inherits white strokes, so
+                        // explicitly keep it opaque and use the DrawCraft theme's own colors.
+                        ui.spacing_mut().scroll = egui::style::ScrollStyle {
+                            floating: true,
+                            floating_width: 6.,
+                            floating_allocated_width: 13.,
+                            bar_width: 9.,
+                            bar_inner_margin: 4.,
+                            foreground_color: true,
+                            dormant_handle_opacity: 1.,
+                            active_handle_opacity: 1.,
+                            interact_handle_opacity: 1.,
+                            dormant_background_opacity: 1.,
+                            active_background_opacity: 1.,
+                            interact_background_opacity: 1.,
+                            ..egui::style::ScrollStyle::solid()
+                        };
+                        let visuals = ui.visuals_mut();
+                        visuals.extreme_bg_color = colors.button;
+                        visuals.widgets.inactive.fg_stroke.color = colors.text;
+                        // Hover and drag make the thumb more prominent in either theme.
+                        let highlighted = if colors.canvas == Color32::WHITE {
+                            Color32::BLACK
+                        } else {
+                            Color32::WHITE
+                        };
+                        visuals.widgets.hovered.fg_stroke.color = highlighted;
+                        visuals.widgets.active.fg_stroke.color = highlighted;
+                        if let Some(notice) = &self.notice {
+                            ui.colored_label(colors.text, notice);
+                        }
+                        if filtered.is_empty() {
+                            // The empty state names its condition without adding usage instructions.
+                            ui.painter().text(
+                                rows.center(),
+                                Align2::CENTER_CENTER,
+                                if self.items.is_empty() {
+                                    "Empty library"
+                                } else {
+                                    "No matching items"
+                                },
+                                FontId::proportional(14.),
+                                colors.secondary,
+                            );
+                            return;
+                        }
+                        egui::ScrollArea::vertical()
+                            .max_height(rows.height())
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                let w = (ui.available_width() - 12.) / 3.;
+                                for chunk in filtered.chunks(3) {
+                                    ui.horizontal(|ui| {
+                                        for &i in chunk {
+                                            let item = &self.items[i];
+                                            let (card, response) = ui.allocate_exact_size(
+                                                Vec2::new(w, CARD_HEIGHT),
+                                                Sense::click(),
+                                            );
+                                            let hovered = response.hovered()
+                                                || ui.rect_contains_pointer(card);
+                                            ui.painter().rect(
+                                                card,
+                                                8.,
+                                                if hovered {
+                                                    colors.active
+                                                } else {
+                                                    colors.button
+                                                },
+                                                Stroke::NONE,
+                                                StrokeKind::Inside,
+                                            );
+                                            let preview = Rect::from_min_size(
+                                                card.min + Vec2::splat(7.2),
+                                                Vec2::new(w - 14.4, CARD_HEIGHT - 30.),
+                                            );
+                                            ui.painter().rect_filled(preview, 6., colors.panel);
+                                            if ui.is_rect_visible(card) {
+                                                let texture = self
+                                                    .thumbnails
+                                                    .entry((i, colors.text))
+                                                    .or_insert_with(|| {
+                                                        thumbnail(&ctx, &item.scene, colors.text, i)
+                                                    });
+                                                if let Some(tex) = texture {
+                                                    ui.painter().image(
+                                                        tex.id(),
+                                                        Rect::from_center_size(
+                                                            preview.center(),
+                                                            tex.resolution_vec2()
+                                                                * (preview.width()
+                                                                    / tex.resolution_vec2().x)
+                                                                    .min(
+                                                                        preview.height()
+                                                                            / tex
+                                                                                .resolution_vec2()
+                                                                                .y,
+                                                                    ),
+                                                        ),
+                                                        Rect::from_min_max(
+                                                            Pos2::ZERO,
+                                                            Pos2::new(1., 1.),
+                                                        ),
+                                                        Color32::WHITE,
+                                                    );
+                                                }
+                                            }
+                                            let trash = Rect::from_min_size(
+                                                card.right_bottom() - Vec2::new(25., 25.),
+                                                Vec2::splat(23.),
+                                            );
+                                            let label_width =
+                                                card.width() - if hovered { 29. } else { 8. };
+                                            title_label(
+                                                ui.painter(),
+                                                Pos2::new(
+                                                    card.left() + 4. + label_width / 2.,
+                                                    card.bottom() - 13.,
+                                                ),
+                                                &item.name,
+                                                FontId::proportional(12.5),
+                                                colors.text,
+                                                label_width,
+                                            );
+                                            if hovered {
+                                                // Only the icon appears on hover; no extra border around it.
+                                                let del = ui.interact(
+                                                    trash,
+                                                    ui.scope_id().with(("delete-library", i)),
+                                                    Sense::click(),
+                                                );
+                                                // Use the approved refined trash lid, handle and slot geometry;
+                                                // the old rectangle and line did not read as a trash can.
+                                                super::paint_icon(
+                                                    ui.painter(),
+                                                    trash.center(),
+                                                    super::Icon::Trash,
+                                                    1.,
+                                                    colors.text,
+                                                );
+                                                if del.clicked() {
+                                                    delete = Some(i);
+                                                }
+                                            }
+                                            if response.clicked()
+                                                && !ui.rect_contains_pointer(trash)
+                                            {
+                                                insert = Some(item.scene.clone());
+                                            }
+                                            response.on_hover_text(&item.name);
+                                        }
+                                    });
+                                }
+                            });
+                    });
+                });
+        }
+        if let Some(i) = delete {
+            let mut next = self.items.clone();
+            next.remove(i);
+            self.store(next);
+        }
+        if let Some((r, scene)) = &self.context {
+            let mut add = false;
+            egui::Area::new(egui::Id::unique("library-context"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(r.min)
+                .movable(false)
+                .fade_in(false)
+                .show(&ctx, |ui| {
+                    let (r, _) = ui.allocate_exact_size(r.size(), Sense::hover());
+                    panel(ui.painter(), r, colors, 1.);
+                    let row = r.shrink(6.);
+                    let response =
+                        ui.interact(row, ui.scope_id().with("add-to-library"), Sense::click());
+                    ui.painter().rect_filled(
+                        row,
+                        8.,
+                        if response.hovered() {
+                            colors.active
+                        } else {
+                            colors.button
+                        },
+                    );
+                    ui.painter().text(
+                        row.left_center() + Vec2::new(10., 0.),
+                        Align2::LEFT_CENTER,
+                        "Add to Library",
+                        FontId::proportional(14.),
+                        colors.text,
+                    );
+                    add = response.clicked();
+                });
+            if add {
+                self.pending = Some(scene.clone());
+                self.name.clear();
+                self.context = None;
+            }
+        }
+        if self.pending.is_some() {
+            let mut save = false;
+            let mut cancel = false;
+            egui::Window::new("Add to Library")
+                .collapsible(false)
+                .resizable(false)
+                .frame(
+                    egui::Frame::NONE
+                        .inner_margin(12.)
+                        .fill(colors.panel)
+                        .stroke(Stroke::new(1., colors.border))
+                        .corner_radius(12.),
+                )
+                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(&ctx, |ui| {
+                    ui.visuals_mut().override_text_color = Some(colors.text);
+                    ui.visuals_mut().widgets.inactive.bg_fill = colors.button;
+                    ui.visuals_mut().widgets.hovered.bg_fill = colors.active;
+                    ui.visuals_mut().widgets.active.bg_fill = colors.active;
+                    ui.label("Name");
+                    let edit =
+                        ui.add(egui::TextEdit::singleline(&mut self.name).hint_text("Item name"));
+                    if self.name.is_empty() {
+                        edit.request_focus();
+                    }
+                    save = ui
+                        .add_enabled(!self.name.trim().is_empty(), egui::Button::new("Save"))
+                        .clicked()
+                        || (edit.lost_focus()
+                            && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                            && !self.name.trim().is_empty());
+                    cancel = ui.button("Cancel").clicked()
+                        || ui.input(|i| i.key_pressed(egui::Key::Escape));
+                });
+            if save && let Some(scene) = self.pending.take() {
+                let mut next = self.items.clone();
+                next.push(LibraryItem {
+                    name: self.name.trim().into(),
+                    scene,
+                });
+                self.store(next);
+                self.open = true;
+            } else if cancel {
+                self.pending = None;
+            }
+        }
+        insert
+    }
+}
+
+/// Render thumbnails from the *same* scene renderer, rather than storing a fake icon or bitmap as the item.
+fn thumbnail(
+    ctx: &egui::Context,
+    scene: &Scene,
+    color: Color32,
+    index: usize,
+) -> Option<egui::TextureHandle> {
+    let b = scene
+        .shapes()
+        .iter()
+        .map(|s| s.bounds)
+        .reduce(|a, b| a.union(b))?;
+    let scale = (156. / b.width().max(1.))
+        .min(126. / b.height().max(1.))
+        .min(8.) as f32;
+    let center = b.center();
+    let origin = drawcraft_scene::Point::new(
+        center.x - 96. / f64::from(scale),
+        center.y - 80. / f64::from(scale),
+    );
+    let pix = drawcraft_render::render_scene_view(
+        scene,
+        None,
+        None,
+        drawcraft_render::RenderViewport {
+            width: 192,
+            height: 160,
+            pixels_per_point: scale,
+            origin,
+        },
+        color.to_srgba_unmultiplied(),
+    )?;
+    Some(ctx.load_texture(
+        format!("library-preview-{index}"),
+        egui::ColorImage::from_rgba_premultiplied([192, 160], pix.data()),
+        egui::TextureOptions::LINEAR,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use drawcraft_scene::{Rect as WorldRect, ShapeKind};
+
+    /// Real press/release on the approved grid inserts the stored scene, not a thumbnail.
+    #[test]
+    fn library_grid_inserts_saved_item_and_preserves_panel_geometry() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1000., 700.));
+        let utility = Rect::from_min_size(Pos2::new(700., 24.), Vec2::new(276., 60.));
+        let mut scene = Scene::default();
+        scene
+            .add_shape(ShapeKind::Rectangle, WorldRect::new(0., 0., 50., 50.))
+            .unwrap();
+        let mut library = LibraryPanel {
+            open: true,
+            path: Err("test does not access the real Library".into()),
+            items: vec![LibraryItem {
+                name: "Rectangle".into(),
+                scene: scene.clone(),
+            }],
+            load_failed: false,
+            notice: None,
+            search: String::new(),
+            context: None,
+            pending: None,
+            name: String::new(),
+            thumbnails: HashMap::new(),
+        };
+        let frame = |library: &mut LibraryPanel, events: Vec<egui::Event>| {
+            let mut inserted = None;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    inserted = library.paint(ui, screen, utility, Palette::new(false));
+                },
+            );
+            output.textures_delta.clear();
+            inserted
+        };
+        frame(&mut library, vec![]);
+        frame(&mut library, vec![]);
+        let panel = ctx
+            .memory(|m| m.area_rect(egui::Id::unique("drawcraft-library")))
+            .unwrap();
+        assert!((panel.width() - WIDTH).abs() < 1.);
+        assert!(screen.contains_rect(panel));
+        assert!((panel.height() - (HEADER + CARD_HEIGHT + PAD)).abs() < 1.);
+        assert!(panel.bottom() < screen.bottom() - 100.);
+        let at = panel.min + Vec2::new(40., 143.);
+        let click = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(&mut library, vec![egui::Event::PointerMoved(at)]);
+        frame(&mut library, vec![click(true)]);
+        assert_eq!(frame(&mut library, vec![click(false)]), Some(scene));
+        assert_eq!(library.items.len(), 1);
+        library.items.clear();
+        frame(&mut library, vec![]);
+        assert!(
+            (library.bounds(screen, utility).height() - (HEADER + EMPTY_HEIGHT + PAD)).abs() < 1.
+        );
+        library.items = (0..30)
+            .map(|i| LibraryItem {
+                name: format!("Item {i}"),
+                scene: Scene::default(),
+            })
+            .collect();
+        assert_eq!(
+            library.bounds(screen, utility).bottom(),
+            screen.bottom() - 24.
+        );
+        // An overflowing collection must paint the actual narrow, opaque dark thumb.
+        let paint = |library: &mut LibraryPanel, events: Vec<egui::Event>| {
+            ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    library.paint(ui, screen, utility, Palette::new(false));
+                },
+            )
+        };
+        // Headless painter tests intentionally do not upload GPU texture deltas.
+        // Let the native scrollbar appearance animation settle before checking its final width.
+        for _ in 0..30 {
+            paint(&mut library, vec![]).textures_delta.clear();
+        }
+        let mut output = paint(&mut library, vec![]);
+        output.textures_delta.clear();
+        let thumb = output
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Rect(r)
+                    if r.fill == Palette::new(false).text
+                        && (r.rect.width() - 6.).abs() < 1.
+                        && r.rect.height() > 12. =>
+                {
+                    Some(r.rect)
+                }
+                _ => None,
+            })
+            .expect("Overflow must paint a dark six-point scrollbar thumb");
+        // Move onto the thumb and verify actual animated paint, including the darker color.
+        paint(
+            &mut library,
+            vec![egui::Event::PointerMoved(thumb.center())],
+        )
+        .textures_delta
+        .clear();
+        for _ in 0..30 {
+            paint(&mut library, vec![]).textures_delta.clear();
+        }
+        let mut output = paint(&mut library, vec![]);
+        output.textures_delta.clear();
+        assert!(
+            output.shapes.iter().any(|s| match &s.shape {
+                egui::Shape::Rect(r) =>
+                    r.fill == Color32::BLACK
+                        && (r.rect.width() - 9.).abs() < 1.
+                        && r.rect.height() > 12.,
+                _ => false,
+            }),
+            "Hovered scrollbar must be wider and black"
+        );
+        let canvas = ShapeCanvas::default();
+        let occupied = [library.bounds(screen, utility), utility];
+        let dismiss = |library: &mut LibraryPanel, pos: Pos2| {
+            let _out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events: vec![
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed: false,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed: true,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ui| library.dismiss_on_empty_canvas(ui, screen, &occupied, &canvas),
+            );
+        };
+        dismiss(&mut library, occupied[0].center());
+        assert!(library.open, "Library clicks must stay open");
+        dismiss(&mut library, Pos2::new(100., 400.));
+        assert!(
+            !library.open,
+            "Single blank canvas click must close Library"
+        );
+    }
+}

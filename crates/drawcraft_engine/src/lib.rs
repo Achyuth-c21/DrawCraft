@@ -21,6 +21,8 @@ mod eraser;
 mod history;
 // The selection drag enum shares the existing movement path; it is not a second interaction system.
 mod multi_selection;
+// Library insertion is one shared undoable engine operation.
+mod library;
 use drawcraft_scene::table::{Divider, MeasureText};
 use multi_selection::SelectionDrag;
 use table_edit::{TableDrag, TableDragKind};
