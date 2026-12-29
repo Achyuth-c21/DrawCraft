@@ -21,26 +21,37 @@ The later refinements were backed up and removed from branch 18 at the user's re
 
 The following three original performance reports were collected on the later branch 18 preview. They remain unverified on the restored checkpoint; re-test them before applying their proposed fixes.
 
-## Proposed fix plan (not started)
+## Branch 19 — Multi-selection
 
-Keep the approved color-picker work on branch 18. After the picker-only branch 18 commit, use one follow-up branch, `fix/19-canvas-responsiveness`, for all responsiveness, drawing-preview, and canvas navigation issues. Use separate logical commits only after user verification; retest all related issues after each fix rather than duplicating work. Do not switch backward to older feature branches or redesign the UI. Document which original feature each fix affects. Before making changes, reproduce all three issues in the same native preview and measure CPU frame time, texture uploads and input-to-visible-response time on Fedora. Use the same empty, small mixed-object and larger drawing fixtures before and after. Target responsive interaction at the display refresh rate; for 60 Hz, aim for a frame budget of about 16.7 ms, not an unverified FPS promise.
+- [ ] **Multi-selection performance** — The user confirmed marquee selection and collective movement work in the rebuilt `feat/19-multi-selection` preview, but reported performance issues. Exact interaction and latency are not yet isolated. Reproduce and measure marquee drawing, selection completion and mixed-object dragging before identifying the root cause. Expected: responsive selection and collective movement without changing selection behavior. Deferred until feature implementation is complete.
 
-1. **Live geometry preview lag — drawing tools (original branches 02/03)** — branch 19.
+## Development workflow (decided 2026-12-29)
+
+- Finish implementing the planned application features on their own numbered feature branches. Test whether each feature behaves correctly and fix functional blockers on that feature's branch before moving on.
+- Record performance/responsiveness issues, such as slow dragging, drawing, selection, property changes or panning, in this file with the affected feature/branch and reproduction steps. Do not interrupt feature delivery to optimize them.
+- Once the application features are complete, return to the performance backlog one issue at a time, with the corresponding original feature branch as the reference. Decide the actual fix branch from the complete application baseline so later features are not lost. Measure before and after, preserve explanatory comments, and confirm each fix with the user.
+- Branch 19's earlier proposed responsiveness work was canceled and the empty branch deleted. No performance branch currently exists; the original picker-only branch 18 remains committed. The previous 19 numbering below is a historical proposal, not an active branch or permission to start.
+
+## Future performance fix plan (deferred until feature implementation is complete)
+
+Keep the approved color-picker work on branch 18. After feature implementation is complete, decide the follow-up branches by affected feature, using the latest complete application baseline. Use separate logical commits only after user verification; retest all related issues after each fix rather than duplicating work. Do not switch backward to older feature branches or redesign the UI. Document which original feature each fix affects. Before making changes, reproduce all three issues in the same native preview and measure CPU frame time, texture uploads and input-to-visible-response time on Fedora. Use the same empty, small mixed-object and larger drawing fixtures before and after. Target responsive interaction at the display refresh rate; for 60 Hz, aim for a frame budget of about 16.7 ms, not an unverified FPS promise.
+
+1. **Live geometry preview lag — drawing tools (original branches 02/03)** — defer to post-implementation performance pass.
    - Reproduce each of line, arrow, triangle, rectangle and circle with press/move/release events. Verify the outline appears while the mouse is held.
    - Inspect `apps/drawcraft_app/src/shape_canvas.rs` (`interact`, `paint`) and `interaction_overlay.rs`. Separate the time spent preparing stationary content from the draft geometry and request repaint on movement.
    - Reuse the existing live vector renderer for simple drafts; avoid full-canvas rasterization on the first/each draft frame. Keep expensive existing text/table/image content cached only as needed.
    - Verify all five drafts track the pointer, no persistent objects are created until release, Escape cancels, and final positions/styles match the preview. Measure first-motion and held-drag frame times.
 
-2. **Hand-tool panning lag — viewport (original branch 14)** — branch 19.
+2. **Hand-tool panning lag — viewport (original branch 14)** — defer to post-implementation performance pass.
    - Reproduce Hand drag and compare two-finger pan at the same zoom, object count and viewport. Record slow frames and texture uploads when moving inside and beyond the cached region.
    - Inspect `shape_canvas.rs` (`interact_navigation`, `paint`), `canvas_view.rs` (camera and raster region) and `interaction_overlay.rs` (navigation renderer). Check whether each pointer sample rebuilds raster regions, stationary layers or local textures.
    - Keep simple objects as live vectors during camera movement and reuse bounded expensive object textures; move the viewport transform rather than rerasterizing unchanged content. Preserve its grid phase and current zoom.
    - Verify mouse and trackpad pan, crisp vector lines, fixed screen grid spacing, unchanged document geometry, and no repeated full-canvas texture uploads during ordinary dragging. Compare measured frame times.
 
-3. **Slow first-time object selection and properties-panel opening — properties and selection (original branches 15/16)** — branch 19.
+3. **Slow first-time object selection and properties-panel opening — properties and selection (original branches 15/16)** — defer to post-implementation performance pass.
    - Reproduce line A → empty canvas → line A (warm selection), then line B and circle (object switch). Measure selection-to-visible-panel latency and surrounding layer rebuilds.
    - Inspect `interaction_overlay.rs` (`LayerKey`, `paint`, `cached_object`), `shape_canvas.rs` (selection rendering) and `main.rs` (selection and panel routing).
    - Test direct vector rendering of simple shapes/lines rather than rebuilding a raster cache around every newly selected object. Keep per-object cached content for images, text and tables where beneficial. Confirm correct stacking and appearance; do not cache a full canvas for every possible selected ID.
    - Verify first and repeat selection of different objects respond similarly, click away dismisses both panels, resize handles stay screen-sized, and every property/opacity control remains live and undoable. Check that edits still render and save correctly.
 
-Run focused regressions after each change; format, test, strict Clippy and build the native executable with at most two build jobs. Review measured results and the actual preview with the user before marking the corresponding issue complete or committing. Keep explanatory comments at each changed logical block and identify file/line locations to the user before editing. Start branch 19 from the verified picker-only baseline. The earlier completed refinements are backed up; recover the appropriate focused changes after reproducing the issues, rather than blindly redoing them. The picker-only baseline passed 113 tests, strict lint and the debug build.
+Run focused regressions after each change; format, test, strict Clippy and build the native executable with at most two build jobs. Review measured results and the actual preview with the user before marking the corresponding issue complete or committing. Keep explanatory comments at each changed logical block and identify file/line locations to the user before editing. Do not start performance changes during the current feature-implementation phase. The earlier completed refinements are backed up; recover the appropriate focused changes after reproducing the issues, rather than blindly redoing them. The picker-only baseline passed 113 tests, strict lint and the debug build.

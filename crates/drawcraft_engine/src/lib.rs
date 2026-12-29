@@ -19,7 +19,10 @@ mod table_edit;
 mod eraser;
 // Store completed document actions in the shared headless engine.
 mod history;
+// The selection drag enum shares the existing movement path; it is not a second interaction system.
+mod multi_selection;
 use drawcraft_scene::table::{Divider, MeasureText};
+use multi_selection::SelectionDrag;
 use table_edit::{TableDrag, TableDragKind};
 // Keep rotation calculation separate from the existing move and resize code.
 mod rotate;
@@ -42,14 +45,6 @@ impl ShapeDrag {
     }
 }
 
-/// Movement stores the starting bounds and pointer position so a drag never accumulates drift.
-#[derive(Clone, Copy, Debug)]
-struct MoveDrag {
-    // Generalize the saved rectangle snapshot so movement also works for Triangle and Circle.
-    original: Shape,
-    anchor: Point,
-}
-
 /// Owns the scene, selection and transient drawing/editing gestures.
 #[derive(Default, Debug)]
 pub struct Engine {
@@ -63,9 +58,12 @@ pub struct Engine {
     // Count live-preview geometry updates separately so static layers can stay cached.
     live_motion_revision: u64,
     selected: Option<u64>,
+    // Multi-selection is transient; a single member uses the existing selected ID.
+    multi_selected: Vec<u64>,
     // View-dependent handle metrics affect pointer hit testing only, never scene/history data.
     selection_metrics: transform::SelectionMetrics,
-    movement: Option<MoveDrag>,
+    // Exactly one Select gesture can be active: a multi/single move or marquee.
+    movement: Option<SelectionDrag>,
     // Resize is a separate gesture so it never competes with dragging the whole object.
     resizing: Option<ResizeDrag>,
     // An independent rotation gesture cannot compete with movement or resize.
@@ -149,6 +147,8 @@ impl Engine {
         let before = self.scene.clone();
         let shape = self.scene.add_image(asset, bounds)?;
         self.history.record(before, &self.scene);
+        // Creating a new object replaces the previous selection.
+        self.clear_multi_selection();
         self.selected = Some(shape.id);
         self.revision = self.revision.wrapping_add(1);
         Some(shape)
@@ -210,6 +210,8 @@ impl Engine {
             .scene
             .add_table(drawcraft_scene::table::Table::new(rows, columns)?, bounds)?;
         self.history.record(before, &self.scene);
+        // Creating a new object replaces the previous selection.
+        self.clear_multi_selection();
         self.selected = Some(shape.id);
         self.revision = self.revision.wrapping_add(1);
         Some(shape)
@@ -279,6 +281,8 @@ impl Engine {
         let before = self.scene.clone();
         let shape = self.scene.add_text(text, bounds)?;
         self.history.record(before, &self.scene);
+        // Creating a new object replaces the previous selection.
+        self.clear_multi_selection();
         self.selected = Some(shape.id);
         self.revision = self.revision.wrapping_add(1);
         Some(shape)
@@ -292,6 +296,8 @@ impl Engine {
             return false;
         }
         self.history.record(before, &self.scene);
+        // A text edit selects the edited object, not the previous set.
+        self.clear_multi_selection();
         self.selected = self.scene.text(id).map(|_| id);
         self.revision = self.revision.wrapping_add(1);
         true
@@ -307,7 +313,8 @@ impl Engine {
         if point.is_finite() {
             // Cancel either kind of selection drag before starting a new shape.
             self.cancel_selection_drag();
-            let selection_changed = self.selected.take().is_some();
+            // A drawing gesture clears both forms of selection.
+            let selection_changed = self.selected.take().is_some() | self.clear_multi_selection();
             // Pen accumulates an entire path; other tools retain their existing single drag.
             self.cancel_shape();
             if kind == ShapeKind::Pen {
@@ -422,6 +429,28 @@ impl Engine {
         self.cancel_selection_drag();
         // Snapshot before any live geometry updates, then record only on release.
         self.history.selection_start = Some(self.scene.clone());
+        // The collective box takes priority over every individual hit area within it.
+        if self
+            .multi_selection_box()
+            .is_some_and(|bounds| bounds.contains(point))
+        {
+            let originals = self
+                .scene
+                .shapes()
+                .iter()
+                .filter(|shape| self.multi_selected.contains(&shape.id))
+                .copied()
+                .collect();
+            self.movement = Some(SelectionDrag::Move {
+                anchor: point,
+                originals,
+            });
+            return;
+        }
+        // Outside the shared box, ordinary single-object selection or marquee starts afresh.
+        if self.clear_multi_selection() {
+            self.revision = self.revision.wrapping_add(1);
+        }
         if let Some(original) = self
             .scene
             .shapes()
@@ -531,45 +560,76 @@ impl Engine {
             self.selected = selected;
             self.revision = self.revision.wrapping_add(1);
         }
-        self.movement = hit.map(|original| MoveDrag {
-            original,
-            anchor: point,
+        // A normal object hit uses the same move variant as a multi-selection;
+        // a press on empty canvas starts a marquee without creating scene content.
+        self.movement = Some(match hit {
+            Some(original) => SelectionDrag::Move {
+                anchor: point,
+                originals: vec![original],
+            },
+            None => SelectionDrag::Marquee {
+                anchor: point,
+                pointer: point,
+            },
         });
     }
 
-    /// Translate the original bounds by the drag delta, preserving width and height.
+    /// Update the sole active Select gesture; all move targets share the same anchor delta.
     pub fn update_move(&mut self, point: Point) {
-        if let Some(drag) = self.movement
-            && point.is_finite()
-            && self.scene.set_shape_bounds(
-                drag.original.id,
-                drag.original.bounds + (point - drag.anchor),
-            )
-        {
-            // Live object geometry changed; the other objects keep their cached layers.
-            self.transform_changed();
+        if !point.is_finite() {
+            return;
+        }
+        match &mut self.movement {
+            Some(SelectionDrag::Marquee { pointer, .. }) => {
+                // Only the transient outline changes; the drawing stays untouched.
+                *pointer = point;
+            }
+            Some(SelectionDrag::Move { anchor, originals }) => {
+                let delta = point - *anchor;
+                let mut changed = false;
+                for shape in originals.iter() {
+                    changed |= self.scene.set_shape_bounds(shape.id, shape.bounds + delta);
+                }
+                if changed {
+                    // Single-object rendering can reuse its surrounding layers. Multiple
+                    // objects alter several layers, so invalidate the existing scene cache.
+                    if originals.len() == 1 {
+                        self.transform_changed();
+                    } else {
+                        self.revision = self.revision.wrapping_add(1);
+                    }
+                }
+            }
+            None => {}
         }
     }
 
-    /// Release the pointer to finish the move, leaving the object selected.
+    /// Release resolves a marquee or commits a complete move through the existing undo snapshot.
     pub fn finish_move(&mut self) {
-        self.movement = None;
+        if let Some(SelectionDrag::Marquee { anchor, pointer }) = self.movement.take() {
+            self.complete_marquee(Rect::from_points(anchor, pointer));
+        }
         if let Some(before) = self.history.selection_start.take() {
             self.history.record(before, &self.scene);
         }
     }
 
-    /// Cancel an unfinished move and return the object to its original bounds.
+    /// Cancel a marquee or restore the original bounds of every moved object.
     pub fn cancel_move(&mut self) {
-        // Canceled selections never become undo entries.
         self.history.selection_start = None;
-        if let Some(drag) = self.movement.take()
-            && self
-                .scene
-                .set_shape_bounds(drag.original.id, drag.original.bounds)
-        {
-            // Live object geometry changed; the other objects keep their cached layers.
-            self.transform_changed();
+        if let Some(SelectionDrag::Move { originals, .. }) = self.movement.take() {
+            let mut changed = false;
+            for shape in &originals {
+                changed |= self.scene.set_shape_bounds(shape.id, shape.bounds);
+            }
+            if changed {
+                // Match live movement's cache policy when restoring geometry.
+                if originals.len() == 1 {
+                    self.transform_changed();
+                } else {
+                    self.revision = self.revision.wrapping_add(1);
+                }
+            }
         }
     }
 
@@ -577,7 +637,8 @@ impl Engine {
     pub fn clear_selection(&mut self) {
         // Escape cancels whichever selection gesture is active before deselecting.
         self.cancel_selection_drag();
-        if self.selected.take().is_some() {
+        // Clear the entire selection set, not only the single selected ID.
+        if self.selected.take().is_some() | self.clear_multi_selection() {
             self.revision = self.revision.wrapping_add(1);
         }
     }

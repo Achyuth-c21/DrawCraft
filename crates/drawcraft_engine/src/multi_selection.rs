@@ -1,0 +1,187 @@
+//! Shared transient marquee geometry. Selection is not part of the saved drawing.
+use super::Engine;
+use drawcraft_scene::{Point, Rect, Scene, Shape, ShapeKind, segment::Segment, transform};
+
+/// The Select tool owns one pointer gesture: translate a set or draw a marquee.
+/// Both single and multiple moves reuse press-time bounds and the same undo snapshot.
+#[derive(Debug)]
+pub(super) enum SelectionDrag {
+    Move {
+        anchor: Point,
+        originals: Vec<Shape>,
+    },
+    Marquee {
+        anchor: Point,
+        pointer: Point,
+    },
+}
+
+impl Engine {
+    /// IDs in the temporary multi-selection, in scene stacking order.
+    pub fn multi_selected(&self) -> &[u64] {
+        &self.multi_selected
+    }
+
+    /// Current selection rectangle while the pointer is held on empty canvas.
+    pub fn marquee(&self) -> Option<Rect> {
+        match &self.movement {
+            Some(SelectionDrag::Marquee { anchor, pointer }) => {
+                Some(Rect::from_points(*anchor, *pointer))
+            }
+            _ => None,
+        }
+    }
+
+    /// Shared move hit area and visible selection outline, including fixed screen padding.
+    /// Using the entire box avoids relying on whether a line, pen path or image is under the cursor.
+    pub fn multi_selection_box(&self) -> Option<Rect> {
+        self.scene
+            .shapes()
+            .iter()
+            .filter(|s| self.multi_selected.contains(&s.id))
+            .map(|s| world_bounds(&self.scene, *s))
+            .reduce(|a, b| a.union(b))
+            .map(|bounds| self.selection_metrics.selection_bounds(bounds))
+    }
+
+    /// Clear the multi-selection and report whether its chrome changed.
+    pub(super) fn clear_multi_selection(&mut self) -> bool {
+        let changed = !self.multi_selected.is_empty();
+        self.multi_selected.clear();
+        changed
+    }
+
+    /// Release a marquee into the selected ID set; zero-area clicks only deselect.
+    /// Only fully enclosed geometry qualifies; singleton results use the existing single-selection path.
+    pub(super) fn complete_marquee(&mut self, rect: Rect) {
+        let minimum = self.selection_metrics.world_size(3.);
+        if rect.width() < minimum || rect.height() < minimum {
+            return;
+        }
+        self.multi_selected = self
+            .scene
+            .shapes()
+            .iter()
+            .filter(|shape| contains_rect(rect, world_bounds(&self.scene, **shape)))
+            .map(|shape| shape.id)
+            .collect();
+        if self.multi_selected.len() == 1 {
+            self.selected = self.multi_selected.pop();
+        }
+        self.revision = self.revision.wrapping_add(1);
+    }
+}
+
+/// Inclusive rectangle containment accepts objects exactly touching a marquee edge.
+fn contains_rect(outer: Rect, inner: Rect) -> bool {
+    outer.x0 <= inner.x0 && inner.x1 <= outer.x1 && outer.y0 <= inner.y0 && inner.y1 <= outer.y1
+}
+
+/// Enclose transformed geometry and path bends; straight or horizontal lines can have zero-height bounds.
+fn world_bounds(scene: &Scene, shape: Shape) -> Rect {
+    let b = shape.bounds;
+    let c = b.center();
+    if shape.kind.is_segment() {
+        let mut points = scene.segment_points(shape);
+        // The arrowhead is part of the object and must also lie inside the marquee.
+        if shape.kind == ShapeKind::Arrow && points.len() >= 2 {
+            let n = points.len();
+            points.extend(
+                Segment {
+                    start: points[n - 2],
+                    end: points[n - 1],
+                }
+                .arrow_wings(),
+            );
+        }
+        return envelope(points.into_iter()).unwrap_or(b);
+    }
+    if shape.kind == ShapeKind::Pen {
+        return envelope(scene.pen_points(shape)).unwrap_or(b);
+    }
+    if shape.kind == ShapeKind::Circle {
+        // Exact extrema of a rotated ellipse.
+        let (s, t) = shape.angle.sin_cos();
+        let rx = b.width() / 2.;
+        let ry = b.height() / 2.;
+        let x = (rx * t).hypot(ry * s);
+        let y = (rx * s).hypot(ry * t);
+        return Rect::new(c.x - x, c.y - y, c.x + x, c.y + y);
+    }
+    // Use actual triangle vertices or the transformed rectangle corners for closed content.
+    let points = if shape.kind == ShapeKind::Triangle {
+        vec![
+            Point::new(c.x, b.y0),
+            Point::new(b.x1, b.y1),
+            Point::new(b.x0, b.y1),
+        ]
+    } else {
+        vec![
+            Point::new(b.x0, b.y0),
+            Point::new(b.x1, b.y0),
+            Point::new(b.x1, b.y1),
+            Point::new(b.x0, b.y1),
+        ]
+    };
+    envelope(
+        points
+            .into_iter()
+            .map(|p| transform::rotate_point(p, c, shape.angle)),
+    )
+    .unwrap_or(b)
+}
+
+/// Calculate the axis-aligned envelope from actual world points.
+fn envelope(mut points: impl Iterator<Item = Point>) -> Option<Rect> {
+    let first = points.next()?;
+    Some(points.fold(Rect::from_points(first, first), |r, p| {
+        Rect::new(r.x0.min(p.x), r.y0.min(p.y), r.x1.max(p.x), r.y1.max(p.y))
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Select in reverse, exclude an intersecting object, and move the entire box from a blank gap.
+    #[test]
+    fn reverse_marquee_and_one_press_group_movement() {
+        let mut scene = Scene::default();
+        for x in [20., 80., 140.] {
+            scene
+                .add_shape(ShapeKind::Rectangle, Rect::new(x, 20., x + 30., 50.))
+                .unwrap();
+        }
+        let originals = scene.shapes().to_vec();
+        let mut engine = Engine::default();
+        engine.open_scene(scene.clone()).unwrap();
+        engine.begin_selection(Point::new(155., 65.));
+        engine.update_move(Point::new(10., 10.));
+        assert_eq!(engine.marquee(), Some(Rect::new(10., 10., 155., 65.)));
+        assert!(engine.multi_selected().is_empty());
+        engine.finish_selection_drag();
+        assert_eq!(engine.multi_selected(), &[originals[0].id, originals[1].id]);
+        let gap = Point::new(65., 35.);
+        assert!(engine.scene().shape_at(gap).is_none());
+        engine.begin_selection(gap);
+        engine.update_move(gap + Point::new(25., 30.).to_vec2());
+        engine.finish_selection_drag();
+        let delta = Point::new(25., 30.).to_vec2();
+        assert_eq!(
+            engine.scene().shapes()[0].bounds,
+            originals[0].bounds + delta
+        );
+        assert_eq!(
+            engine.scene().shapes()[1].bounds,
+            originals[1].bounds + delta
+        );
+        assert_eq!(engine.scene().shapes()[2], originals[2]);
+        assert!(engine.undo());
+        assert_eq!(engine.scene(), &scene);
+        assert!(engine.redo());
+        assert_eq!(
+            engine.scene().shapes()[0].bounds,
+            originals[0].bounds + delta
+        );
+    }
+}

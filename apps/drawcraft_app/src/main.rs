@@ -603,6 +603,9 @@ impl eframe::App for DrawCraft {
             );
         }
         self.shape_canvas.paint(ui, screen, colors.text);
+        // Paint the selection rectangle over the drawing but beneath floating panels.
+        self.shape_canvas
+            .paint_selection_box(ui, screen, colors.active_border);
         // Hover feedback stays separate from the saved rasterized grid.
         self.shape_canvas.paint_table_guide(ui, screen, colors.text);
         self.shape_canvas

@@ -18,6 +18,10 @@ impl Engine {
             return false;
         }
         self.history.record(before, &self.scene);
+        // Direct deletion cannot leave a stale ID inside the temporary selection.
+        if self.multi_selected.contains(&shape.id) {
+            self.clear_multi_selection();
+        }
         if self.selected == Some(shape.id) {
             self.selected = None;
         }

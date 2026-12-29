@@ -48,6 +48,8 @@ impl Engine {
     /// Begin a cell session so live layout changes become one undo entry.
     pub fn begin_table_edit(&mut self) {
         self.cancel_selection_drag();
+        // Individual cell editing replaces any collective selection.
+        self.clear_multi_selection();
         self.history.cell_start = Some(self.scene.clone());
     }
 
@@ -93,6 +95,8 @@ impl Engine {
 
     /// Clear transient handles and invalidate every canvas layer after restoring a scene.
     fn history_restored(&mut self) {
+        // Selection IDs are not part of history and cannot outlive restored geometry.
+        self.clear_multi_selection();
         self.selected = None;
         self.revision = self.revision.wrapping_add(1);
     }

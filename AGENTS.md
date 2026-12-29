@@ -8,11 +8,15 @@ Use Rust documentation comments for public APIs and concise inline comments for 
 
 When replacing or extending existing code, add concise comments at each changed logical block explaining what changed, why the replacement is necessary, and what behavior it preserves. Explain new or changed arguments in existing calls and tests, too.
 
+Before a source edit, identify the file and relevant line or function to the user so they can follow the change in their editor. Comments must explain why the original logic caused the observed problem and why the corrected logic is necessary, not merely paraphrase the new code.
+
 Apply this rule to all future code across every DrawCraft crate.
 
 ## Rule 2 — Keep code small and modular
 
 Follow `ARCHITECTURE.md` and the approved crate boundaries. Keep functions focused, choose descriptive names, and reuse existing logic instead of duplicating it. Keep the application native Rust; do not add a framework, dependency, or architectural change without a demonstrated need and approval.
+
+When fixing a bug, reproduce it and identify the responsible code and root cause using concrete evidence before changing the implementation. Correct the underlying logic at its source; do not hide symptoms by adding redundant checks, special-case functions, duplicated paths, or layers of extra code. Keep the solution as small, clear and efficient as the behavior allows. Explain the reason for the fix and verify the original reproduction, including relevant edge cases. If the cause is not established, investigate rather than claiming it is fixed.
 
 ## Rule 3 — Share the engine
 

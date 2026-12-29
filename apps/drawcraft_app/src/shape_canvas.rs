@@ -401,7 +401,8 @@ impl ShapeCanvas {
             }
             return true;
         }
-        if !enabled || self.text_editor.is_some() {
+        // The collective selection owns pointer input until deselected; no cell editor steals the release.
+        if !enabled || self.text_editor.is_some() || !self.engine.multi_selected().is_empty() {
             return false;
         }
         let Some(pos) = ui.input(|i| {
@@ -488,7 +489,8 @@ impl ShapeCanvas {
         // A single Text click creates text; Select only opens an existing text object on double-click.
         let click = ui.input(|input| {
             if (text_enabled && input.pointer.button_clicked(egui::PointerButton::Primary))
-                || (select_enabled
+                // An individual text editor is not a collective selection action.
+                || (select_enabled && self.engine.multi_selected().is_empty()
                     && input
                         .pointer
                         .button_double_clicked(egui::PointerButton::Primary))
@@ -841,8 +843,17 @@ impl ShapeCanvas {
             && !occupied.iter().any(|r| r.contains(pos))
         {
             let point = view.unproject(pos);
+            // Use exactly the same collective box for its hover cursor and drag hit test.
+            if !self.engine.multi_selected().is_empty() {
+                if self
+                    .engine
+                    .multi_selection_box()
+                    .is_some_and(|bounds| bounds.contains(point))
+                {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Move);
+                }
             // Path vertices and midpoint insertion handles do not use rectangular resize axes.
-            if self.update_table_guide(ui, point) {
+            } else if self.update_table_guide(ui, point) {
                 // The highlighted line and native cursor both identify the actual drag target.
             } else if self.engine.endpoint_handle_at(point) {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Move);
@@ -891,6 +902,30 @@ impl ShapeCanvas {
             let painter = ui.painter().with_clip_rect(screen);
             painter.line_segment(points, egui::Stroke::new(8., color.gamma_multiply(0.24)));
             painter.line_segment(points, egui::Stroke::new(3., color));
+        }
+    }
+
+    /// Draw only the transient selection chrome using the same world-space rectangle as hit testing.
+    pub(super) fn paint_selection_box(&self, ui: &egui::Ui, screen: Rect, color: Color32) {
+        let view = self.view(screen);
+        let painter = ui.painter().with_clip_rect(screen);
+        if let Some(rect) = self.engine.marquee() {
+            // A translucent marquee keeps the candidate objects visible while dragging.
+            painter.rect(
+                view.project_rect(rect),
+                0.,
+                color.gamma_multiply(0.08),
+                egui::Stroke::new(1., color),
+                egui::StrokeKind::Inside,
+            );
+        } else if let Some(rect) = self.engine.multi_selection_box() {
+            // The resulting single shared outline is movable; no permanent group or resize handles.
+            painter.rect_stroke(
+                view.project_rect(rect),
+                0.,
+                egui::Stroke::new(1., color),
+                egui::StrokeKind::Inside,
+            );
         }
     }
 
@@ -1225,6 +1260,157 @@ mod tests {
         canvas.engine.undo();
         assert_eq!(canvas.engine.scene().shapes(), &[original]);
         assert_eq!(canvas.zoom_percent(), 200);
+    }
+
+    /// Reproduce the reported mixed selection with the real desktop input entry points.
+    /// Every press must keep the selection, whether it lands on ink, image, table or an empty gap.
+    #[test]
+    fn mixed_marquee_moves_from_any_point_in_selection_box() {
+        use drawcraft_scene::{
+            ImageAsset, Rect as WorldRect, Scene, segment::Segment, table::Table,
+        };
+        let mut scene = Scene::default();
+        for (kind, x) in [
+            (ShapeKind::Rectangle, 40.),
+            (ShapeKind::Triangle, 140.),
+            (ShapeKind::Circle, 300.),
+        ] {
+            scene
+                .add_shape(kind, WorldRect::new(x, 80., x + 50., 130.))
+                .unwrap();
+        }
+        scene
+            .add_segment(
+                ShapeKind::Line,
+                Segment {
+                    start: Point::new(225., 80.),
+                    end: Point::new(270., 120.),
+                },
+            )
+            .unwrap();
+        scene
+            .add_segment(
+                ShapeKind::Arrow,
+                Segment {
+                    start: Point::new(370., 80.),
+                    end: Point::new(420., 120.),
+                },
+            )
+            .unwrap();
+        scene
+            .add_pen(vec![
+                Point::new(440., 85.),
+                Point::new(465., 105.),
+                Point::new(480., 90.),
+            ])
+            .unwrap();
+        scene
+            .add_text("test text".into(), WorldRect::new(510., 80., 570., 120.))
+            .unwrap();
+        scene
+            .add_image(
+                ImageAsset::from_rgba(1, 1, vec![255, 128, 64, 255]).unwrap(),
+                WorldRect::new(610., 80., 670., 130.),
+            )
+            .unwrap();
+        let table = scene
+            .add_table(
+                Table::new(3, 3).unwrap(),
+                WorldRect::new(40., 210., 260., 330.),
+            )
+            .unwrap();
+        assert!(scene.set_cell(table.id, 0, 0, "retained".into()));
+        let ids: Vec<_> = scene.shapes().iter().map(|shape| shape.id).collect();
+        let original = scene.clone();
+        let mut expected = scene.clone();
+        let mut canvas = ShapeCanvas::default();
+        canvas.open_document(scene).unwrap();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(900., 600.));
+        let ctx = egui::Context::default();
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let run = |canvas: &mut ShapeCanvas, events| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    focused: true,
+                    ..Default::default()
+                },
+                |ui| {
+                    // Follow the same input precedence as the main window.
+                    if !canvas.interact_table(ui, screen, &[], true)
+                        && !canvas.interact_text(ui, screen, &[], false, true)
+                    {
+                        canvas.interact_selection(ui, screen, &[], true);
+                    }
+                    canvas.paint_selection_box(ui, screen, Color32::BLUE);
+                },
+            );
+            output.textures_delta.clear();
+            output.shapes
+        };
+        let start = Pos2::new(700., 360.);
+        let end = Pos2::new(15., 50.);
+        run(&mut canvas, vec![button(start, true)]);
+        let outlines = run(&mut canvas, vec![egui::Event::PointerMoved(end)]);
+        let rect = Rect::from_two_pos(start, end);
+        assert!(
+            outlines
+                .iter()
+                .any(|s| matches!(&s.shape,egui::Shape::Rect(r) if r.rect.contains_rect(rect)))
+        );
+        assert_eq!(canvas.engine.scene(), &original);
+        run(&mut canvas, vec![button(end, false)]);
+        assert_eq!(canvas.engine.multi_selected(), ids.as_slice());
+        // Exercise actual selected ink, blank corners/gaps, text, image and a table cell.
+        // Each sample is a separate normal press, movement, release (no double-click required).
+        let mut total = Vec2::ZERO;
+        for base in [
+            (60., 100.),
+            (143., 85.),
+            (110., 175.),
+            (245., 98.),
+            (465., 105.),
+            (540., 100.),
+            (640., 100.),
+            (65., 235.),
+        ] {
+            let from = Pos2::new(base.0, base.1) + total;
+            let delta = Vec2::new(5., 4.);
+            let to = from + delta;
+            run(
+                &mut canvas,
+                vec![egui::Event::PointerMoved(from), button(from, true)],
+            );
+            assert_eq!(canvas.engine.multi_selected(), ids.as_slice());
+            run(&mut canvas, vec![egui::Event::PointerMoved(to)]);
+            // Movement must already have happened before release.
+            for shape in expected.shapes().to_vec() {
+                assert!(
+                    expected
+                        .set_shape_bounds(shape.id, shape.bounds + Point::new(5., 4.).to_vec2())
+                );
+            }
+            assert_eq!(canvas.engine.scene(), &expected);
+            run(&mut canvas, vec![button(to, false)]);
+            assert_eq!(canvas.engine.scene(), &expected);
+            assert_eq!(canvas.engine.multi_selected(), ids.as_slice());
+            total += delta;
+        }
+        // A single click outside the box clears selection; each completed drag has one undo.
+        let empty = Pos2::new(850., 550.);
+        run(&mut canvas, vec![button(empty, true), button(empty, false)]);
+        assert!(canvas.engine.multi_selected().is_empty());
+        for _ in 0..8 {
+            assert!(canvas.engine.undo());
+        }
+        assert_eq!(canvas.engine.scene(), &original);
+        assert!(!canvas.engine.can_undo());
     }
 
     /// A small pan keeps a GPU texture; crossing the bounded cache rebuilds just once.
