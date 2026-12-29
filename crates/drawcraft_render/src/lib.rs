@@ -66,6 +66,44 @@ pub fn render_scene(
     pixels_per_point: f32,
     color: [u8; 4],
 ) -> Option<Pixmap> {
+    render_scene_view(
+        scene,
+        preview,
+        selected,
+        RenderViewport {
+            width,
+            height,
+            pixels_per_point,
+            origin: Point::ZERO,
+        },
+        color,
+    )
+}
+
+/// World-space origin and physical dimensions of the requested raster region.
+#[derive(Clone, Copy, Debug)]
+pub struct RenderViewport {
+    pub width: u32,
+    pub height: u32,
+    pub pixels_per_point: f32,
+    pub origin: Point,
+}
+
+/// Render a visible world region without copying or mutating the document.
+pub fn render_scene_view(
+    scene: &Scene,
+    preview: Option<Preview<'_>>,
+    selected: Option<u64>,
+    viewport: RenderViewport,
+    color: [u8; 4],
+) -> Option<Pixmap> {
+    let RenderViewport {
+        width,
+        height,
+        pixels_per_point,
+        origin,
+    } = viewport;
+    let offset = Point::ZERO - origin;
     if !pixels_per_point.is_finite()
         || pixels_per_point <= 0.
         || (scene.shapes().is_empty() && preview.is_none())
@@ -88,6 +126,12 @@ pub fn render_scene(
     } else {
         scene.shapes()
     };
+    let visible = Rect::new(
+        0.,
+        0.,
+        f64::from(width) / f64::from(pixels_per_point),
+        f64::from(height) / f64::from(pixels_per_point),
+    );
     let mut pixmap = Pixmap::new(width, height)?;
     let mut paint = Paint::default();
     paint.set_color_rgba8(color[0], color[1], color[2], color[3]);
@@ -116,7 +160,17 @@ pub fn render_scene(
             | Preview::InteractionLayer { .. } => None,
         }))
     {
+        // Shift only the transient draw geometry; payload lookups retain the original ID.
+        let shape = Shape {
+            bounds: shape.bounds + offset,
+            ..shape
+        };
         let bounds = shape.bounds;
+        // Offscreen text/images do not need shaping or rasterization. Include the rotated bounds
+        // and a conservative margin for arrowheads, pen stroke, and glyph overhang.
+        if visible.intersect(rotated_extent(shape)).area() <= 0. {
+            continue;
+        }
         // Fade only targets marked in this erasing stroke; other scene objects remain unchanged.
         let faded = matches!(preview,Some(Preview::Erase(ids)) if ids.contains(&shape.id));
         let mut faded_paint = Paint::default();
@@ -222,7 +276,7 @@ pub fn render_scene(
     if let Some(Preview::Pen(points)) = preview {
         pen_render::paint(
             &mut pixmap,
-            points.iter().copied(),
+            points.iter().map(|p| *p + offset),
             &paint,
             pixels_per_point,
         );
@@ -230,6 +284,10 @@ pub fn render_scene(
     // Match the legacy selection: a neutral outline separate from the shape stroke.
     // The selected ID may belong to any shape; its existing bounds and angle drive the same handles.
     if let Some(rectangle) = scene.shapes().iter().find(|r| Some(r.id) == selected) {
+        let rectangle = Shape {
+            bounds: rectangle.bounds + offset,
+            ..*rectangle
+        };
         // Reuse shared selection geometry so the four-point gap and handle hit targets agree.
         let bounds = transform::selection_bounds(rectangle.bounds);
         // The outline and all handles rotate together with the object around the same center.
@@ -239,7 +297,7 @@ pub fn render_scene(
         if rectangle.kind.is_segment() {
             segment_render::handles(
                 &mut pixmap,
-                &scene.segment_points(*rectangle),
+                &scene.segment_points(rectangle),
                 &paint,
                 Transform::from_scale(pixels_per_point, pixels_per_point),
                 color,
@@ -273,6 +331,27 @@ pub fn render_scene(
         }
     }
     Some(pixmap)
+}
+
+/// Conservative extent for culling, including rotated objects and stroke/arrow overhang.
+fn rotated_extent(shape: Shape) -> Rect {
+    let b = shape.bounds;
+    let center = b.center();
+    let mut extent = Rect::from_points(center, center);
+    for p in [
+        Point::new(b.x0, b.y0),
+        Point::new(b.x1, b.y0),
+        Point::new(b.x1, b.y1),
+        Point::new(b.x0, b.y1),
+    ] {
+        extent = extent.union_pt(transform::rotate_point(p, center, shape.angle));
+    }
+    Rect::new(
+        extent.x0 - 32.,
+        extent.y0 - 32.,
+        extent.x1 + 32.,
+        extent.y1 + 32.,
+    )
 }
 
 /// Rasterize only the selected text or table into a tightly bounded local texture.
@@ -548,5 +627,38 @@ mod added_shape_tests {
             assert_eq!(committed.pixel(20, 20).unwrap().alpha(), 0);
             assert_eq!(committed.pixel(50, 50).unwrap().alpha(), 0);
         }
+    }
+}
+
+#[cfg(test)]
+mod viewport_tests {
+    use super::*;
+
+    /// A world region with a negative origin renders the same scene without translating saved objects.
+    #[test]
+    fn pan_zoom_raster_world_geometry() {
+        let mut scene = Scene::default();
+        let shape = scene
+            .add_shape(ShapeKind::Rectangle, Rect::new(-120., -100., -70., -50.))
+            .unwrap();
+        let original = scene.clone();
+        let image = render_scene_view(
+            &scene,
+            None,
+            None,
+            RenderViewport {
+                width: 300,
+                height: 300,
+                pixels_per_point: 2.,
+                origin: Point::new(-150., -150.),
+            },
+            [32, 33, 36, 255],
+        )
+        .unwrap();
+        assert!(image.pixel(60, 150).unwrap().alpha() > 0);
+        assert!(image.pixel(160, 150).unwrap().alpha() > 0);
+        assert_eq!(image.pixel(110, 150).unwrap().alpha(), 0);
+        assert_eq!(scene, original);
+        assert_eq!(scene.shapes(), &[shape]);
     }
 }

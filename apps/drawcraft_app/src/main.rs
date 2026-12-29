@@ -19,6 +19,10 @@ use document_files::{DocumentFiles, FileAction, FileResult};
 mod interaction_overlay;
 // Renamed the rectangle-only adapter to reflect its shared shape behavior.
 mod shape_canvas;
+// Shared view transform keeps all document tools in world coordinates.
+mod canvas_view;
+#[cfg(target_os = "linux")]
+mod linux_pinch;
 // Native text input is isolated from existing toolbar and transform gestures.
 mod text_editor;
 // Plain table-cell editing stays separate from standalone text.
@@ -169,11 +173,11 @@ struct DrawCraft {
     after_save: Option<FileAction>,
     // Drawing state lives in the shared engine; the adapter handles desktop presentation.
     shape_canvas: shape_canvas::ShapeCanvas,
+    #[cfg(target_os = "linux")]
+    native_pinch: Option<linux_pinch::LinuxPinch>,
     // Preview the two visual settings directly in the blank canvas.
     dark: bool,
     grid: bool,
-    // Displayed zoom percentage only; there is no scene transform in this preview.
-    zoom: i32,
 }
 // Start from the same empty, light-mode canvas shown in the base design.
 impl Default for DrawCraft {
@@ -192,9 +196,10 @@ impl Default for DrawCraft {
             after_save: None,
             // Initialize the same shared engine and raster cache under the generalized name.
             shape_canvas: shape_canvas::ShapeCanvas::default(),
+            #[cfg(target_os = "linux")]
+            native_pinch: None,
             dark: false,
             grid: false,
-            zoom: 100,
         }
     }
 }
@@ -380,7 +385,6 @@ impl eframe::App for DrawCraft {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let colors = Palette::new(self.dark);
         let screen = ui.max_rect();
-        self.paint_canvas(ui, screen, colors);
         // Apply completed file operations before drawing the next frame.
         if let Some(result) = self.files.poll() {
             match result {
@@ -461,7 +465,7 @@ impl eframe::App for DrawCraft {
         {
             match result {
                 Ok(Some(image)) => {
-                    let bounds = image_import::placement(&image, screen);
+                    let bounds = self.shape_canvas.image_placement(&image, screen);
                     self.shape_canvas.add_image(image.asset, bounds);
                     self.active = Icon::Select;
                 }
@@ -495,13 +499,27 @@ impl eframe::App for DrawCraft {
             // When the popup is closed, an empty rectangle blocks no canvas input.
             popup.unwrap_or(Rect::NOTHING),
         ];
-        // Block canvas input behind file dialogs and the title menu.
-        if self.files.busy()
+        // Native Wayland pinch is delivered even though winit does not emit Linux PinchGesture.
+        #[cfg(target_os = "linux")]
+        if let Some(pinch) = &self.native_pinch {
+            self.shape_canvas.add_native_pinch(pinch.factor());
+        }
+        // Navigation owns its gesture before editing tools receive pointer events.
+        let blocked = self.files.busy()
             || self.file_menu_open
             || self.file_notice.is_some()
-            || self.confirm_file_action.is_some()
-        {
-            // No document changes while a file operation is pending.
+            || self.confirm_file_action.is_some();
+        let navigation = !blocked
+            && self.shape_canvas.interact_navigation(
+                ui,
+                screen,
+                &occupied,
+                self.active == Icon::Hand,
+            );
+        // Grid and content use the transform after this frame's navigation events.
+        self.paint_canvas(ui, screen, colors);
+        if blocked || navigation {
+            // No document changes during file dialogs or camera-only navigation.
         } else if self.shape_canvas.interact_laser(
             ui,
             screen,
@@ -641,24 +659,9 @@ impl DrawCraft {
         // Fill the full viewport before drawing floating controls on top.
         ui.painter().rect_filled(screen, 0, colors.canvas);
 
-        // Draw a temporary visual grid; geometry and zoom will later come from the engine.
+        // The grid lives in document coordinates and follows both pan and zoom.
         if self.grid {
-            let mut x = screen.left();
-            while x < screen.right() {
-                ui.painter().line_segment(
-                    [Pos2::new(x, screen.top()), Pos2::new(x, screen.bottom())],
-                    Stroke::new(0.5, colors.grid),
-                );
-                x += 20.;
-            }
-            let mut y = screen.top();
-            while y < screen.bottom() {
-                ui.painter().line_segment(
-                    [Pos2::new(screen.left(), y), Pos2::new(screen.right(), y)],
-                    Stroke::new(0.5, colors.grid),
-                );
-                y += 20.;
-            }
+            canvas_view::paint_grid(ui.painter(), self.shape_canvas.view(screen), colors.grid);
         }
     }
 
@@ -883,7 +886,7 @@ impl DrawCraft {
             value.min + Vec2::new(60. + GAP, 0.),
             Vec2::new(BUTTON_W, BUTTON_H),
         );
-        // Keep preview zoom feedback within the supported 10–500% range.
+        // Zoom buttons change the real viewport about its center, within 10–500%.
         if button(
             ui,
             minus,
@@ -893,18 +896,22 @@ impl DrawCraft {
             (false, true),
             colors,
         ) {
-            self.zoom = (self.zoom - 10).max(10);
+            self.shape_canvas
+                .zoom_step(screen, -10, ui.input(|i| i.time));
+            ui.ctx().request_repaint();
         }
         p.rect_filled(value, CornerRadius::same(8), colors.button);
         p.text(
             value.center(),
             Align2::CENTER_CENTER,
-            format!("{}", self.zoom),
+            format!("{}%", self.shape_canvas.zoom_percent()),
             FontId::new(13., egui::FontFamily::Name("Inter Medium".into())),
             colors.text,
         );
         if button(ui, plus, Icon::Plus, "", "Zoom in", (false, true), colors) {
-            self.zoom = (self.zoom + 10).min(500);
+            self.shape_canvas
+                .zoom_step(screen, 10, ui.input(|i| i.time));
+            ui.ctx().request_repaint();
         }
         // History buttons retain the approved design, enabled only when available.
         let history_rect = Rect::from_min_size(
@@ -993,7 +1000,18 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(|cc| {
             configure_fonts(&cc.egui_ctx);
-            Ok(Box::new(DrawCraft::default()))
+            // Ctrl+plus/minus/zero belongs to the canvas, never the floating interface.
+            cc.egui_ctx
+                .options_mut(|options| options.zoom_with_keyboard = false);
+            cc.egui_ctx.set_zoom_factor(1.);
+            #[cfg(target_os = "linux")]
+            let app = DrawCraft {
+                native_pinch: linux_pinch::LinuxPinch::new(cc),
+                ..Default::default()
+            };
+            #[cfg(not(target_os = "linux"))]
+            let app = DrawCraft::default();
+            Ok(Box::new(app))
         }),
     )
 }

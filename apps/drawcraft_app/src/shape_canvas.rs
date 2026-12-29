@@ -1,12 +1,15 @@
 //! Desktop adapter for shape gestures and CPU-rendered scene presentation.
 //! Renamed from rectangle_canvas because all three shapes share this adapter.
 
-use super::interaction_overlay::{InteractionOverlay, paint_area, paint_pen, paint_segment};
+use super::canvas_view::{Camera, RasterRegion, View};
+use super::interaction_overlay::{
+    InteractionOverlay, NavigationOverlay, paint_area, paint_pen, paint_segment,
+};
 use super::table_editor::TableEditor;
 use super::text_editor::{EditAction, TextEditor};
 use drawcraft_engine::Engine;
 use drawcraft_scene::{Point, ShapeKind};
-use eframe::egui::{self, Color32, Pos2, Rect};
+use eframe::egui::{self, Color32, Pos2, Rect, Vec2};
 
 /// The raster cache is reused until drawing, size, scale, or theme changes.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -15,6 +18,7 @@ struct RasterKey {
     // Live path drafts use a different revision domain; do not confuse them with ordinary cached selections.
     live_draft: bool,
     size: [u32; 2],
+    origin: [u64; 2],
     density: u32,
     color: Color32,
     // Rebuild once when saved text is temporarily hidden for native editing.
@@ -27,10 +31,21 @@ struct RasterKey {
 #[derive(Default)]
 pub(super) struct ShapeCanvas {
     engine: Engine,
+    // Camera never changes the saved drawing or undo history.
+    camera: Camera,
+    raster_region: Option<RasterRegion>,
+    pan_drag: Option<(egui::PointerButton, Pos2)>,
+    // Retain the viewport texture throughout rapid zoom input, then sharpen after idle.
+    zoom_until: f64,
+    live_zoom: bool,
+    // Accumulate independent native pinch deltas until the next UI frame.
+    native_pinch: Option<f32>,
     texture: Option<egui::TextureHandle>,
     key: Option<RasterKey>,
     // Selected objects share cached surrounding scene layers.
     interaction_overlay: InteractionOverlay,
+    // Camera navigation paints all vector objects directly in their stacking order.
+    navigation_overlay: NavigationOverlay,
     // The editor holds only a draft; saved text remains in the shared scene.
     text_editor: Option<TextEditor>,
     table_editor: Option<TableEditor>,
@@ -43,6 +58,172 @@ pub(super) struct ShapeCanvas {
 }
 
 impl ShapeCanvas {
+    /// View state is independent of drawing commands and native storage.
+    pub(super) fn view(&self, screen: Rect) -> View {
+        let mut view = self.camera.view(screen);
+        view.live_zoom = self.live_zoom;
+        view
+    }
+    pub(super) fn zoom_percent(&self) -> i32 {
+        (self.camera.zoom * 100.).round() as i32
+    }
+    /// Hold a live zoom preview for keyboard, button and pinch input alike.
+    fn begin_zoom_preview(&mut self, now: f64) {
+        self.live_zoom = true;
+        self.zoom_until = now + 0.25;
+    }
+
+    pub(super) fn zoom_step(&mut self, screen: Rect, delta: i32, now: f64) {
+        self.begin_zoom_preview(now);
+        self.camera.zoom_at(
+            screen,
+            screen.center(),
+            (self.zoom_percent() + delta) as f32 / 100.,
+        );
+    }
+    /// Place imported media at the center of the visible world, not the original screen origin.
+    pub(super) fn image_placement(
+        &self,
+        image: &drawcraft_render::ImportedImage,
+        screen: Rect,
+    ) -> drawcraft_scene::Rect {
+        let world = self.view(screen).world_rect();
+        let local = Rect::from_min_size(Pos2::ZERO, screen.size() / self.camera.zoom);
+        super::image_import::placement(image, local) + (world.origin() - Point::ZERO)
+    }
+
+    /// Receive an independent Wayland pinch delta from the window integration.
+    pub(super) fn add_native_pinch(&mut self, factor: f32) {
+        if factor.is_finite() && (factor - 1.).abs() > 1e-6 {
+            self.native_pinch = Some(self.native_pinch.unwrap_or(1.) * factor);
+        }
+    }
+
+    /// Pan with Hand, Space+drag or middle mouse. Scroll pans, Ctrl+wheel or pinch zooms about the cursor.
+    /// Consume navigation gestures before any document editing tool can see them.
+    pub(super) fn interact_navigation(
+        &mut self,
+        ui: &egui::Ui,
+        screen: Rect,
+        occupied: &[Rect],
+        hand: bool,
+    ) -> bool {
+        let now = ui.input(|i| i.time);
+        self.live_zoom = now < self.zoom_until;
+        if self.text_editor.is_some() || self.table_editor.is_some() {
+            self.pan_drag = None;
+            self.native_pinch = None;
+            return false;
+        }
+        // Consume exactly the shortcuts previously handled by egui's global interface zoom.
+        let (plus, minus, reset) = ui.input_mut(|i| {
+            let plus = i.consume_key(egui::Modifiers::COMMAND, egui::Key::Plus)
+                || i.consume_key(egui::Modifiers::COMMAND, egui::Key::Equals);
+            let minus = i.consume_key(egui::Modifiers::COMMAND, egui::Key::Minus);
+            let reset = i.consume_key(egui::Modifiers::COMMAND, egui::Key::Num0);
+            (plus, minus, reset)
+        });
+        let previous = self.camera;
+        if reset {
+            self.camera.zoom_at(screen, screen.center(), 1.);
+            self.begin_zoom_preview(now);
+        } else if plus {
+            self.zoom_step(screen, 10, now);
+        } else if minus {
+            self.zoom_step(screen, -10, now);
+        }
+        let native = self.native_pinch.take();
+        let mut consumed = self.pan_drag.is_some() || hand || plus || minus || reset;
+        let allowed = |p: Pos2| screen.contains(p) && !occupied.iter().any(|r| r.contains(p));
+        ui.input(|i| {
+            if !i.focused {
+                self.pan_drag = None;
+                return;
+            }
+            // Native pinch and keyboard zoom can always zoom the document, not the panels.
+            // Normal scrolling still pans only when the pointer is over the canvas.
+            let hover = i.pointer.hover_pos();
+            let factor = native.unwrap_or_else(|| i.zoom_delta());
+            if (factor - 1.).abs() > 1e-6 {
+                self.camera.zoom_at(
+                    screen,
+                    hover.filter(|p| allowed(*p)).unwrap_or(screen.center()),
+                    self.camera.zoom * factor,
+                );
+                self.begin_zoom_preview(now);
+                consumed = true;
+            } else if hover.is_some_and(allowed) && i.smooth_scroll_delta != Vec2::ZERO {
+                self.camera.pan(i.smooth_scroll_delta);
+                consumed = true;
+            }
+            for event in &i.events {
+                match event {
+                    egui::Event::PointerButton {
+                        pos,
+                        button,
+                        pressed: true,
+                        ..
+                    } if allowed(*pos)
+                        && (*button == egui::PointerButton::Middle
+                            || (*button == egui::PointerButton::Primary
+                                && (hand || i.key_down(egui::Key::Space)))) =>
+                    {
+                        self.engine.cancel_shape();
+                        self.engine.cancel_selection_drag();
+                        self.engine.cancel_erase();
+                        self.pan_drag = Some((*button, *pos));
+                        consumed = true;
+                    }
+                    egui::Event::PointerMoved(pos) => {
+                        if let Some((button, last)) = self.pan_drag {
+                            self.camera.pan(*pos - last);
+                            self.pan_drag = Some((button, *pos));
+                            consumed = true;
+                        }
+                    }
+                    egui::Event::PointerButton {
+                        pos,
+                        button,
+                        pressed: false,
+                        ..
+                    } => {
+                        if let Some((active, last)) = self.pan_drag
+                            && active == *button
+                        {
+                            self.camera.pan(*pos - last);
+                            self.pan_drag = None;
+                            consumed = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if self
+                .pan_drag
+                .is_some_and(|(button, _)| !i.pointer.button_down(button))
+            {
+                self.pan_drag = None;
+            }
+        });
+        if self.pan_drag.is_some() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        } else if (hand || ui.input(|i| i.key_down(egui::Key::Space)))
+            && ui.input(|i| i.pointer.hover_pos().is_some_and(allowed))
+        {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+        }
+        if self.live_zoom {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_secs_f64(
+                    (self.zoom_until - now).max(0.001),
+                ));
+        }
+        if self.camera != previous {
+            ui.ctx().request_repaint();
+        }
+        consumed
+    }
+
     /// Place the decoded image via the shared engine, keeping the same selected-object behavior.
     pub(super) fn add_image(
         &mut self,
@@ -77,11 +258,17 @@ impl ShapeCanvas {
     /// Install an opened document and invalidate every desktop canvas cache.
     pub(super) fn open_document(&mut self, scene: drawcraft_scene::Scene) -> Result<(), String> {
         self.engine.open_scene(scene)?;
+        self.camera = Camera::default();
+        self.raster_region = None;
+        self.pan_drag = None;
+        self.live_zoom = false;
+        self.zoom_until = 0.;
         self.text_editor = None;
         self.table_editor = None;
         self.texture = None;
         self.key = None;
         self.interaction_overlay = InteractionOverlay::default();
+        self.navigation_overlay.clear();
         self.table_guide = None;
         self.eraser_cursor = None;
         self.laser = Default::default();
@@ -141,13 +328,14 @@ impl ShapeCanvas {
         occupied: &[Rect],
         enabled: bool,
     ) -> bool {
+        let view = self.view(screen);
         self.table_guide = None;
         if self.table_editor.is_some() {
             // The editor lets presses on dividers finish the text session and start a drag.
             if let Some(pos) = ui.input(|i| i.pointer.hover_pos())
                 && !occupied.iter().any(|r| r.contains(pos))
             {
-                self.update_table_guide(ui, canvas_point(pos, screen));
+                self.update_table_guide(ui, view.unproject(pos));
             }
             return true;
         }
@@ -165,7 +353,7 @@ impl ShapeCanvas {
         if !screen.contains(pos) || occupied.iter().any(|r| r.contains(pos)) {
             return false;
         }
-        let point = canvas_point(pos, screen);
+        let point = view.unproject(pos);
         // A double-click on a divider should not unexpectedly enter a cell editor.
         if self.engine.table_divider_at(point).is_some() {
             return false;
@@ -179,7 +367,7 @@ impl ShapeCanvas {
             return false;
         };
         self.engine.cancel_selection_drag();
-        self.table_editor = TableEditor::new(&self.engine, shape, point, screen);
+        self.table_editor = TableEditor::new(&self.engine, shape, point, view);
         if self.table_editor.is_some() {
             self.engine.begin_table_edit();
         }
@@ -188,6 +376,7 @@ impl ShapeCanvas {
 
     /// Finish or draw the single-cell input overlay.
     pub(super) fn paint_table_editor(&mut self, ui: &mut egui::Ui, screen: Rect, color: Color32) {
+        let view = self.view(screen);
         let Some(editor) = &mut self.table_editor else {
             return;
         };
@@ -199,12 +388,12 @@ impl ShapeCanvas {
                     .then(|| i.pointer.interact_pos())
                     .flatten()
             })
-            .map(|p| canvas_point(p, screen))
+            .map(|p| view.unproject(p))
             .filter(|p| self.engine.table_divider_at(*p).is_some());
         if let Some(save) = if divider_press.is_some() {
             Some(true)
         } else {
-            editor.finish(&self.engine, ui, screen)
+            editor.finish(&self.engine, ui, view)
         } {
             if let Some(editor) = self.table_editor.take() {
                 editor.close(&mut self.engine, save);
@@ -215,7 +404,7 @@ impl ShapeCanvas {
             }
             ui.ctx().request_repaint();
         } else {
-            editor.paint(&mut self.engine, ui, color);
+            editor.paint(&mut self.engine, ui, color, view);
         }
     }
 
@@ -228,6 +417,7 @@ impl ShapeCanvas {
         text_enabled: bool,
         select_enabled: bool,
     ) -> bool {
+        let view = self.view(screen);
         if self.text_editor.is_some() {
             return true;
         }
@@ -250,7 +440,7 @@ impl ShapeCanvas {
         if !screen.contains(pos) || occupied.iter().any(|rect| rect.contains(pos)) {
             return false;
         }
-        let point = canvas_point(pos, screen);
+        let point = view.unproject(pos);
         if let Some(shape) = self
             .engine
             .scene()
@@ -276,11 +466,12 @@ impl ShapeCanvas {
 
     /// Paint or finish the text editor. Outside clicks never create a second drawing beneath it.
     pub(super) fn paint_text_editor(&mut self, ui: &mut egui::Ui, screen: Rect, color: Color32) {
+        let view = self.view(screen);
         let Some(editor) = &mut self.text_editor else {
             return;
         };
-        match editor.action(ui, screen) {
-            EditAction::Continue => editor.paint(ui, screen, color),
+        match editor.action(ui, view) {
+            EditAction::Continue => editor.paint(ui, view, color),
             action => {
                 if let Some(editor) = self.text_editor.take()
                     && matches!(
@@ -336,6 +527,7 @@ impl ShapeCanvas {
         occupied: &[Rect],
         enabled: bool,
     ) -> bool {
+        let view = self.view(screen);
         self.eraser_cursor = None;
         if !enabled {
             self.engine.cancel_erase();
@@ -361,9 +553,9 @@ impl ShapeCanvas {
                         button: egui::PointerButton::Primary,
                         pressed: true,
                         ..
-                    } if allowed(*pos) => self.engine.begin_erase(canvas_point(*pos, screen)),
+                    } if allowed(*pos) => self.engine.begin_erase(view.unproject(*pos)),
                     egui::Event::PointerMoved(pos) if allowed(*pos) => {
-                        self.engine.erase_to(canvas_point(*pos, screen))
+                        self.engine.erase_to(view.unproject(*pos))
                     }
                     egui::Event::PointerMoved(_) => self.engine.pause_erase(),
                     egui::Event::PointerButton {
@@ -373,7 +565,7 @@ impl ShapeCanvas {
                         ..
                     } => {
                         if allowed(*pos) {
-                            self.engine.erase_to(canvas_point(*pos, screen));
+                            self.engine.erase_to(view.unproject(*pos));
                         }
                         self.engine.finish_erase();
                     }
@@ -421,6 +613,7 @@ impl ShapeCanvas {
         // None means the selected tool is not a drawing shape.
         kind: Option<ShapeKind>,
     ) -> bool {
+        let view = self.view(screen);
         // Replace the rectangle-only enable flag with the chosen shape; non-shape tools cancel drafts.
         let Some(kind) = kind else {
             self.engine.cancel_shape();
@@ -441,11 +634,11 @@ impl ShapeCanvas {
                         ..
                     } if screen.contains(*pos) && !occupied.iter().any(|r| r.contains(*pos)) => {
                         // Forward the chosen shape kind with the same starting canvas point.
-                        self.engine.begin_shape(kind, canvas_point(*pos, screen));
+                        self.engine.begin_shape(kind, view.unproject(*pos));
                     }
                     // The same draft update handles all three shapes, retaining original drag behavior.
                     egui::Event::PointerMoved(pos) => {
-                        self.engine.update_shape(canvas_point(*pos, screen))
+                        self.engine.update_shape(view.unproject(*pos))
                     }
                     egui::Event::PointerButton {
                         pos,
@@ -453,7 +646,7 @@ impl ShapeCanvas {
                         pressed: false,
                         ..
                     } => {
-                        self.engine.update_shape(canvas_point(*pos, screen));
+                        self.engine.update_shape(view.unproject(*pos));
                         // Resolve a pen click versus a drawn stroke before choosing the next tool.
                         if self.finish_pointer_gesture(kind) {
                             return true;
@@ -496,6 +689,7 @@ impl ShapeCanvas {
         occupied: &[Rect],
         enabled: bool,
     ) {
+        let view = self.view(screen);
         if !enabled || !ui.input(|i| i.focused) {
             // Cancel either a move or resize, not just movement.
             self.engine.cancel_selection_drag();
@@ -516,15 +710,15 @@ impl ShapeCanvas {
                         pressed: true,
                         ..
                     } if screen.contains(*pos) && !occupied.iter().any(|r| r.contains(*pos)) => {
-                        self.engine.begin_selection(canvas_point(*pos, screen));
+                        self.engine.begin_selection(view.unproject(*pos));
                     }
                     // Use the shared selection dispatcher instead of movement alone.
                     egui::Event::PointerMoved(pos) => {
                         if self.engine.is_text_resizing() {
-                            text_motion = Some(canvas_point(*pos, screen));
+                            text_motion = Some(view.unproject(*pos));
                         } else {
                             self.engine.update_selection_with_table(
-                                canvas_point(*pos, screen),
+                                view.unproject(*pos),
                                 drawcraft_render::measure_text,
                             );
                         }
@@ -542,7 +736,7 @@ impl ShapeCanvas {
                         };
                         text_motion = None;
                         self.engine
-                            .update_selection_with_table(canvas_point(*pos, screen), measure);
+                            .update_selection_with_table(view.unproject(*pos), measure);
                         // Finish the active gesture, whether it moves or resizes the shape.
                         self.engine.finish_selection_drag();
                     }
@@ -562,7 +756,7 @@ impl ShapeCanvas {
                 && screen.contains(pos)
                 && !occupied.iter().any(|r| r.contains(pos))
             {
-                self.engine.insert_path_vertex_at(canvas_point(pos, screen));
+                self.engine.insert_path_vertex_at(view.unproject(pos));
             }
             // Losing the release must not leave a movement gesture stuck to the pointer.
             if !input.pointer.primary_down() {
@@ -575,7 +769,7 @@ impl ShapeCanvas {
             && screen.contains(pos)
             && !occupied.iter().any(|r| r.contains(pos))
         {
-            let point = canvas_point(pos, screen);
+            let point = view.unproject(pos);
             // Path vertices and midpoint insertion handles do not use rectangular resize axes.
             if self.update_table_guide(ui, point) {
                 // The highlighted line and native cursor both identify the actual drag target.
@@ -620,8 +814,9 @@ impl ShapeCanvas {
 
     /// Paint the hovered or dragged line without modifying the saved grid or raster cache.
     pub(super) fn paint_table_guide(&self, ui: &egui::Ui, screen: Rect, color: Color32) {
+        let view = self.view(screen);
         if let Some(segment) = self.table_guide {
-            let points = segment.map(|p| screen.min + egui::vec2(p.x as f32, p.y as f32));
+            let points = segment.map(|p| view.project(p));
             let painter = ui.painter().with_clip_rect(screen);
             painter.line_segment(points, egui::Stroke::new(8., color.gamma_multiply(0.24)));
             painter.line_segment(points, egui::Stroke::new(3., color));
@@ -630,6 +825,19 @@ impl ShapeCanvas {
 
     /// Paint the transparent drawing layer between the background and floating panels.
     pub(super) fn paint(&mut self, ui: &egui::Ui, screen: Rect, color: Color32) {
+        let view = self.view(screen);
+        // During zoom, bypass the scene raster entirely so contours never become
+        // blurry. Native edit widgets and eraser previews keep their established paths.
+        if (view.live_zoom || self.navigation_overlay.can_keep(&self.engine, color))
+            && self.text_editor.is_none()
+            && self.table_editor.is_none()
+            && self.engine.erase_marks().is_empty()
+            && !self.engine.is_shape_drawing()
+        {
+            self.navigation_overlay.paint(ui, view, color, &self.engine);
+            return;
+        }
+        self.navigation_overlay.clear();
         // Selected objects use live rendering; neighboring layers retain their stacking
         // order without re-rasterizing the whole canvas on each transform.
         if let Some(shape) = self
@@ -644,18 +852,21 @@ impl ShapeCanvas {
             && self.engine.erase_marks().is_empty()
         {
             self.interaction_overlay
-                .paint(ui, screen, color, &self.engine, shape);
+                .paint(ui, view, color, &self.engine, shape);
             return;
         }
         // Drop the interaction caches when leaving live object selection; ordinary rendering is unchanged.
         self.interaction_overlay.clear();
         // Cache the committed scene while drawing any shape; its transient geometry is painted below.
         let live_draft = self.engine.is_shape_drawing();
-        let density = ui.ctx().pixels_per_point();
-        let size = [
-            (screen.width() * density).ceil() as u32,
-            (screen.height() * density).ceil() as u32,
-        ];
+        let dpi = ui.ctx().pixels_per_point();
+        let region = match self.raster_region {
+            Some(region) if region.covers(view, dpi) => region,
+            _ => RasterRegion::for_view(view, dpi),
+        };
+        self.raster_region = Some(region);
+        let density = region.density;
+        let size = region.size;
         let key = RasterKey {
             // Drafts advance only the live revision, preserving the background texture.
             revision: if live_draft {
@@ -665,6 +876,7 @@ impl ShapeCanvas {
             },
             live_draft,
             size,
+            origin: [region.origin.x.to_bits(), region.origin.y.to_bits()],
             density: density.to_bits(),
             color,
             // The original remains in the scene but is omitted from the texture during editing.
@@ -678,7 +890,7 @@ impl ShapeCanvas {
             // Cache only committed ink; the vector overlays below
             // avoids clearing, rasterizing and uploading the whole canvas per pointer sample.
             self.texture =
-                drawcraft_render::render_scene(
+                drawcraft_render::render_scene_view(
                     self.engine.scene(),
                     // Hide only the text currently being edited; all other cached objects stay visible.
                     key.hidden_text
@@ -695,9 +907,12 @@ impl ShapeCanvas {
                         }),
                     // Tell the renderer which shape needs its selection outline.
                     self.engine.selected(),
-                    size[0],
-                    size[1],
-                    density,
+                    drawcraft_render::RenderViewport {
+                        width: size[0],
+                        height: size[1],
+                        pixels_per_point: density,
+                        origin: region.origin,
+                    },
                     color.to_array(),
                 )
                 .map(|pixmap| {
@@ -722,9 +937,9 @@ impl ShapeCanvas {
             self.key = Some(key);
         }
         if let Some(texture) = &self.texture {
-            ui.painter().image(
+            ui.painter().with_clip_rect(screen).image(
                 texture.id(),
-                screen,
+                region.screen_rect(view),
                 Rect::from_min_max(Pos2::ZERO, Pos2::new(1., 1.)),
                 Color32::WHITE,
             );
@@ -740,33 +955,27 @@ impl ShapeCanvas {
             let painter = ui.painter().with_clip_rect(screen);
             if kind.is_segment() {
                 let segment = drawcraft_scene::segment::Segment::from_shape(shape);
-                paint_segment(&painter, screen, kind, &[segment.start, segment.end], color);
+                paint_segment(&painter, view, kind, &[segment.start, segment.end], color);
             } else {
-                paint_area(&painter, screen, shape, color);
+                paint_area(&painter, view, shape, color);
             }
         }
         // Paint the current stroke directly over the cached scene and beneath the floating panels.
         // Egui already presents this vector geometry with the frame, so no full-size texture upload.
         if let Some(points) = self.engine.pen_preview() {
-            paint_live_pen(ui, screen, points, color);
+            paint_live_pen(ui, view, points, color);
         }
     }
 }
 
 /// Paint the active freehand stroke with the same logical width as the committed ink.
-fn paint_live_pen(ui: &egui::Ui, screen: Rect, points: &[Point], color: Color32) {
+fn paint_live_pen(ui: &egui::Ui, view: View, points: &[Point], color: Color32) {
     paint_pen(
-        &ui.painter().with_clip_rect(screen),
-        screen,
+        &ui.painter().with_clip_rect(view.screen),
+        view,
         points.iter().copied(),
         color,
     );
-}
-
-/// Translate screen points into the current origin-relative canvas coordinates.
-fn canvas_point(pos: Pos2, screen: Rect) -> Point {
-    let offset = pos - screen.min;
-    Point::new(f64::from(offset.x), f64::from(offset.y))
 }
 
 /// Quantize the rotated resize axis to the nearest native double-arrow cursor.
@@ -790,6 +999,281 @@ fn resize_cursor(target: drawcraft_scene::transform::ResizeTarget, angle: f64) -
 mod tests {
     use super::*;
     use drawcraft_scene::transform::{Edge, ResizeTarget};
+    /// Canvas shortcuts and both native and egui pinch events never scale the GUI.
+    #[test]
+    fn zoom_shortcuts_and_native_pinch_are_canvas_only() {
+        let ctx = egui::Context::default();
+        ctx.options_mut(|o| o.zoom_with_keyboard = false);
+        let mut canvas = ShapeCanvas::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800., 600.));
+        let mods = egui::Modifiers {
+            ctrl: true,
+            command: true,
+            ..Default::default()
+        };
+        let key = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: mods,
+        };
+        let run = |canvas: &mut ShapeCanvas, events| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    focused: true,
+                    ..Default::default()
+                },
+                |ui| {
+                    canvas.interact_navigation(ui, screen, &[], false);
+                },
+            );
+            output.textures_delta.clear();
+            assert_eq!(ctx.zoom_factor(), 1.);
+        };
+        run(&mut canvas, vec![key(egui::Key::Plus)]);
+        assert_eq!(canvas.zoom_percent(), 110);
+        run(&mut canvas, vec![key(egui::Key::Minus)]);
+        assert_eq!(canvas.zoom_percent(), 100);
+        canvas.add_native_pinch(1.5);
+        run(&mut canvas, vec![]);
+        assert_eq!(canvas.zoom_percent(), 150);
+        run(&mut canvas, vec![egui::Event::Zoom(2.)]);
+        assert_eq!(canvas.zoom_percent(), 300);
+        run(&mut canvas, vec![key(egui::Key::Num0)]);
+        assert_eq!(canvas.zoom_percent(), 100);
+    }
+
+    /// Real mouse navigation changes only camera state, then drawing and selection use world coordinates.
+    #[test]
+    fn pan_zoom_then_draw_and_move() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(800., 600.));
+        let mut canvas = ShapeCanvas::default();
+        let pointer = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let run = |canvas: &mut ShapeCanvas, events: Vec<egui::Event>, mode: u8| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    focused: true,
+                    ..Default::default()
+                },
+                |ui| match mode {
+                    0 => {
+                        canvas.interact_navigation(ui, screen, &[], true);
+                    }
+                    1 => {
+                        canvas.interact(ui, screen, &[], Some(ShapeKind::Rectangle));
+                    }
+                    _ => canvas.interact_selection(ui, screen, &[], true),
+                },
+            );
+            output.textures_delta.clear();
+        };
+        let press = Pos2::new(300., 300.);
+        let release = Pos2::new(380., 340.);
+        run(
+            &mut canvas,
+            vec![
+                pointer(press, true),
+                egui::Event::PointerMoved(release),
+                pointer(release, false),
+            ],
+            0,
+        );
+        assert_eq!(canvas.camera.origin, Point::new(-80., -40.));
+        assert!(canvas.engine.scene().shapes().is_empty());
+        assert!(!canvas.engine.can_undo());
+        canvas.camera.zoom_at(screen, screen.min, 2.);
+        let view = canvas.view(screen);
+        let world_a = Point::new(20., 35.);
+        let world_b = Point::new(120., 85.);
+        let start = view.project(world_a);
+        let end = view.project(world_b);
+        run(
+            &mut canvas,
+            vec![
+                pointer(start, true),
+                egui::Event::PointerMoved(end),
+                pointer(end, false),
+            ],
+            1,
+        );
+        let original = canvas.engine.scene().shapes()[0];
+        assert_eq!(
+            original.bounds,
+            drawcraft_scene::Rect::from_points(world_a, world_b)
+        );
+        let center = canvas.view(screen).project(original.bounds.center());
+        let moved = center + egui::vec2(80., 40.);
+        run(
+            &mut canvas,
+            vec![
+                pointer(center, true),
+                egui::Event::PointerMoved(moved),
+                pointer(moved, false),
+            ],
+            2,
+        );
+        assert_eq!(
+            canvas.engine.scene().shapes()[0].bounds,
+            original.bounds + drawcraft_scene::Point::new(40., 20.).to_vec2()
+        );
+        // Camera gestures are never document history.
+        canvas.engine.undo();
+        assert_eq!(canvas.engine.scene().shapes(), &[original]);
+        assert_eq!(canvas.zoom_percent(), 200);
+    }
+
+    /// A small pan keeps a GPU texture; crossing the bounded cache rebuilds just once.
+    #[test]
+    fn pan_reuses_overscanned_canvas_texture() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(800., 600.));
+        let mut canvas = ShapeCanvas::default();
+        canvas
+            .engine
+            .begin_shape(ShapeKind::Rectangle, Point::new(20., 20.));
+        canvas.engine.update_shape(Point::new(100., 100.));
+        canvas.engine.finish_shape().unwrap();
+        canvas.engine.clear_selection();
+        let paint = |canvas: &mut ShapeCanvas| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| canvas.paint(ui, screen, Color32::BLACK),
+            );
+            let uploads = out.textures_delta.set.len();
+            out.textures_delta.clear();
+            uploads
+        };
+        assert!(paint(&mut canvas) > 0);
+        let key = canvas.key;
+        for _ in 0..40 {
+            canvas.camera.pan(egui::vec2(1., 1.));
+            assert_eq!(paint(&mut canvas), 0);
+            assert!(canvas.key == key);
+        }
+        canvas.camera.pan(egui::vec2(500., 500.));
+        assert!(paint(&mut canvas) > 0);
+        assert!(canvas.key != key);
+    }
+
+    /// Continuous zoom draws vectors without raster uploads at every scale and
+    /// retains the final-quality vector rendering after the gesture stops.
+    #[test]
+    fn zoom_reuses_texture_and_sharpens_after_idle() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(800., 600.));
+        let mut canvas = ShapeCanvas::default();
+        canvas
+            .engine
+            .begin_shape(ShapeKind::Rectangle, Point::new(20., 20.));
+        canvas.engine.update_shape(Point::new(100., 100.));
+        canvas.engine.finish_shape().unwrap();
+        canvas.engine.clear_selection();
+        let paint = |canvas: &mut ShapeCanvas| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| canvas.paint(ui, screen, Color32::BLACK),
+            );
+            let uploads = out.textures_delta.set.len();
+            out.textures_delta.clear();
+            uploads
+        };
+        assert!(paint(&mut canvas) > 0);
+        let initial = canvas.key;
+        canvas.begin_zoom_preview(0.);
+        // A substantial zoom-in paints vector paths instead of scaling the canvas texture.
+        for i in 1..=40 {
+            canvas
+                .camera
+                .zoom_at(screen, screen.center(), 1. + i as f32 * 0.05);
+            assert_eq!(paint(&mut canvas), 0);
+            assert!(canvas.key == initial);
+        }
+        // Wider views show all newly visible vectors immediately without rasterization.
+        let mut uploads = 0;
+        for i in 1..=40 {
+            canvas
+                .camera
+                .zoom_at(screen, screen.center(), 3. - i as f32 * 0.0625);
+            uploads += paint(&mut canvas);
+        }
+        assert_eq!(uploads, 0, "zoom-out uploaded textures");
+        assert!(canvas.key == initial);
+        // No idle-frame full-canvas upload: vectors are already sharp.
+        canvas.live_zoom = false;
+        assert_eq!(paint(&mut canvas), 0);
+        assert!(canvas.key == initial);
+        // The normal editing renderer can resume when actual document content changes.
+        canvas
+            .engine
+            .begin_shape(ShapeKind::Rectangle, Point::new(30., 20.));
+        canvas.engine.update_shape(Point::new(90., 100.));
+        canvas.engine.finish_shape().unwrap();
+        canvas.engine.clear_selection();
+        assert!(paint(&mut canvas) > 0);
+    }
+
+    /// Verify the live zoom painter emits real line geometry rather than a scaled
+    /// canvas image, including a mixed scene with an original image texture.
+    #[test]
+    fn live_zoom_paints_pen_and_lines_as_vectors_with_images() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(800., 600.));
+        let mut scene = drawcraft_scene::Scene::default();
+        scene
+            .add_pen(vec![Point::new(30., 30.), Point::new(60., 80.)])
+            .unwrap();
+        let image = drawcraft_scene::ImageAsset::from_rgba(1, 1, vec![255, 0, 0, 255]).unwrap();
+        scene
+            .add_image(image, drawcraft_scene::Rect::new(20., 20., 80., 100.))
+            .unwrap();
+        let mut canvas = ShapeCanvas::default();
+        canvas.open_document(scene).unwrap();
+        canvas
+            .engine
+            .begin_shape(ShapeKind::Line, Point::new(20., 20.));
+        canvas.engine.update_shape(Point::new(80., 100.));
+        canvas.engine.finish_shape().unwrap();
+        canvas.begin_zoom_preview(0.);
+        for zoom in [1., 1.5, 2.] {
+            canvas.camera.zoom_at(screen, screen.min, zoom);
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| canvas.paint(ui, screen, Color32::BLACK),
+            );
+            // Both pen and line remain vector paths and carry the zoomed logical width.
+            let paths = out.shapes.iter().filter(|s| {
+                matches!(&s.shape,
+                egui::Shape::Path(p) if (p.stroke.width - 2. * zoom).abs() < 0.001)
+            });
+            assert!(paths.count() >= 2);
+            // Only the first frame uploads original image pixels.
+            if zoom > 1. {
+                assert!(out.textures_delta.set.is_empty());
+            }
+            out.textures_delta.clear();
+        }
+    }
+
     /// Document shortcuts reach the engine through the real canvas adapter.
     #[test]
     fn history_keyboard_shortcuts() {

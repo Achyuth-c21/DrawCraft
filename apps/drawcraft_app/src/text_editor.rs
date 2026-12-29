@@ -1,5 +1,6 @@
 //! Native canvas text input, using the shared engine for committing and editing content.
 
+use super::canvas_view::View;
 use drawcraft_engine::Engine;
 use drawcraft_scene::{Point, Rect, Shape, transform};
 use eframe::egui::{self, Color32, FontId, Pos2, Rect as UiRect, Vec2};
@@ -53,7 +54,8 @@ impl TextEditor {
     }
 
     /// Escape cancels, Ctrl+Enter or a click outside commits, ordinary Enter inserts a new line.
-    pub(super) fn action(&self, ui: &egui::Ui, screen: UiRect) -> EditAction {
+    pub(super) fn action(&self, ui: &egui::Ui, view: impl Into<View>) -> EditAction {
+        let view = view.into();
         ui.input(|input| {
             if input.key_pressed(egui::Key::Escape) {
                 return EditAction::Cancel;
@@ -66,8 +68,7 @@ impl TextEditor {
                 && let (Some(bounds), Some(pos)) =
                     (self.selection_bounds, input.pointer.interact_pos())
             {
-                let delta = pos - screen.min;
-                let point = Point::new(f64::from(delta.x), f64::from(delta.y));
+                let point = view.unproject(pos);
                 if transform::hit_resize_handle(bounds, point).is_some()
                     || transform::rotation_handle(bounds).distance(point)
                         <= transform::HANDLE_HIT_RADIUS
@@ -95,16 +96,22 @@ impl TextEditor {
     }
 
     /// Present the editor at the canvas origin, not as a separate floating toolbar or dialog.
-    pub(super) fn paint(&mut self, ui: &mut egui::Ui, screen: UiRect, color: Color32) {
-        let origin = screen.min + egui::vec2(self.origin.x as f32, self.origin.y as f32);
-        let font = FontId::proportional(drawcraft_render::TEXT_SIZE);
+    pub(super) fn paint(&mut self, ui: &mut egui::Ui, view: impl Into<View>, color: Color32) {
+        let view = view.into();
+        let origin = view.project(self.origin);
+        let font = FontId::proportional(view.length(drawcraft_render::TEXT_SIZE));
         // Auto text has unconstrained horizontal input; manually resized boxes wrap at their width.
         let (w, h) = drawcraft_render::measure_reflow_text(&self.content, self.fixed_width);
         let width = self
             .fixed_width
-            .map_or((w as f32 + 4.).max(24.), |w| w as f32);
-        let height = (h as f32 + 8.).max(drawcraft_render::TEXT_SIZE * 1.4);
-        let wrap = self.fixed_width.map(|w| w as f32).unwrap_or(f32::INFINITY);
+            .map_or(view.length((w as f32 + 4.).max(24.)), |w| {
+                view.length(w as f32)
+            });
+        let height = view.length((h as f32 + 8.).max(drawcraft_render::TEXT_SIZE * 1.4));
+        let wrap = self
+            .fixed_width
+            .map(|w| view.length(w as f32))
+            .unwrap_or(f32::INFINITY);
         let mut layouter = |ui: &egui::Ui, text: &dyn egui::TextBuffer, _: f32| {
             let job =
                 egui::text::LayoutJob::simple(text.as_str().to_owned(), font.clone(), color, wrap);
@@ -134,25 +141,26 @@ impl TextEditor {
         // Use the same measured text bounds as the committed object so its handles stay put
         // when typing ends. An empty editor uses its minimal input rectangle until text exists.
         let bounds = if self.content.is_empty() {
-            let min = response.rect.min - screen.min;
-            let max = response.rect.max - screen.min;
-            Rect::new(min.x as f64, min.y as f64, max.x as f64, max.y as f64)
+            Rect::from_points(
+                view.unproject(response.rect.min),
+                view.unproject(response.rect.max),
+            )
         } else {
             self.measured_bounds()
         };
         let outline = transform::selection_bounds(bounds);
-        let screen_point = |point: Point| screen.min + egui::vec2(point.x as f32, point.y as f32);
+        let screen_point = |point: Point| view.project(point);
         let outline = UiRect::from_min_max(
             screen_point(Point::new(outline.x0, outline.y0)),
             screen_point(Point::new(outline.x1, outline.y1)),
         );
         let painter = ui.painter();
-        let stroke = egui::Stroke::new(1., color);
+        let stroke = egui::Stroke::new(view.length(1.), color);
         painter.rect_stroke(outline, 0., stroke, egui::StrokeKind::Middle);
         // Match the existing outlined squares and separate rotation circle in both themes.
         let surface = if color.r() > 128 { 23 } else { 255 };
         let fill = Color32::from_gray(surface);
-        let radius = transform::HANDLE_RADIUS as f32;
+        let radius = view.length(transform::HANDLE_RADIUS as f32);
         for corner in transform::Corner::ALL {
             let point = screen_point(transform::corner_handle(bounds, corner));
             painter.rect(

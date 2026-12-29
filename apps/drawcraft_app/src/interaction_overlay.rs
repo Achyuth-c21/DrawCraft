@@ -1,5 +1,6 @@
 //! Low-latency live object rendering, preserving scene stacking order.
 
+use super::canvas_view::{RasterRegion, View};
 use drawcraft_engine::Engine;
 use drawcraft_scene::{
     Point, Rect as CanvasRect, Shape, ShapeKind, segment::Segment, table::Table, transform,
@@ -12,6 +13,7 @@ struct LayerKey {
     id: u64,
     revision: u64,
     size: [u32; 2],
+    origin: [u64; 2],
     density: u32,
     color: Color32,
 }
@@ -41,6 +43,7 @@ struct LocalContent {
 #[derive(Default)]
 pub(super) struct InteractionOverlay {
     key: Option<LayerKey>,
+    region: Option<RasterRegion>,
     image: Option<(u64, egui::TextureHandle)>,
     content: Option<LocalContent>,
     below: Option<egui::TextureHandle>,
@@ -59,20 +62,26 @@ impl InteractionOverlay {
     pub(super) fn paint(
         &mut self,
         ui: &egui::Ui,
-        screen: Rect,
+        view: impl Into<View>,
         color: Color32,
         engine: &Engine,
         shape: Shape,
     ) {
-        let density = ui.ctx().pixels_per_point();
-        let size = [
-            (screen.width() * density).ceil() as u32,
-            (screen.height() * density).ceil() as u32,
-        ];
+        let view = view.into();
+        let screen = view.screen;
+        let dpi = ui.ctx().pixels_per_point();
+        let region = match self.region {
+            Some(region) if region.covers(view, dpi) => region,
+            _ => RasterRegion::for_view(view, dpi),
+        };
+        self.region = Some(region);
+        let size = region.size;
+        let density = region.density;
         let key = LayerKey {
             id: shape.id,
             revision: engine.interaction_layer_revision(),
             size,
+            origin: [region.origin.x.to_bits(), region.origin.y.to_bits()],
             density: density.to_bits(),
             color,
         };
@@ -97,16 +106,19 @@ impl InteractionOverlay {
         if self.key != Some(key) {
             // Split by scene order so overlap with existing shapes remains identical during dragging.
             let layer = |above| {
-                drawcraft_render::render_scene(
+                drawcraft_render::render_scene_view(
                     engine.scene(),
                     Some(drawcraft_render::Preview::InteractionLayer {
                         id: shape.id,
                         above,
                     }),
                     None,
-                    size[0],
-                    size[1],
-                    density,
+                    drawcraft_render::RenderViewport {
+                        width: size[0],
+                        height: size[1],
+                        pixels_per_point: density,
+                        origin: region.origin,
+                    },
                     color.to_array(),
                 )
                 .map(|pixmap| {
@@ -134,7 +146,7 @@ impl InteractionOverlay {
             if let Some(texture) = texture {
                 painter.image(
                     texture.id(),
-                    screen,
+                    region.screen_rect(view),
                     Rect::from_min_max(Pos2::ZERO, Pos2::new(1., 1.)),
                     Color32::WHITE,
                 );
@@ -146,15 +158,15 @@ impl InteractionOverlay {
             self.image = None;
             self.content = None;
             let points = engine.scene().segment_points(shape);
-            paint_segment(&painter, screen, shape.kind, &points, color);
+            paint_segment(&painter, view, shape.kind, &points, color);
             draw_layer(&self.above);
-            paint_segment_handles(&painter, screen, &points, color);
+            paint_segment_handles(&painter, view, &points, color);
         } else {
             match shape.kind {
                 ShapeKind::Image => {
                     self.content = None;
                     if let Some((_, texture)) = &self.image {
-                        painter.add(image_mesh(shape, screen, texture.id()));
+                        painter.add(image_mesh(shape, view, texture.id()));
                     }
                 }
                 ShapeKind::Text if engine.scene().text_wraps(shape.id) => {
@@ -162,38 +174,47 @@ impl InteractionOverlay {
                     self.image = None;
                     self.content = None;
                     if let Some(text) = engine.scene().text(shape.id) {
-                        paint_reflowed_text(&painter, screen, shape, text, color);
+                        paint_reflowed_text(&painter, view, shape, text, color);
                     }
                 }
                 ShapeKind::Text | ShapeKind::Table => {
                     self.image = None;
-                    self.paint_content(ui, screen, color, engine, shape);
+                    self.paint_content(ui, view, color, engine, shape);
                 }
                 ShapeKind::Pen => {
                     self.image = None;
                     self.content = None;
-                    paint_pen(&painter, screen, engine.scene().pen_points(shape), color);
+                    paint_pen(&painter, view, engine.scene().pen_points(shape), color);
                 }
                 _ => {
                     self.image = None;
                     self.content = None;
-                    paint_area(&painter, screen, shape, color);
+                    paint_area(&painter, view, shape, color);
                 }
             }
             draw_layer(&self.above);
-            paint_handles(&painter, shape, screen, color);
+            paint_handles(&painter, shape, view, color);
         }
     }
     /// Repaint only changed text/table content, not every object behind it.
     fn paint_content(
         &mut self,
         ui: &egui::Ui,
-        screen: Rect,
+        view: View,
         color: Color32,
         engine: &Engine,
         shape: Shape,
     ) {
-        let density = ui.ctx().pixels_per_point();
+        let current_density = view.density(ui.ctx().pixels_per_point());
+        // During a zoom gesture, move the existing local texture; redraw at native density on settle.
+        let density = if view.live_zoom {
+            self.content
+                .as_ref()
+                .filter(|c| c.key.id == shape.id)
+                .map_or(current_density, |c| f32::from_bits(c.key.density))
+        } else {
+            current_density
+        };
         let key = ContentKey {
             id: shape.id,
             kind: shape.kind,
@@ -238,11 +259,138 @@ impl InteractionOverlay {
                 bounds: CanvasRect::from_center_size(shape.bounds.center(), content.extent),
                 ..shape
             };
-            ui.painter().with_clip_rect(screen).add(image_mesh(
+            ui.painter().with_clip_rect(view.screen).add(image_mesh(
                 padded,
-                screen,
+                view,
                 content.texture.id(),
             ));
+        }
+    }
+}
+
+/// Camera-only rendering keeps ink as vectors, retaining per-object textures for
+/// content that already needs pixels. The scene's stacking order is unchanged.
+#[derive(Default)]
+pub(super) struct NavigationOverlay {
+    // Scene revisions invalidate content, but camera changes never do.
+    key: Option<(u64, Color32)>,
+    textures: std::collections::HashMap<u64, (egui::TextureHandle, (f64, f64))>,
+}
+
+impl NavigationOverlay {
+    /// Release temporary content pixels after the gesture; regular editing uses its own cache.
+    pub(super) fn clear(&mut self) {
+        self.textures.clear();
+        self.key = None;
+    }
+
+    /// Vector/image-only navigation is already final-quality, so do not fall back
+    /// to an expensive full-canvas repaint just because the user's fingers stopped.
+    pub(super) fn can_keep(&self, engine: &Engine, color: Color32) -> bool {
+        self.key == Some((engine.revision(), color))
+            && engine
+                .scene()
+                .shapes()
+                .iter()
+                .all(|s| !matches!(s.kind, ShapeKind::Text | ShapeKind::Table))
+    }
+
+    /// Render current geometry directly instead of enlarging an old canvas bitmap.
+    pub(super) fn paint(&mut self, ui: &egui::Ui, view: View, color: Color32, engine: &Engine) {
+        let scene = engine.scene();
+        let key = (engine.revision(), color);
+        if self.key != Some(key) {
+            self.clear();
+            self.key = Some(key);
+        }
+        let painter = ui.painter().with_clip_rect(view.screen);
+        let visible = view.world_rect();
+        for shape in scene.shapes().iter().copied() {
+            // Conservative rotated bounds also allow for arrowheads and stroke caps.
+            let b = shape.bounds;
+            let radius = b.width().hypot(b.height()) * 0.5 + 32.;
+            let extent = CanvasRect::from_center_size(b.center(), (radius * 2., radius * 2.));
+            if visible.intersect(extent).area() <= 0. {
+                continue;
+            }
+            match shape.kind {
+                ShapeKind::Pen => paint_pen(&painter, view, scene.pen_points(shape), color),
+                ShapeKind::Line | ShapeKind::Arrow => {
+                    paint_segment(
+                        &painter,
+                        view,
+                        shape.kind,
+                        &scene.segment_points(shape),
+                        color,
+                    );
+                }
+                ShapeKind::Rectangle | ShapeKind::Triangle | ShapeKind::Circle => {
+                    paint_area(&painter, view, shape, color);
+                }
+                ShapeKind::Image | ShapeKind::Text | ShapeKind::Table => {
+                    // Images retain original pixels; text and table textures are bounded
+                    // per object, never a full-canvas allocation per scroll event.
+                    if let std::collections::hash_map::Entry::Vacant(entry) =
+                        self.textures.entry(shape.id)
+                    {
+                        let content = if shape.kind == ShapeKind::Image {
+                            scene.image(shape.id).map(|asset| {
+                                let image = egui::ColorImage::from_rgba_premultiplied(
+                                    [asset.width() as usize, asset.height() as usize],
+                                    asset.pixels(),
+                                );
+                                (image, (b.width(), b.height()))
+                            })
+                        } else {
+                            // Modest supersampling keeps nearby content readable during the gesture.
+                            let density = (view.density(ui.ctx().pixels_per_point()) * 1.5).max(1.);
+                            drawcraft_render::render_local_content(
+                                scene,
+                                shape,
+                                density,
+                                color.to_array(),
+                            )
+                            .map(|(pixmap, extent)| {
+                                let image = egui::ColorImage::from_rgba_premultiplied(
+                                    [pixmap.width() as usize, pixmap.height() as usize],
+                                    pixmap.data(),
+                                );
+                                (image, extent)
+                            })
+                        };
+                        if let Some((image, extent)) = content {
+                            entry.insert((
+                                ui.ctx().load_texture(
+                                    "drawcraft.navigation-content",
+                                    image,
+                                    egui::TextureOptions::LINEAR,
+                                ),
+                                extent,
+                            ));
+                        }
+                    }
+                    if let Some((texture, extent)) = self.textures.get(&shape.id) {
+                        let padded = Shape {
+                            bounds: CanvasRect::from_center_size(b.center(), *extent),
+                            ..shape
+                        };
+                        painter.add(image_mesh(padded, view, texture.id()));
+                    }
+                }
+            }
+        }
+        // Selection handles remain interactive and vector-sharp above all document layers.
+        if let Some(shape) = scene
+            .shapes()
+            .iter()
+            .find(|s| Some(s.id) == engine.selected())
+            .copied()
+        {
+            if shape.kind.is_segment() {
+                paint_segment_handles(&painter, view, &scene.segment_points(shape), color);
+            } else {
+                paint_handles(&painter, shape, view, color);
+            }
         }
     }
 }
@@ -251,7 +399,7 @@ impl InteractionOverlay {
 /// Only visible lines get a galley, so narrowing a long paragraph cannot create a giant bitmap.
 fn paint_reflowed_text(
     painter: &egui::Painter,
-    screen: Rect,
+    view: View,
     shape: Shape,
     text: &str,
     color: Color32,
@@ -259,8 +407,14 @@ fn paint_reflowed_text(
     let bounds = shape.bounds;
     for line in drawcraft_render::text_reflow_lines(text, bounds.width()) {
         if shape.angle.abs() < 1e-9
-            && (screen.min.y + bounds.y0 as f32 + line.bottom < screen.top()
-                || screen.min.y + bounds.y0 as f32 + line.top > screen.bottom())
+            && (view
+                .project(Point::new(bounds.x0, bounds.y0 + f64::from(line.bottom)))
+                .y
+                < view.screen.top()
+                || view
+                    .project(Point::new(bounds.x0, bounds.y0 + f64::from(line.top)))
+                    .y
+                    > view.screen.bottom())
         {
             continue;
         }
@@ -273,7 +427,7 @@ fn paint_reflowed_text(
         }
         let galley = painter.layout_no_wrap(
             line_text.to_owned(),
-            egui::FontId::proportional(drawcraft_render::TEXT_SIZE),
+            egui::FontId::proportional(view.length(drawcraft_render::TEXT_SIZE)),
             color,
         );
         // Align baseline with Parley's actual line metrics, including explicit line breaks.
@@ -284,10 +438,10 @@ fn paint_reflowed_text(
             .unwrap_or(0.);
         let pos = screen_point(
             shape,
-            screen,
+            view,
             Point::new(
                 bounds.x0 + f64::from(line.left),
-                bounds.y0 + f64::from(line.baseline - baseline),
+                bounds.y0 + f64::from(line.baseline - baseline / view.camera.zoom),
             ),
         );
         painter
@@ -296,10 +450,10 @@ fn paint_reflowed_text(
 }
 
 /// Draw simple shapes directly using the same local geometry and rotation as the renderer.
-pub(super) fn paint_area(painter: &egui::Painter, screen: Rect, shape: Shape, color: Color32) {
+pub(super) fn paint_area(painter: &egui::Painter, view: View, shape: Shape, color: Color32) {
     let b = shape.bounds;
-    let p = |x, y| screen_point(shape, screen, Point::new(x, y));
-    let stroke = egui::Stroke::new(2., color);
+    let p = |x, y| screen_point(shape, view, Point::new(x, y));
+    let stroke = egui::Stroke::new(view.length(2.), color);
     if b.width() <= 0. || b.height() <= 0. {
         return;
     }
@@ -310,7 +464,7 @@ pub(super) fn paint_area(painter: &egui::Painter, screen: Rect, shape: Shape, co
         ShapeKind::Triangle => vec![p(b.center().x, b.y0), p(b.x1, b.y1), p(b.x0, b.y1)],
         ShapeKind::Circle => {
             // An adaptive polygon retains smooth ellipses even during interactive rotation.
-            let n = ((b.width().max(b.height()) * 0.5).sqrt() * 8.)
+            let n = ((b.width().max(b.height()) * 0.5 * f64::from(view.camera.zoom)).sqrt() * 8.)
                 .ceil()
                 .clamp(32., 256.) as usize;
             (0..n)
@@ -342,20 +496,21 @@ pub(super) fn paint_area(painter: &egui::Painter, screen: Rect, shape: Shape, co
 /// Draw selected freehand ink directly from the same transformed samples used by hit testing.
 pub(super) fn paint_pen(
     painter: &egui::Painter,
-    screen: Rect,
+    view: View,
     points: impl Iterator<Item = Point>,
     color: Color32,
 ) {
-    let positions: Vec<_> = points
-        .map(|p| screen.min + egui::vec2(p.x as f32, p.y as f32))
-        .collect();
+    let positions: Vec<_> = points.map(|p| view.project(p)).collect();
     if let (Some(first), Some(last)) = (positions.first().copied(), positions.last().copied()) {
         if positions.len() > 1 {
-            painter.add(egui::Shape::line(positions, egui::Stroke::new(2., color)));
+            painter.add(egui::Shape::line(
+                positions,
+                egui::Stroke::new(view.length(2.), color),
+            ));
         }
-        painter.circle_filled(first, 1., color);
+        painter.circle_filled(first, view.length(1.), color);
         if last != first {
-            painter.circle_filled(last, 1., color);
+            painter.circle_filled(last, view.length(1.), color);
         }
     }
 }
@@ -363,13 +518,13 @@ pub(super) fn paint_pen(
 /// Paint a live line/arrow using the same ordered points and final arrowhead as the CPU renderer.
 pub(super) fn paint_segment(
     painter: &egui::Painter,
-    screen: Rect,
+    view: View,
     kind: ShapeKind,
     points: &[Point],
     color: Color32,
 ) {
-    let project = |point: Point| screen.min + egui::vec2(point.x as f32, point.y as f32);
-    let stroke = egui::Stroke::new(2., color);
+    let project = |point: Point| view.project(point);
+    let stroke = egui::Stroke::new(view.length(2.), color);
     if points.len() >= 2 {
         painter.add(egui::Shape::line(
             points.iter().copied().map(project).collect(),
@@ -390,18 +545,23 @@ pub(super) fn paint_segment(
 }
 
 /// Midpoint and vertex dots follow the real path, retaining the approved hollow handle style.
-fn paint_segment_handles(painter: &egui::Painter, screen: Rect, points: &[Point], color: Color32) {
-    let project = |point: Point| screen.min + egui::vec2(point.x as f32, point.y as f32);
-    let stroke = egui::Stroke::new(1., color);
+fn paint_segment_handles(painter: &egui::Painter, view: View, points: &[Point], color: Color32) {
+    let project = |point: Point| view.project(point);
+    let stroke = egui::Stroke::new(view.length(1.), color);
     let fill = Color32::from_gray(if color.r() > 128 { 23 } else { 255 });
     // Draw small midpoints first, then actual vertices so they remain visually distinct.
     for pair in points.windows(2) {
-        painter.circle(project(pair[0].midpoint(pair[1])), 3., fill, stroke);
+        painter.circle(
+            project(pair[0].midpoint(pair[1])),
+            view.length(3.),
+            fill,
+            stroke,
+        );
     }
     for point in points {
         painter.circle(
             project(*point),
-            transform::HANDLE_RADIUS as f32,
+            view.length(transform::HANDLE_RADIUS as f32),
             fill,
             stroke,
         );
@@ -409,13 +569,14 @@ fn paint_segment_handles(painter: &egui::Painter, screen: Rect, points: &[Point]
 }
 
 /// Convert shared canvas geometry to rotated logical screen positions.
-fn screen_point(shape: Shape, screen: Rect, p: Point) -> Pos2 {
+fn screen_point(shape: Shape, view: View, p: Point) -> Pos2 {
     let point = transform::rotate_point(p, shape.bounds.center(), shape.angle);
-    screen.min + egui::vec2(point.x as f32, point.y as f32)
+    view.project(point)
 }
 
 /// A four-corner textured quad is enough to update the entire image transform on the GPU.
-fn image_mesh(shape: Shape, screen: Rect, texture: egui::TextureId) -> egui::Mesh {
+fn image_mesh(shape: Shape, view: impl Into<View>, texture: egui::TextureId) -> egui::Mesh {
+    let view = view.into();
     let b = shape.bounds;
     let corners = [
         (Point::new(b.x0, b.y0), Pos2::new(0., 0.)),
@@ -426,7 +587,7 @@ fn image_mesh(shape: Shape, screen: Rect, texture: egui::TextureId) -> egui::Mes
     let mut mesh = egui::Mesh::with_texture(texture);
     mesh.vertices
         .extend(corners.map(|(point, uv)| egui::epaint::Vertex {
-            pos: screen_point(shape, screen, point),
+            pos: screen_point(shape, view, point),
             uv,
             color: Color32::WHITE,
         }));
@@ -435,10 +596,10 @@ fn image_mesh(shape: Shape, screen: Rect, texture: egui::TextureId) -> egui::Mes
 }
 
 /// Reproduce the shared selection geometry with vector drawing rather than rasterizing the canvas.
-fn paint_handles(painter: &egui::Painter, shape: Shape, screen: Rect, color: Color32) {
+fn paint_handles(painter: &egui::Painter, shape: Shape, view: View, color: Color32) {
     let b = transform::selection_bounds(shape.bounds);
-    let project = |p| screen_point(shape, screen, p);
-    let stroke = egui::Stroke::new(1., color);
+    let project = |p| screen_point(shape, view, p);
+    let stroke = egui::Stroke::new(view.length(1.), color);
     let fill = Color32::from_gray(if color.r() > 128 { 23 } else { 255 });
     let outline = [
         Point::new(b.x0, b.y0),
@@ -476,7 +637,7 @@ fn paint_handles(painter: &egui::Painter, shape: Shape, screen: Rect, color: Col
     // The same unconnected rotation dot follows the object angle.
     painter.circle(
         project(transform::rotation_handle(shape.bounds)),
-        radius as f32,
+        view.length(radius as f32),
         fill,
         stroke,
     );

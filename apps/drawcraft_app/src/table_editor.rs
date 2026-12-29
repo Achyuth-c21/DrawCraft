@@ -1,4 +1,5 @@
 //! Native multiline cell input; the engine owns live content and derived bounds.
+use super::canvas_view::View;
 use drawcraft_engine::Engine;
 use drawcraft_scene::{Point, Shape, table::Table, transform};
 use eframe::egui::{self, Color32, Rect, Vec2};
@@ -15,11 +16,11 @@ pub(super) struct TableEditor {
 }
 
 impl TableEditor {
-    pub(super) fn new(engine: &Engine, shape: Shape, point: Point, screen: Rect) -> Option<Self> {
+    pub(super) fn new(engine: &Engine, shape: Shape, point: Point, view: View) -> Option<Self> {
         let table = engine.scene().table(shape.id)?;
         let (row, col) = table.cell_at(shape, point)?;
         let text = table.cell(row, col)?.to_owned();
-        let rect = Self::cell_rect(engine, shape.id, row, col, screen)?;
+        let rect = Self::cell_rect(engine, shape.id, row, col, view)?;
         Some(Self {
             id: shape.id,
             row,
@@ -31,23 +32,29 @@ impl TableEditor {
     }
 
     /// Read current geometry each frame, so an auto-grown column and row also grow the editor.
-    fn cell_rect(engine: &Engine, id: u64, row: usize, col: usize, screen: Rect) -> Option<Rect> {
+    fn cell_rect(engine: &Engine, id: u64, row: usize, col: usize, view: View) -> Option<Rect> {
         let shape = *engine.scene().shapes().iter().find(|s| s.id == id)?;
         let cell = engine
             .scene()
             .table(id)?
             .cell_bounds(shape.bounds, row, col)?;
         let center = transform::rotate_point(cell.center(), shape.bounds.center(), shape.angle);
-        let center = screen.min + egui::vec2(center.x as f32, center.y as f32);
+        let center = view.project(center);
         Some(
-            Rect::from_center_size(center, Vec2::new(cell.width() as f32, cell.height() as f32))
-                .shrink(Table::PADDING as f32),
+            Rect::from_center_size(
+                center,
+                Vec2::new(
+                    view.length(cell.width() as f32),
+                    view.length(cell.height() as f32),
+                ),
+            )
+            .shrink(view.length(Table::PADDING as f32)),
         )
     }
 
     /// Enter inserts a newline; Ctrl+Enter or an outside click saves, Escape cancels.
-    pub(super) fn finish(&mut self, engine: &Engine, ui: &egui::Ui, screen: Rect) -> Option<bool> {
-        self.rect = Self::cell_rect(engine, self.id, self.row, self.col, screen)?;
+    pub(super) fn finish(&mut self, engine: &Engine, ui: &egui::Ui, view: View) -> Option<bool> {
+        self.rect = Self::cell_rect(engine, self.id, self.row, self.col, view)?;
         ui.input(|input| {
             if input.key_pressed(egui::Key::Escape) {
                 Some(false)
@@ -66,7 +73,13 @@ impl TableEditor {
     }
 
     /// Native multiline input supports selection and text undo; the same engine updates track geometry.
-    pub(super) fn paint(&mut self, engine: &mut Engine, ui: &mut egui::Ui, color: Color32) {
+    pub(super) fn paint(
+        &mut self,
+        engine: &mut Engine,
+        ui: &mut egui::Ui,
+        color: Color32,
+        view: View,
+    ) {
         let id = ui
             .scope_id()
             .with(("table-cell", self.id, self.row, self.col));
@@ -81,7 +94,14 @@ impl TableEditor {
         // egui defaults multiline widgets to wrapping at the widget width. Override that for auto columns.
         // Explicit newlines remain valid in both modes; soft wrapping is permitted only in constrained columns.
         let mut layouter = |ui: &egui::Ui, text: &dyn egui::TextBuffer, width: f32| {
-            cell_galley(ui, text.as_str(), width, wraps, color)
+            cell_galley_scaled(
+                ui,
+                text.as_str(),
+                width,
+                wraps,
+                color,
+                view.length(drawcraft_render::TEXT_SIZE),
+            )
         };
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
         child.set_clip_rect(rect.intersect(ui.clip_rect()));
@@ -89,7 +109,9 @@ impl TableEditor {
             rect,
             egui::TextEdit::multiline(&mut self.text)
                 .id(id)
-                .font(egui::FontId::proportional(drawcraft_render::TEXT_SIZE))
+                .font(egui::FontId::proportional(
+                    view.length(drawcraft_render::TEXT_SIZE),
+                ))
                 .text_color(color)
                 .margin(egui::Margin::ZERO)
                 .frame(egui::Frame::NONE)
@@ -123,6 +145,7 @@ impl TableEditor {
 }
 
 /// Native editing uses the same automatic-vs-constrained policy as saved glyph rendering.
+#[cfg(test)]
 fn cell_galley(
     ui: &egui::Ui,
     text: &str,
@@ -130,10 +153,22 @@ fn cell_galley(
     wraps: bool,
     color: Color32,
 ) -> std::sync::Arc<egui::Galley> {
+    cell_galley_scaled(ui, text, width, wraps, color, drawcraft_render::TEXT_SIZE)
+}
+
+/// Fit the native cell widget to the same zoom as saved canvas text.
+fn cell_galley_scaled(
+    ui: &egui::Ui,
+    text: &str,
+    width: f32,
+    wraps: bool,
+    color: Color32,
+    font_size: f32,
+) -> std::sync::Arc<egui::Galley> {
     let width = if wraps { width.max(1.) } else { f32::INFINITY };
     let job = egui::text::LayoutJob::simple(
         text.to_owned(),
-        egui::FontId::proportional(drawcraft_render::TEXT_SIZE),
+        egui::FontId::proportional(font_size),
         color,
         width,
     );

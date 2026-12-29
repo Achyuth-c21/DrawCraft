@@ -1,0 +1,300 @@
+//! Desktop viewport transforms: document geometry remains in world coordinates.
+use drawcraft_scene::{Point, Rect as WorldRect};
+use eframe::egui::{self, Pos2, Rect, Vec2};
+
+/// The world coordinate at the viewport's top-left and its logical screen scale.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Camera {
+    pub origin: Point,
+    pub zoom: f32,
+}
+impl Default for Camera {
+    fn default() -> Self {
+        Self {
+            origin: Point::ZERO,
+            zoom: 1.,
+        }
+    }
+}
+impl Camera {
+    /// Translate screen drag motion to the inverse world-space camera movement.
+    pub fn pan(&mut self, delta: Vec2) {
+        if delta.is_finite() {
+            self.origin.x -= f64::from(delta.x / self.zoom);
+            self.origin.y -= f64::from(delta.y / self.zoom);
+        }
+    }
+    /// Keep the world point under the mouse (or viewport center) stationary during zoom.
+    pub fn zoom_at(&mut self, screen: Rect, anchor: Pos2, zoom: f32) {
+        if !zoom.is_finite() || !anchor.is_finite() {
+            return;
+        }
+        let world = self.view(screen).unproject(anchor);
+        self.zoom = zoom.clamp(0.1, 5.);
+        let offset = anchor - screen.min;
+        self.origin = Point::new(
+            world.x - f64::from(offset.x / self.zoom),
+            world.y - f64::from(offset.y / self.zoom),
+        );
+    }
+    pub fn view(self, screen: Rect) -> View {
+        View {
+            screen,
+            camera: self,
+            live_zoom: false,
+        }
+    }
+}
+
+/// A frozen frame transform for both input and painting.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct View {
+    pub screen: Rect,
+    pub camera: Camera,
+    // While zoom is active, scale the existing GPU texture until the view settles.
+    pub live_zoom: bool,
+}
+impl From<Rect> for View {
+    /// Identity mapping for ordinary 100% headless canvas tests.
+    fn from(screen: Rect) -> Self {
+        Camera::default().view(screen)
+    }
+}
+impl View {
+    pub fn project(self, p: Point) -> Pos2 {
+        self.screen.min
+            + egui::vec2(
+                (p.x - self.camera.origin.x) as f32 * self.camera.zoom,
+                (p.y - self.camera.origin.y) as f32 * self.camera.zoom,
+            )
+    }
+    pub fn unproject(self, p: Pos2) -> Point {
+        let d = (p - self.screen.min) / self.camera.zoom;
+        Point::new(
+            self.camera.origin.x + f64::from(d.x),
+            self.camera.origin.y + f64::from(d.y),
+        )
+    }
+    pub fn world_rect(self) -> WorldRect {
+        WorldRect::from_points(
+            self.unproject(self.screen.min),
+            self.unproject(self.screen.max),
+        )
+    }
+    pub fn project_rect(self, r: WorldRect) -> Rect {
+        Rect::from_min_max(
+            self.project(Point::new(r.x0, r.y0)),
+            self.project(Point::new(r.x1, r.y1)),
+        )
+    }
+    /// Base logical lengths scale with zoom; density also includes the operating system scale.
+    pub fn length(self, n: f32) -> f32 {
+        n * self.camera.zoom
+    }
+    pub fn density(self, dpi: f32) -> f32 {
+        dpi * self.camera.zoom
+    }
+}
+
+/// Overscanned world raster lets hand-drag navigation shift a cached texture instead of
+/// repainting the scene per pointer event. Rebuild only when the view exceeds its margin.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct RasterRegion {
+    pub origin: Point,
+    pub size: [u32; 2],
+    pub density: f32,
+    viewport_size: [u32; 2],
+}
+impl RasterRegion {
+    pub fn for_view(view: View, dpi: f32) -> Self {
+        let screen_size = [
+            (view.screen.width() * dpi).ceil() as u32,
+            (view.screen.height() * dpi).ceil() as u32,
+        ];
+        // During zoom-out a sharp texture can run out of coverage. Fill a broad
+        // world region at quarter density so newly visible ink appears immediately
+        // without paying for a full-resolution viewport on successive input frames.
+        if view.live_zoom {
+            let density = view.density(dpi) * 0.25;
+            let size = [
+                screen_size[0].div_ceil(2).max(1),
+                screen_size[1].div_ceil(2).max(1),
+            ];
+            let center = view.world_rect().center();
+            return Self {
+                origin: Point::new(
+                    center.x - f64::from(size[0]) / (2. * f64::from(density)),
+                    center.y - f64::from(size[1]) / (2. * f64::from(density)),
+                ),
+                size,
+                density,
+                viewport_size: screen_size,
+            };
+        }
+        // Limit the extra margin to protect memory on large monitors.
+        let margin = [(screen_size[0] / 4).min(512), (screen_size[1] / 4).min(512)];
+        let density = view.density(dpi);
+        let origin = Point::new(
+            view.camera.origin.x - f64::from(margin[0] as f32 / density),
+            view.camera.origin.y - f64::from(margin[1] as f32 / density),
+        );
+        Self {
+            origin,
+            size: [
+                screen_size[0] + 2 * margin[0],
+                screen_size[1] + 2 * margin[1],
+            ],
+            density,
+            viewport_size: screen_size,
+        }
+    }
+    pub fn world_rect(self) -> WorldRect {
+        WorldRect::from_origin_size(
+            self.origin,
+            (
+                f64::from(self.size[0]) / f64::from(self.density),
+                f64::from(self.size[1]) / f64::from(self.density),
+            ),
+        )
+    }
+    pub fn covers(self, view: View, dpi: f32) -> bool {
+        let visible = view.world_rect();
+        let r = self.world_rect();
+        // Reuse any covering texture during navigation, regardless of zoom ratio.
+        // On the first idle frame require the exact density again for crisp ink.
+        (self.density == view.density(dpi) || view.live_zoom)
+            && self.viewport_size
+                == [
+                    (view.screen.width() * dpi).ceil() as u32,
+                    (view.screen.height() * dpi).ceil() as u32,
+                ]
+            && visible.x0 >= r.x0 - 1e-4
+            && visible.y0 >= r.y0 - 1e-4
+            && visible.x1 <= r.x1 + 1e-4
+            && visible.y1 <= r.y1 + 1e-4
+    }
+    pub fn screen_rect(self, view: View) -> Rect {
+        view.project_rect(self.world_rect())
+    }
+}
+
+/// The approved grid uses solid 100-point major lines and dashed 20-point subdivisions.
+/// Draw one repeating tile on the GPU, rather than thousands of line segments per pan frame.
+pub(super) fn paint_grid(painter: &egui::Painter, view: View, color: egui::Color32) {
+    let mut step = 20.;
+    while step * f64::from(view.camera.zoom) < 8. {
+        step *= 2.;
+    }
+    let tile_world = step * 5.;
+    let world = view.world_rect();
+    let id = egui::Id::unique("drawcraft.world-grid.tile");
+    let cached = painter
+        .ctx()
+        .data_mut(|data| data.get_temp::<(egui::Color32, egui::TextureHandle)>(id));
+    let texture = match cached {
+        Some((stored, texture)) if stored == color => texture,
+        _ => {
+            let texture = painter.ctx().load_texture(
+                "DrawCraft approved grid",
+                grid_tile(color),
+                egui::TextureOptions::LINEAR_REPEAT,
+            );
+            painter
+                .ctx()
+                .data_mut(|data| data.insert_temp(id, (color, texture.clone())));
+            texture
+        }
+    };
+    // Keep UVs near zero at large or negative world origins without changing the grid phase.
+    let u = (world.x0 / tile_world).rem_euclid(1.) as f32;
+    let v = (world.y0 / tile_world).rem_euclid(1.) as f32;
+    let uv = Rect::from_min_max(
+        Pos2::new(u, v),
+        Pos2::new(
+            u + (world.width() / tile_world) as f32,
+            v + (world.height() / tile_world) as f32,
+        ),
+    );
+    painter
+        .with_clip_rect(view.screen)
+        .image(texture.id(), view.screen, uv, egui::Color32::WHITE);
+}
+
+/// Pre-rasterize the actual FigCraft grid design with 2× coverage for crisp scaling.
+fn grid_tile(theme: egui::Color32) -> egui::ColorImage {
+    const N: usize = 200;
+    let light = theme.r() > 128;
+    let minor = if light {
+        egui::Color32::from_gray(229)
+    } else {
+        theme
+    };
+    let major = if light {
+        egui::Color32::from_gray(221)
+    } else {
+        egui::Color32::from_rgb(61, 64, 71)
+    };
+    let mut pixels = Vec::with_capacity(N * N);
+    for y in 0..N {
+        for x in 0..N {
+            let x = (x as f64 + 0.5) / 2.;
+            let y = (y as f64 + 0.5) / 2.;
+            let major_line = x.min(100. - x) < 0.5 || y.min(100. - y) < 0.5;
+            let minor_vertical =
+                (1..5).any(|i| (x - (20. * i as f64 + 0.5)).abs() < 0.5) && y % 6. < 3.;
+            let minor_horizontal =
+                (1..5).any(|i| (y - (20. * i as f64 + 0.5)).abs() < 0.5) && x % 6. < 3.;
+            pixels.push(if major_line {
+                major
+            } else if minor_vertical || minor_horizontal {
+                minor
+            } else {
+                egui::Color32::TRANSPARENT
+            });
+        }
+    }
+    egui::ColorImage::new([N, N], pixels)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// A major line is continuous, a minor line has the original three-on/three-off pattern.
+    #[test]
+    fn approved_dashed_grid_tile() {
+        let tile = grid_tile(egui::Color32::from_gray(229));
+        let pixel = |x: usize, y: usize| tile.pixels()[y * 200 + x];
+        assert_ne!(pixel(0, 9).a(), 0);
+        assert_ne!(pixel(0, 19).a(), 0);
+        assert_ne!(pixel(40, 1).a(), 0);
+        assert_eq!(pixel(40, 9).a(), 0);
+        assert_eq!(pixel(15, 15).a(), 0);
+    }
+
+    #[test]
+    fn zoom_anchor_and_pan_are_invertible() {
+        let screen = Rect::from_min_size(Pos2::new(10., 20.), Vec2::new(800., 600.));
+        let mut c = Camera::default();
+        let anchor = Pos2::new(320., 300.);
+        let world = c.view(screen).unproject(anchor);
+        c.zoom_at(screen, anchor, 2.);
+        assert!(c.view(screen).project(world).distance(anchor) < 0.001);
+        c.pan(Vec2::new(50., -20.));
+        assert!(
+            c.view(screen)
+                .project(world)
+                .distance(anchor + Vec2::new(50., -20.))
+                < 0.001
+        );
+    }
+    #[test]
+    fn overscan_reuses_region_during_small_pan() {
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800., 600.));
+        let mut c = Camera::default();
+        let region = RasterRegion::for_view(c.view(screen), 1.);
+        c.pan(Vec2::new(50., 50.));
+        assert!(region.covers(c.view(screen), 1.));
+        c.pan(Vec2::new(500., 500.));
+        assert!(!region.covers(c.view(screen), 1.));
+    }
+}

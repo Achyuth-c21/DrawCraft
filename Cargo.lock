@@ -844,7 +844,12 @@ dependencies = [
  "drawcraft_storage",
  "eframe",
  "egui",
+ "raw-window-handle",
  "rfd",
+ "rustix 1.1.7",
+ "wayland-backend",
+ "wayland-client",
+ "wayland-protocols",
  "wgpu",
 ]
 

@@ -20,3 +20,11 @@ drawcraft_storage = { path = "../../crates/drawcraft_storage" }
 
 # Native file picker; image decoding remains in the shared renderer.
 rfd.workspace = true
+
+# Use the already locked Wayland client/protocol stack to receive Linux pinch gestures.
+[target.'cfg(target_os = "linux")'.dependencies]
+raw-window-handle = "0.6"
+wayland-client = "0.31"
+wayland-backend = { version = "0.3", features = ["client_system"] }
+wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
+rustix = { version = "1.1", features = ["event"] }
