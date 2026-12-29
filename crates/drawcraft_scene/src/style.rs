@@ -180,6 +180,53 @@ pub fn area_polygon(shape: crate::Shape, rounded: bool) -> Vec<crate::Point> {
     out
 }
 
+/// Produce smooth, hand-traced ellipse outlines in local world coordinates.
+/// Architect uses the existing precise ellipse; Artist traces one slightly imperfect loop,
+/// while Cartoonist traces two more irregular loops. Fill, handles and bounds stay unchanged.
+pub fn ellipse_sketch_paths(shape: crate::Shape, roughness: Roughness) -> Vec<Vec<crate::Point>> {
+    use crate::Point;
+    use std::f64::consts::{FRAC_PI_2, TAU};
+    let b = shape.bounds;
+    let rx = b.width() * 0.5;
+    let ry = b.height() * 0.5;
+    if rx <= 0. || ry <= 0. {
+        return Vec::new();
+    }
+    // The displacement scales down for small ellipses but is bounded for large drawings.
+    let (amplitude, traces, overlap) = match roughness {
+        Roughness::Architect => return Vec::new(),
+        Roughness::Artist => ((rx.min(ry) * 0.026).min(2.8), 1, 0.055),
+        Roughness::Cartoonist => ((rx.min(ry) * 0.045).min(6.), 2, 0.12),
+    };
+    // Low-frequency variations look like a hand moving around a curve, not jagged noise.
+    // Seed by object ID, independent of translation, rotation or screen zoom.
+    let phase = (shape.id % 31) as f64 * 0.37;
+    let samples = (rx.max(ry).sqrt() * 10.).ceil().clamp(96., 384.) as usize;
+    let center = b.center();
+    (0..traces)
+        .map(|trace| {
+            let trace_phase = phase + trace as f64 * 1.9;
+            // A tiny overrun at the top gives the natural overlap of a pen finishing a loop.
+            (0..=samples)
+                .map(|i| {
+                    let fraction = i as f64 / samples as f64;
+                    let a = -FRAC_PI_2 + (TAU + overlap) * fraction + trace as f64 * 0.06;
+                    let (sin, cos) = a.sin_cos();
+                    let normal = kurbo::Vec2::new(cos * ry, sin * rx);
+                    let normal = normal / normal.hypot();
+                    let wobble = (3. * a + trace_phase).sin() * 0.52
+                        + (5. * a - trace_phase * 0.8).sin() * 0.30
+                        + (8. * a + trace_phase * 0.6).sin() * 0.18;
+                    // Slightly different start/end positions prevent a perfectly joined seam.
+                    let drift = 0.30 * (fraction - 0.5);
+                    Point::new(center.x + rx * cos, center.y + ry * sin)
+                        + normal * (amplitude * (wobble + drift))
+                })
+                .collect()
+        })
+        .collect()
+}
+
 /// Add a repeatable, small wobble between vertices without changing the stored path.
 /// A fixed world-space step prevents the sketch style from changing on every zoom.
 pub fn rough_path(points: &[crate::Point], roughness: Roughness) -> Vec<crate::Point> {
@@ -263,4 +310,49 @@ pub fn hatch_segments(points: &[crate::Point], pattern: FillPattern) -> Vec<[cra
         }
     }
     out
+}
+
+#[cfg(test)]
+mod ellipse_tests {
+    use super::*;
+    use crate::{Point, Rect, Shape, ShapeKind};
+
+    /// The three modes produce distinct, repeatable traces without deforming the source bounds.
+    #[test]
+    fn ellipse_sketch_levels_are_stable_and_distinct() {
+        let shape = Shape {
+            id: 7,
+            kind: ShapeKind::Circle,
+            bounds: Rect::new(20., 30., 620., 350.),
+            angle: 0.,
+        };
+        assert!(ellipse_sketch_paths(shape, Roughness::Architect).is_empty());
+        let artist = ellipse_sketch_paths(shape, Roughness::Artist);
+        let cartoon = ellipse_sketch_paths(shape, Roughness::Cartoonist);
+        assert_eq!(artist.len(), 1);
+        assert_eq!(cartoon.len(), 2);
+        assert_ne!(artist[0], cartoon[0]);
+        assert_ne!(cartoon[0], cartoon[1]);
+        assert_eq!(cartoon, ellipse_sketch_paths(shape, Roughness::Cartoonist));
+        // A translation moves every trace point by the same amount, even during live dragging.
+        let delta = Point::new(140., 90.) - Point::ZERO;
+        let moved = Shape {
+            bounds: shape.bounds + delta,
+            ..shape
+        };
+        for (before, after) in cartoon
+            .iter()
+            .zip(ellipse_sketch_paths(moved, Roughness::Cartoonist))
+        {
+            assert!(
+                before
+                    .iter()
+                    .zip(after)
+                    .all(|(a, b)| (*a + delta).distance(b) < 1e-8)
+            );
+        }
+        // The sketch remains close to the ellipse rather than turning into random spikes.
+        let envelope = shape.bounds.inflate(8., 8.);
+        assert!(cartoon.iter().flatten().all(|p| envelope.contains(*p)));
+    }
 }

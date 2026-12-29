@@ -29,7 +29,9 @@ pub(super) struct PropertiesPanel {
 /// Full height follows the object-specific controls and preserves the approved width.
 fn full_height(kind: ShapeKind) -> f32 {
     let rows = match kind {
-        ShapeKind::Rectangle | ShapeKind::Triangle | ShapeKind::Circle => 10,
+        ShapeKind::Rectangle | ShapeKind::Triangle => 10,
+        // Circles and stretched ellipses have no corners; omit one row.
+        ShapeKind::Circle => 9,
         ShapeKind::Arrow | ShapeKind::Line => 6,
         ShapeKind::Pen => 4,
         ShapeKind::Table => 6,
@@ -237,7 +239,11 @@ impl PropertiesPanel {
             }
             y += 39.;
         }
-        if area || matches!(selected.kind, ShapeKind::Line | ShapeKind::Arrow) {
+        // Only shapes with corners (and the existing line/arrow controls) need this row.
+        if matches!(
+            selected.kind,
+            ShapeKind::Rectangle | ShapeKind::Triangle | ShapeKind::Line | ShapeKind::Arrow
+        ) {
             label(ui, Pos2::new(left, y + 16.), "Corners", colors.text, 12.);
             for (i, rounded) in [false, true].into_iter().enumerate() {
                 let r = control_rect(rect, y, i, 2);
@@ -260,6 +266,9 @@ impl PropertiesPanel {
                 );
             }
             y += 39.;
+        }
+        // Sloppiness remains available to every previously supported shape, including circles.
+        if area || matches!(selected.kind, ShapeKind::Line | ShapeKind::Arrow) {
             label(ui, Pos2::new(left, y + 16.), "Sloppiness", colors.text, 12.);
             for (i, rough) in [
                 Roughness::Architect,
@@ -479,7 +488,8 @@ impl PropertiesPanel {
             .filter(|(id, _)| *id == selected.id)
             .map_or(style.opacity, |(_, o)| o);
         let r = Rect::from_min_size(Pos2::new(rect.right() - 144., y), Vec2::new(132., 32.));
-        let response = ui.put(r, egui::Slider::new(&mut opacity, 0..=100).suffix("%"));
+        // Constrain the native rail and percentage together so the value cannot escape the panel.
+        let response = opacity_slider(ui, r, &mut opacity);
         if response.changed() {
             self.opacity = Some((selected.id, opacity));
         }
@@ -618,17 +628,44 @@ fn swatches(
         colors.text.to_srgba_unmultiplied()
     });
     let mut c = Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3]);
-    // The native palette supports arbitrary colors rather than a fake fourth swatch.
-    let response = ui
-        .scope_builder(egui::UiBuilder::new().max_rect(r), |ui| {
-            ui.color_edit_button_srgba(&mut c)
-        })
-        .inner;
+    // Keep the native arbitrary-color picker, but fit its trigger to the fourth swatch slot.
+    let response = custom_color_button(ui, r, &mut c);
     if response.changed() {
         changed = Some(Some(c.to_srgba_unmultiplied()));
     }
     changed
 }
+/// Size the native color button to its swatch slot instead of its larger default width.
+fn custom_color_button(ui: &mut egui::Ui, r: Rect, color: &mut Color32) -> egui::Response {
+    ui.scope_builder(egui::UiBuilder::new().max_rect(r.shrink(1.)), |ui| {
+        // Keep the native picker and reserve one point for the hover outline.
+        ui.spacing_mut().interact_size.x = r.width() - 2.;
+        ui.color_edit_button_srgba(color)
+    })
+    .inner
+}
+
+/// Fit both the slider rail and editable percent value in the existing control column.
+fn opacity_slider(ui: &mut egui::Ui, r: Rect, opacity: &mut u8) -> egui::Response {
+    ui.scope_builder(
+        egui::UiBuilder::new()
+            .max_rect(r.shrink(1.))
+            .layout(egui::Layout::centered_and_justified(
+                egui::Direction::TopDown,
+            )),
+        |ui| {
+            // egui lays out the numeric value in addition to the rail. Reserve enough
+            // room for 100% before assigning the remaining width to the slider.
+            let spacing = ui.spacing_mut();
+            spacing.interact_size.x = 48.;
+            spacing.item_spacing.x = 4.;
+            spacing.slider_width = r.width() - 2. - 48. - 4.;
+            ui.add(egui::Slider::new(opacity, 0..=100).suffix("%"))
+        },
+    )
+    .inner
+}
+
 fn step(
     ui: &mut egui::Ui,
     rect: Rect,
@@ -667,6 +704,86 @@ fn step(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn native_color_and_opacity_widgets_fit_their_control_slots() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800., 600.));
+        let panel = Rect::from_min_size(Pos2::new(400., 60.), Vec2::new(252., 444.));
+        let input = egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            // Exercise egui's actual native widgets, including the widest displayed value.
+            let color_slot = Rect::from_min_size(
+                Pos2::new(panel.right() - 42., panel.top() + 52.),
+                Vec2::new(30., 26.),
+            );
+            let mut color = Color32::RED;
+            for row in 0..2 {
+                let color_slot = color_slot.translate(Vec2::new(0., row as f32 * 39.));
+                let response = custom_color_button(ui, color_slot, &mut color);
+                assert!(
+                    color_slot.contains_rect(response.rect),
+                    "{:?}",
+                    response.rect
+                );
+            }
+            let opacity_slot = control_rect(panel, panel.top() + 370., 0, 1);
+            let mut opacity = 100;
+            let response = opacity_slider(ui, opacity_slot, &mut opacity);
+            assert!(
+                opacity_slot.contains_rect(response.rect),
+                "{:?}",
+                response.rect
+            );
+        });
+        // Headless layout checks intentionally skip uploading the font atlas.
+        output.textures_delta.clear();
+    }
+
+    /// Check the rendered labels as well as the panel height, preserving the other controls.
+    #[test]
+    fn circle_panel_omits_corners_but_keeps_sloppiness() {
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800., 600.));
+        for kind in [ShapeKind::Circle, ShapeKind::Rectangle, ShapeKind::Triangle] {
+            let ctx = egui::Context::default();
+            let selected = SelectedProperties {
+                id: 1,
+                kind,
+                style: Default::default(),
+                table: None,
+                anchor: Rect::from_min_size(Pos2::new(100., 80.), Vec2::new(180., 90.)),
+            };
+            let rect =
+                Rect::from_min_size(Pos2::new(300., 60.), Vec2::new(252., full_height(kind)));
+            let mut panel = PropertiesPanel::default();
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    // A normal panel pass produces the same labels the desktop draws.
+                    panel.paint(ui, rect, Palette::new(false), selected);
+                },
+            );
+            let has_label = |label: &str| {
+                output.shapes.iter().any(|shape| {
+                matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == label)
+            })
+            };
+            assert_eq!(has_label("Corners"), kind != ShapeKind::Circle);
+            assert!(has_label("Sloppiness") && has_label("Opacity"));
+            // The test checks layout only; discard the unused font texture upload.
+            output.textures_delta.clear();
+        }
+        assert_eq!(
+            full_height(ShapeKind::Rectangle) - full_height(ShapeKind::Circle),
+            39.
+        );
+    }
+
     #[test]
     fn floating_panel_tracks_selection_and_flips_at_window_edge() {
         let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1440., 900.));

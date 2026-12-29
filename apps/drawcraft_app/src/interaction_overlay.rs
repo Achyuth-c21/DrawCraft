@@ -5,7 +5,10 @@ use drawcraft_engine::Engine;
 use drawcraft_scene::{
     ObjectStyle, Point, Rect as CanvasRect, Shape, ShapeKind,
     segment::Segment,
-    style::{FillPattern, LineStyle, Roughness, area_polygon, hatch_segments, rough_path},
+    style::{
+        FillPattern, LineStyle, Roughness, area_polygon, ellipse_sketch_paths, hatch_segments,
+        rough_path,
+    },
     table::Table,
     transform,
 };
@@ -546,7 +549,21 @@ fn paint_area_styled(
             }
         }
     }
-    if style.roughness != Roughness::Architect && !polygon.is_empty() {
+    // Project exactly the same world-space traces as the raster renderer so selection,
+    // dragging and zooming do not change the apparent sketchiness of the ellipse.
+    if shape.kind == ShapeKind::Circle && style.roughness != Roughness::Architect {
+        for trace in ellipse_sketch_paths(shape, style.roughness) {
+            styled_path(
+                painter,
+                trace
+                    .into_iter()
+                    .map(|p| screen_point(shape, view, p))
+                    .collect(),
+                stroke,
+                style.line,
+            );
+        }
+    } else if style.roughness != Roughness::Architect && !polygon.is_empty() {
         let mut closed = polygon;
         closed.push(closed[0]);
         styled_path(
@@ -808,6 +825,59 @@ fn paint_handles(painter: &egui::Painter, shape: Shape, view: View, color: Color
 mod tests {
     use super::*;
     use drawcraft_scene::{ImageAsset, ShapeKind};
+
+    /// The live painter submits the same ellipse trace points as shared world geometry.
+    #[test]
+    fn live_ellipse_sketch_matches_shared_paths() {
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(800., 600.));
+        let view = View::from(screen);
+        let shape = Shape {
+            id: 7,
+            kind: ShapeKind::Circle,
+            bounds: CanvasRect::new(100., 100., 500., 300.),
+            angle: 0.2,
+        };
+        for roughness in [Roughness::Artist, Roughness::Cartoonist] {
+            let ctx = egui::Context::default();
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    paint_area_styled(
+                        ui.painter(),
+                        view,
+                        shape,
+                        Color32::BLACK,
+                        ObjectStyle {
+                            roughness,
+                            ..Default::default()
+                        },
+                    );
+                },
+            );
+            let rendered: Vec<_> = output
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Path(path) => Some(&path.points),
+                    _ => None,
+                })
+                .collect();
+            let expected = ellipse_sketch_paths(shape, roughness);
+            assert_eq!(rendered.len(), expected.len());
+            for (actual, trace) in rendered.iter().zip(expected) {
+                // Include rotation in the comparison; no texture is needed for these vector paths.
+                let expected: Vec<_> = trace
+                    .into_iter()
+                    .map(|p| screen_point(shape, view, p))
+                    .collect();
+                assert_eq!(**actual, expected);
+            }
+            output.textures_delta.clear();
+        }
+    }
 
     /// A selected image keeps the same texture and cached scene layers throughout live movement.
     #[test]

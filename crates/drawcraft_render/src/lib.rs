@@ -17,7 +17,10 @@ pub use text_render::{
 mod segment_render;
 use drawcraft_scene::{
     ObjectStyle,
-    style::{FillPattern, LineStyle, Roughness, area_polygon, hatch_segments, rough_path},
+    style::{
+        FillPattern, LineStyle, Roughness, area_polygon, ellipse_sketch_paths, hatch_segments,
+        rough_path,
+    },
 };
 use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, Stroke, StrokeDash, Transform};
 
@@ -314,6 +317,16 @@ pub fn render_scene_view(
                         );
                     }
                 }
+            }
+            // Ellipses need continuous curved roughness, not wobble on short straight chords.
+            // Share both traces with the live vector painter and leave the exact fill intact.
+            if shape.kind == ShapeKind::Circle && style.roughness != Roughness::Architect {
+                for points in ellipse_sketch_paths(shape, style.roughness) {
+                    if let Some(trace) = polygon_path(&points, false) {
+                        pixmap.stroke_path(&trace, paint, &stroke, matrix, None);
+                    }
+                }
+                continue;
             }
             let stroke_path = if custom {
                 let mut points = polygon;
@@ -792,6 +805,45 @@ mod property_render_tests {
         let patterned = render_scene(&scene, None, None, 100, 100, 1., [0, 0, 0, 255]).unwrap();
         assert_ne!(patterned.data(), pix.data());
     }
+    /// Rasterize each mode: the outline must visibly change while the interior remains stable.
+    #[test]
+    fn ellipse_roughness_changes_rendered_ink_not_the_fill() {
+        let mut scene = Scene::default();
+        let shape = scene
+            .add_shape(ShapeKind::Circle, Rect::new(30., 30., 430., 270.))
+            .unwrap();
+        let mut renders = Vec::new();
+        for roughness in [
+            Roughness::Architect,
+            Roughness::Artist,
+            Roughness::Cartoonist,
+        ] {
+            scene.set_style(
+                shape.id,
+                ObjectStyle {
+                    roughness,
+                    fill: Some([220, 230, 240, 255]),
+                    ..Default::default()
+                },
+            );
+            let image = render_scene(&scene, None, None, 460, 300, 1., [0, 0, 0, 255]).unwrap();
+            assert_eq!(image.pixel(230, 150).unwrap().blue(), 240);
+            assert_eq!(scene.shapes()[0], shape);
+            renders.push(image);
+        }
+        assert_ne!(renders[0].data(), renders[1].data());
+        assert_ne!(renders[1].data(), renders[2].data());
+        // Overlapping strokes cover more dark pixels than a single hand-traced outline.
+        let ink_count = |image: &Pixmap| {
+            image
+                .pixels()
+                .iter()
+                .filter(|p| p.alpha() > 128 && p.red() < 80)
+                .count()
+        };
+        assert!(ink_count(&renders[2]) > ink_count(&renders[1]));
+    }
+
     #[test]
     fn formatted_parley_text_uses_actual_size_and_spacing() {
         use drawcraft_scene::style::TextFormat;
