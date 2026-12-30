@@ -225,36 +225,46 @@ fn off_center_attachment_follows_resize() {
     close(points(&e, arrow.id)[1], Point::new(230., 150.));
 }
 
-/// The visible feedback uses precisely the committed snap positions and disappears on detach.
+/// The preview's magnetic endpoint is the actual saved endpoint, and cancellation
+/// restores the attachment even after an endpoint has moved outside the snap range.
 #[test]
-fn snap_guides_follow_draft_and_binding() {
+fn magnetic_preview_matches_binding_and_cancel() {
     let mut e = Engine::default();
-    draw(
+    let target = draw(
         &mut e,
         ShapeKind::Rectangle,
         Point::new(0., 0.),
         Point::new(100., 100.),
     );
     let on = Point::new(100., 25.);
-    assert_eq!(
-        e.connector_guides(Some(Point::new(106., 25.))),
-        [Some(on), None]
-    );
-    assert_eq!(
-        e.connector_guides(Some(Point::new(130., 25.))),
-        [None, None]
-    );
     e.begin_shape(ShapeKind::Arrow, Point::new(106., 25.));
-    assert_eq!(e.connector_guides(None), [Some(on), None]);
     e.update_shape(Point::new(200., 55.));
-    assert_eq!(e.connector_guides(None), [Some(on), None]);
-    e.finish_shape().unwrap();
-    let attached = e.connector_guides(None)[0].unwrap();
-    close(attached, on);
-    // Dragging the real endpoint away must immediately remove its ring.
-    e.begin_selection(attached);
+    let (kind, bounds, angle) = e.preview().unwrap();
+    close(
+        Segment::from_shape(Shape {
+            kind,
+            bounds,
+            angle,
+            id: 0,
+        })
+        .start,
+        on,
+    );
+    let arrow = e.finish_shape().unwrap();
+    assert_eq!(
+        e.scene().attachments(arrow.id)[0].unwrap().target,
+        target.id
+    );
+    close(points(&e, arrow.id)[0], on);
+    // Dragging beyond the radius releases the endpoint rather than sticking silently.
+    e.begin_selection(on);
     e.update_selection_drag(Point::new(130., 25.));
-    assert_eq!(e.connector_guides(None), [None, None]);
+    assert_eq!(e.scene().attachments(arrow.id), [None, None]);
+    close(points(&e, arrow.id)[0], Point::new(130., 25.));
     e.cancel_selection_drag();
-    close(e.connector_guides(None)[0].unwrap(), on);
+    assert_eq!(
+        e.scene().attachments(arrow.id)[0].unwrap().target,
+        target.id
+    );
+    close(points(&e, arrow.id)[0], on);
 }

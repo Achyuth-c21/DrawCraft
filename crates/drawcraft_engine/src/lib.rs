@@ -138,6 +138,7 @@ impl Engine {
     }
 
     /// Snap arrow endpoints to the same shape anchors for preview and commit.
+    /// Magnetic feedback is the endpoint movement itself; no separate marker is needed.
     fn draft_segment(&self, drag: ShapeDrag) -> (Segment, [Option<Attachment>; 2]) {
         let raw = Segment {
             start: drag.start,
@@ -157,53 +158,6 @@ impl Engine {
         } else {
             (raw, [None, None])
         }
-    }
-
-    /// Report attachment indicators for the currently drawn or selected arrow, or
-    /// an idle Arrow-tool hover. These are transient UI geometry, not scene objects.
-    pub fn connector_guides(&self, hover: Option<Point>) -> [Option<Point>; 2] {
-        if let Some(drag) = self.drag {
-            if drag.kind != ShapeKind::Arrow {
-                return [None, None];
-            }
-            // A press on an outline should already show a snap ring before the arrow has length.
-            if drag.start.distance(drag.end) < 2. {
-                let (point, attachment) = self
-                    .scene
-                    .snap_anchor(drag.start, self.selection_metrics.world_size(12.));
-                return [attachment.map(|_| point), None];
-            }
-            // Derive indicators from exactly the same snapped points used to preview and commit.
-            let (segment, anchors) = self.draft_segment(drag);
-            return [
-                anchors[0].map(|_| segment.start),
-                anchors[1].map(|_| segment.end),
-            ];
-        }
-        if let Some(point) = hover {
-            // Idle hover advertises the available continuous outline without changing the scene.
-            let (point, attachment) = self
-                .scene
-                .snap_anchor(point, self.selection_metrics.world_size(12.));
-            return [attachment.map(|_| point), None];
-        }
-        let Some(id) = self.selected else {
-            return [None, None];
-        };
-        let anchors = self.scene.attachments(id);
-        if anchors == [None, None] {
-            return [None, None];
-        }
-        let Some(shape) = self.scene.shapes().iter().find(|s| s.id == id) else {
-            return [None, None];
-        };
-        // Selected arrows retain a visible marker at their bound endpoint, including during
-        // retargeting. Free endpoints continue to use the ordinary selection handles.
-        let points = self.scene.segment_points(*shape);
-        [
-            anchors[0].and(points.first().copied()),
-            anchors[1].and(points.last().copied()),
-        ]
     }
 
     /// The preview includes the directed angle so open shapes face the drag direction.
