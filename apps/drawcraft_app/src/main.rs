@@ -690,6 +690,22 @@ impl eframe::App for DrawCraft {
         // Paint the selection rectangle over the drawing but beneath floating panels.
         self.shape_canvas
             .paint_selection_box(ui, screen, colors.active_border);
+        // Only the Arrow tool advertises a candidate shape on hover; selected attached arrows
+        // retain their rings. Do not show a snap cue behind a menu, dialog or camera gesture.
+        if !blocked
+            && !navigation
+            && !property_popup
+            && matches!(self.active, Icon::Arrow | Icon::Select)
+        {
+            let hover = if self.active == Icon::Arrow {
+                ui.input(|i| i.pointer.hover_pos())
+                    .filter(|p| screen.contains(*p) && !occupied.iter().any(|r| r.contains(*p)))
+            } else {
+                None
+            };
+            self.shape_canvas
+                .paint_connector_guides(ui, screen, colors.text, colors.canvas, hover);
+        }
         // Hover feedback stays separate from the saved rasterized grid.
         self.shape_canvas.paint_table_guide(ui, screen, colors.text);
         self.shape_canvas

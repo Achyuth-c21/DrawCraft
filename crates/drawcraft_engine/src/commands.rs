@@ -37,7 +37,12 @@ impl Engine {
         }
         let before = self.scene.clone();
         for (id, bounds) in targets {
-            self.scene.set_shape_bounds(id, bounds);
+            // Translate bound paths from the original scene, just as the pointer gesture does.
+            if self.scene.attachments(id) != [None, None] {
+                self.scene.translate_connected(&before, id, delta);
+            } else {
+                self.scene.set_shape_bounds(id, bounds);
+            }
         }
         self.finish_direct_edit(before);
         Ok(())
@@ -118,6 +123,8 @@ impl Engine {
 
     /// Direct commands use the normal history and revision tracking.
     fn finish_direct_edit(&mut self, before: drawcraft_scene::Scene) {
+        // Resolve every bound endpoint after all direct edits, before history and saving.
+        self.scene.refresh_connectors();
         if before != self.scene {
             self.history.record(before, &self.scene);
             self.revision = self.revision.wrapping_add(1);

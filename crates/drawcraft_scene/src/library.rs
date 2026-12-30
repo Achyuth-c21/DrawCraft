@@ -67,6 +67,16 @@ impl Scene {
                 result.wrapped_text.insert(id);
             }
         }
+        // Remap both the arrow ID and its targets; a copied fragment never points back to the original.
+        for (&arrow, anchors) in &fragment.connectors {
+            let anchors = anchors.map(|a| {
+                a.map(|mut a| {
+                    a.target = remap[&a.target];
+                    a
+                })
+            });
+            result.connectors.insert(remap[&arrow], anchors);
+        }
         // Groups are remapped, never linked back to the source document.
         result.groups.extend(
             fragment

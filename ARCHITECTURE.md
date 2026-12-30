@@ -146,3 +146,9 @@ queue forwards file-manager paths to the same validated storage routine as File 
 A named or edited drawing is protected by opening another window, while ordinary
 startup remains empty. Windows and macOS packaging is deferred.
 See [packaging/README.md](packaging/README.md).
+
+## Smart connectors
+
+Arrows can snap either endpoint anywhere along the actual outline of a rectangle, triangle or ellipse, including corners. The scene stores the target's stable ID, local edge or quarter-curve index, and continuous position fraction as optional CBOR fields; older documents without bindings still load. The engine uses a twelve-logical-point snap radius at any zoom for both drawing previews and endpoint drags. Moving, resizing or rotating a target recomputes only attached endpoints, preserving free endpoints and bends. A target deletion freezes its endpoint where it last appeared; undo restores the binding. Group movement and Library fragments remap or translate attachments without linking back to other documents. The CLI shares these drawing and movement rules, and Inspect reports bindings when present. No separate routing engine or dependency is required.
+
+The desktop draws a fixed-screen-size ring and central dot for snapped endpoints, including Arrow-tool hover, draft drawing and selected connected arrows. The cue uses the same engine geometry as the actual binding; it is transient, clipped to the canvas, and never saved or exported.

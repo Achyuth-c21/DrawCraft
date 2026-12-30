@@ -474,6 +474,15 @@ fn inspect_scene(scene: &Scene, out: &mut impl Write) -> io::Result<()> {
             scene.style(s.id),
             scene.text(s.id)
         )?;
+        // Report persistent bindings only for connected arrows, keeping ordinary inspect output unchanged.
+        let anchors = scene.attachments(s.id);
+        if anchors != [None, None] {
+            writeln!(
+                out,
+                "attachments id={} start={:?} end={:?}",
+                s.id, anchors[0], anchors[1]
+            )?;
+        }
         // Print cells by row and column so automation can identify editable cells.
         if let Some(table) = scene.table(s.id) {
             for row in 0..table.rows() {

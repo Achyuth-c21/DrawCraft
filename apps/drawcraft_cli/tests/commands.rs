@@ -416,3 +416,27 @@ fn closed_stdout_does_not_turn_successful_edit_into_a_panic() {
             .starts_with(b"\x89PNG\r\n\x1a\n")
     );
 }
+
+/// Both commands are separate processes, proving native CBOR persists the endpoint references.
+#[test]
+fn connector_roundtrip_and_export() {
+    let w = Workspace::new();
+    w.ok(&["new", "connected.drawcraft"]);
+    let file = "connected.drawcraft";
+    w.ok(&["edit", file, "shape", "rectangle", "0", "0", "100", "100"]);
+    w.ok(&["edit", file, "shape", "circle", "300", "0", "100", "100"]);
+    w.ok(&["edit", file, "arrow", "106", "25", "294", "50"]);
+    let scene = drawcraft_storage::load(&w.file(file)).unwrap();
+    assert_eq!(scene.attachments(3)[0].unwrap().target, 1);
+    assert_eq!(scene.attachments(3)[0].unwrap().offset, 0.25);
+    assert_eq!(scene.attachments(3)[1].unwrap().target, 2);
+    w.ok(&["edit", file, "move", "1", "50", "30"]);
+    let scene = drawcraft_storage::load(&w.file(file)).unwrap();
+    let points = scene.segment_points(scene.shapes()[2]);
+    assert!(points[0].distance(drawcraft_scene::Point::new(150., 55.)) < 1e-8);
+    assert!(points[1].distance(drawcraft_scene::Point::new(300., 50.)) < 1e-8);
+    assert!(w.ok(&["inspect", file]).contains("attachments id=3"));
+    w.ok(&["export", file, "connected.svg", "--all", "--embed-scene"]);
+    w.ok(&["export", file, "connected.png", "--all"]);
+    assert!(w.file("connected.svg").is_file() && w.file("connected.png").is_file());
+}

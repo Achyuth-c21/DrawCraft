@@ -1,0 +1,260 @@
+//! Exercise the actual pointer and direct-command paths, including history and copying.
+use super::*;
+use drawcraft_scene::segment::Segment;
+
+fn draw(engine: &mut Engine, kind: ShapeKind, start: Point, end: Point) -> Shape {
+    engine.begin_shape(kind, start);
+    engine.update_shape(end);
+    engine.finish_shape().unwrap()
+}
+
+fn setup() -> (Engine, u64, u64, u64) {
+    let mut e = Engine::default();
+    let a = draw(
+        &mut e,
+        ShapeKind::Rectangle,
+        Point::new(0., 0.),
+        Point::new(100., 100.),
+    );
+    let b = draw(
+        &mut e,
+        ShapeKind::Circle,
+        Point::new(300., 0.),
+        Point::new(400., 100.),
+    );
+    let arrow = draw(
+        &mut e,
+        ShapeKind::Arrow,
+        Point::new(106., 50.),
+        Point::new(294., 50.),
+    );
+    (e, a.id, b.id, arrow.id)
+}
+
+fn points(e: &Engine, id: u64) -> Vec<Point> {
+    let shape = *e.scene().shapes().iter().find(|s| s.id == id).unwrap();
+    e.scene().segment_points(shape)
+}
+
+fn close(a: Point, b: Point) {
+    assert!(a.distance(b) < 1e-8, "{a:?} != {b:?}");
+}
+
+/// Both endpoints snap; moving, resizing, rotating, and undoing retain the bound shape IDs.
+#[test]
+fn anchors_follow_body_transforms_and_history() {
+    let (mut e, a, b, arrow) = setup();
+    assert_eq!(
+        e.scene().attachments(arrow),
+        [
+            Some(Attachment {
+                target: a,
+                anchor: 1,
+                offset: 0.5
+            }),
+            Some(Attachment {
+                target: b,
+                anchor: 3,
+                offset: 0.5
+            }),
+        ]
+    );
+    close(points(&e, arrow)[0], Point::new(100., 50.));
+    close(points(&e, arrow)[1], Point::new(300., 50.));
+    let revision = e.interaction_layer_revision();
+    // Move through the actual pointer dispatcher; a stationary arrow layer must be invalidated.
+    e.clear_selection();
+    e.begin_selection(Point::new(50., 50.));
+    e.update_selection_drag(Point::new(70., 80.));
+    assert_ne!(e.interaction_layer_revision(), revision);
+    close(points(&e, arrow)[0], Point::new(120., 80.));
+    e.finish_selection_drag();
+    // Resize via the same direct command used by the CLI.
+    e.resize_object(a, 180., 100.).unwrap();
+    close(points(&e, arrow)[0], Point::new(200., 80.));
+    let before = e.scene().clone();
+    let shape = *e.scene().shapes().iter().find(|s| s.id == a).unwrap();
+    e.clear_selection();
+    e.begin_selection(shape.bounds.center());
+    e.finish_selection_drag();
+    let handle = transform::rotation_handle(shape.bounds);
+    e.begin_selection(handle);
+    let rotated =
+        transform::rotate_point(handle, shape.bounds.center(), std::f64::consts::FRAC_PI_2);
+    e.update_selection_drag(rotated);
+    close(points(&e, arrow)[0], Point::new(110., 170.));
+    e.finish_selection_drag();
+    assert!(e.undo());
+    assert_eq!(*e.scene(), before);
+    assert!(e.redo());
+    close(points(&e, arrow)[0], Point::new(110., 170.));
+}
+
+/// An endpoint drag detaches or retargets; Escape and undo recover the complete scene.
+#[test]
+fn endpoint_edit_and_cancel() {
+    let (mut e, a, b, arrow) = setup();
+    let before = e.scene().clone();
+    let end = points(&e, arrow)[1];
+    e.begin_selection(end);
+    e.update_selection_drag(Point::new(260., 180.));
+    assert_eq!(e.scene().attachments(arrow)[1], None);
+    e.cancel_selection_drag();
+    assert_eq!(*e.scene(), before);
+    e.begin_selection(end);
+    e.update_selection_drag(Point::new(350., 104.));
+    e.finish_selection_drag();
+    assert_eq!(
+        e.scene().attachments(arrow)[1],
+        Some(Attachment {
+            target: b,
+            anchor: 2,
+            offset: 0.5
+        })
+    );
+    close(points(&e, arrow)[1], Point::new(350., 100.));
+    assert!(e.delete_object(a));
+    assert_eq!(e.scene().attachments(arrow)[0], None);
+    close(points(&e, arrow)[0], Point::new(100., 50.));
+    assert!(e.undo());
+    assert_eq!(e.scene().attachments(arrow)[0].unwrap().target, a);
+}
+
+/// Repeated group motion uses the baseline geometry; copying remaps all references.
+#[test]
+fn group_movement_and_fragment_remapping() {
+    let (mut e, a, b, arrow) = setup();
+    assert!(e.group_objects(&[a, b, arrow]));
+    e.begin_selection(Point::new(50., 50.));
+    e.update_selection_drag(Point::new(60., 60.));
+    e.update_selection_drag(Point::new(70., 80.));
+    e.finish_selection_drag();
+    close(points(&e, arrow)[0], Point::new(120., 80.));
+    close(points(&e, arrow)[1], Point::new(320., 80.));
+    let fragment = e.scene().fragment(&[a, b, arrow]).unwrap();
+    let mut copied = e.scene().clone();
+    let ids = copied
+        .append_fragment(&fragment, Point::new(600., 600.))
+        .unwrap();
+    assert_eq!(copied.attachments(ids[2])[0].unwrap().target, ids[0]);
+    assert_eq!(copied.attachments(ids[2])[1].unwrap().target, ids[1]);
+    // Partial exports/copies keep the arrow, but references outside the fragment disappear.
+    let partial = copied.fragment(&[arrow]).unwrap();
+    assert_eq!(partial.attachments(arrow), [None, None]);
+    assert!(copied.validate().is_ok());
+}
+
+/// Colliding anchors remain attached and become visible again when the target moves away.
+#[test]
+fn overlapping_targets_and_free_arrows() {
+    let (mut e, _, b, arrow) = setup();
+    e.move_object(b, -200., 0.).unwrap();
+    let collapsed = points(&e, arrow);
+    close(collapsed[0], collapsed[1]);
+    assert!(e.scene().validate().is_ok());
+    e.move_object(b, 200., 0.).unwrap();
+    close(points(&e, arrow)[1], Point::new(300., 50.));
+    let free = draw(
+        &mut e,
+        ShapeKind::Arrow,
+        Point::new(0., 200.),
+        Point::new(100., 200.),
+    );
+    assert_eq!(e.scene().attachments(free.id), [None, None]);
+    let segment = Segment::from_shape(free);
+    close(segment.end, Point::new(100., 200.));
+}
+
+/// Triangle side anchors use the real sloped outline, and a bent arrow retains its middle vertex.
+#[test]
+fn triangle_zoom_and_bends() {
+    let mut e = Engine::default();
+    let triangle = draw(
+        &mut e,
+        ShapeKind::Triangle,
+        Point::new(0., 0.),
+        Point::new(100., 100.),
+    );
+    e.set_selection_zoom(2.);
+    // Six world units correspond to twelve screen points at this zoom.
+    e.begin_shape(ShapeKind::Arrow, Point::new(79., 48.));
+    e.update_shape(Point::new(200., 50.));
+    let (_, bounds, angle) = e.preview().unwrap();
+    let arrow = e.finish_shape().unwrap();
+    assert_eq!((bounds, angle), (arrow.bounds, arrow.angle));
+    assert_eq!(
+        e.scene().attachments(arrow.id)[0].unwrap().target,
+        triangle.id
+    );
+    close(points(&e, arrow.id)[0], Point::new(75., 50.));
+    assert!(e.insert_path_vertex_at(Point::new(137.5, 50.)));
+    e.begin_selection(Point::new(137.5, 50.));
+    e.update_selection_drag(Point::new(137.5, 90.));
+    e.finish_selection_drag();
+    e.move_object(triangle.id, 0., 40.).unwrap();
+    let path = points(&e, arrow.id);
+    close(path[0], Point::new(75., 90.));
+    close(path[1], Point::new(137.5, 90.));
+    close(path[2], Point::new(200., 50.));
+}
+
+/// Arbitrary edge fractions survive independent moves, resizes and rotation.
+#[test]
+fn off_center_attachment_follows_resize() {
+    let mut e = Engine::default();
+    let body = draw(
+        &mut e,
+        ShapeKind::Rectangle,
+        Point::new(0., 0.),
+        Point::new(100., 100.),
+    );
+    let arrow = draw(
+        &mut e,
+        ShapeKind::Arrow,
+        Point::new(106., 25.),
+        Point::new(230., 150.),
+    );
+    close(points(&e, arrow.id)[0], Point::new(100., 25.));
+    let a = e.scene().attachments(arrow.id)[0].unwrap();
+    assert_eq!(a.anchor, 1);
+    assert_eq!(a.offset, 0.25);
+    e.resize_object(body.id, 160., 200.).unwrap();
+    close(points(&e, arrow.id)[0], Point::new(160., 50.));
+    e.move_object(body.id, 10., 20.).unwrap();
+    close(points(&e, arrow.id)[0], Point::new(170., 70.));
+    close(points(&e, arrow.id)[1], Point::new(230., 150.));
+}
+
+/// The visible feedback uses precisely the committed snap positions and disappears on detach.
+#[test]
+fn snap_guides_follow_draft_and_binding() {
+    let mut e = Engine::default();
+    draw(
+        &mut e,
+        ShapeKind::Rectangle,
+        Point::new(0., 0.),
+        Point::new(100., 100.),
+    );
+    let on = Point::new(100., 25.);
+    assert_eq!(
+        e.connector_guides(Some(Point::new(106., 25.))),
+        [Some(on), None]
+    );
+    assert_eq!(
+        e.connector_guides(Some(Point::new(130., 25.))),
+        [None, None]
+    );
+    e.begin_shape(ShapeKind::Arrow, Point::new(106., 25.));
+    assert_eq!(e.connector_guides(None), [Some(on), None]);
+    e.update_shape(Point::new(200., 55.));
+    assert_eq!(e.connector_guides(None), [Some(on), None]);
+    e.finish_shape().unwrap();
+    let attached = e.connector_guides(None)[0].unwrap();
+    close(attached, on);
+    // Dragging the real endpoint away must immediately remove its ring.
+    e.begin_selection(attached);
+    e.update_selection_drag(Point::new(130., 25.));
+    assert_eq!(e.connector_guides(None), [None, None]);
+    e.cancel_selection_drag();
+    close(e.connector_guides(None)[0].unwrap(), on);
+}

@@ -1,7 +1,7 @@
 //! Shared shape editing commands. No desktop or rendering dependency.
 
 use drawcraft_scene::{
-    ImageAsset, Point, Rect, Scene, Shape, ShapeKind,
+    Attachment, ImageAsset, Point, Rect, Scene, Shape, ShapeKind,
     segment::{PathHandle, Segment, hit_handle_at_radius},
     transform,
 };
@@ -25,6 +25,9 @@ mod multi_selection;
 mod library;
 // Direct object-ID operations share the scene and history with pointer gestures.
 mod commands;
+// Test connected arrows through the same gestures as the desktop.
+#[cfg(test)]
+mod connector_tests;
 use drawcraft_scene::table::{Divider, MeasureText};
 use multi_selection::SelectionDrag;
 use table_edit::{TableDrag, TableDragKind};
@@ -113,10 +116,15 @@ impl Engine {
         self.revision.wrapping_sub(self.live_motion_revision)
     }
 
-    /// Advance the full-scene revision without invalidating the stationary layers.
+    /// Advance the full-scene revision, preserving stationary layers when they are unchanged.
     fn transform_changed(&mut self) {
         self.revision = self.revision.wrapping_add(1);
-        self.live_motion_revision = self.live_motion_revision.wrapping_add(1);
+        // A connected arrow belongs to a surrounding render layer, not just the selected object.
+        // Invalidate that layer only when an attachment actually moved.
+        // A drawing draft has not changed any committed body or arrow.
+        if self.drag.is_some() || !self.scene.refresh_connectors() {
+            self.live_motion_revision = self.live_motion_revision.wrapping_add(1);
+        }
     }
 
     /// Report a segment draft before it has enough length for a drawable preview.
@@ -129,15 +137,81 @@ impl Engine {
         self.drag.is_some()
     }
 
+    /// Snap arrow endpoints to the same shape anchors for preview and commit.
+    fn draft_segment(&self, drag: ShapeDrag) -> (Segment, [Option<Attachment>; 2]) {
+        let raw = Segment {
+            start: drag.start,
+            end: drag.end,
+        };
+        if drag.kind != ShapeKind::Arrow {
+            return (raw, [None, None]);
+        }
+        // Use logical screen points so zoom doesn't make anchors too hard or easy to reach.
+        let radius = self.selection_metrics.world_size(12.);
+        let (start, from) = self.scene.snap_anchor(raw.start, radius);
+        let (end, to) = self.scene.snap_anchor(raw.end, radius);
+        let snapped = Segment { start, end };
+        // A drag to the identical anchor must not create an invisible arrow.
+        if snapped.geometry().is_some() && raw.geometry().is_some() {
+            (snapped, [from, to])
+        } else {
+            (raw, [None, None])
+        }
+    }
+
+    /// Report attachment indicators for the currently drawn or selected arrow, or
+    /// an idle Arrow-tool hover. These are transient UI geometry, not scene objects.
+    pub fn connector_guides(&self, hover: Option<Point>) -> [Option<Point>; 2] {
+        if let Some(drag) = self.drag {
+            if drag.kind != ShapeKind::Arrow {
+                return [None, None];
+            }
+            // A press on an outline should already show a snap ring before the arrow has length.
+            if drag.start.distance(drag.end) < 2. {
+                let (point, attachment) = self
+                    .scene
+                    .snap_anchor(drag.start, self.selection_metrics.world_size(12.));
+                return [attachment.map(|_| point), None];
+            }
+            // Derive indicators from exactly the same snapped points used to preview and commit.
+            let (segment, anchors) = self.draft_segment(drag);
+            return [
+                anchors[0].map(|_| segment.start),
+                anchors[1].map(|_| segment.end),
+            ];
+        }
+        if let Some(point) = hover {
+            // Idle hover advertises the available continuous outline without changing the scene.
+            let (point, attachment) = self
+                .scene
+                .snap_anchor(point, self.selection_metrics.world_size(12.));
+            return [attachment.map(|_| point), None];
+        }
+        let Some(id) = self.selected else {
+            return [None, None];
+        };
+        let anchors = self.scene.attachments(id);
+        if anchors == [None, None] {
+            return [None, None];
+        }
+        let Some(shape) = self.scene.shapes().iter().find(|s| s.id == id) else {
+            return [None, None];
+        };
+        // Selected arrows retain a visible marker at their bound endpoint, including during
+        // retargeting. Free endpoints continue to use the ordinary selection handles.
+        let points = self.scene.segment_points(*shape);
+        [
+            anchors[0].and(points.first().copied()),
+            anchors[1].and(points.last().copied()),
+        ]
+    }
+
     /// The preview includes the directed angle so open shapes face the drag direction.
     pub fn preview(&self) -> Option<(ShapeKind, Rect, f64)> {
         let drag = self.drag?;
         if drag.kind.is_segment() {
-            let (bounds, angle) = Segment {
-                start: drag.start,
-                end: drag.end,
-            }
-            .geometry()?;
+            // Use the snapped endpoints so what appears during drawing matches the saved arrow.
+            let (bounds, angle) = self.draft_segment(drag).0.geometry()?;
             Some((drag.kind, bounds, angle))
         } else {
             // Preserve the original unrotated preview for the three area shapes.
@@ -376,13 +450,11 @@ impl Engine {
         // Pass the recorded kind and existing normalized bounds to the shared scene constructor.
         let rectangle = if drag.kind.is_segment() {
             // Preserve endpoint order (including horizontal, vertical and reverse drags).
-            self.scene.add_segment(
-                drag.kind,
-                Segment {
-                    start: drag.start,
-                    end: drag.end,
-                },
-            )?
+            let (segment, attachments) = self.draft_segment(drag);
+            let shape = self.scene.add_segment(drag.kind, segment)?;
+            // Attach both ends in the same undoable edit, never as a separate history entry.
+            self.scene.set_attachments(shape.id, attachments);
+            shape
         } else if drag.kind == ShapeKind::Table {
             // A single click places a usable default grid; a drag chooses its extent.
             use drawcraft_scene::table::Table;
@@ -598,7 +670,15 @@ impl Engine {
                 let delta = point - *anchor;
                 let mut changed = false;
                 for shape in originals.iter() {
-                    changed |= self.scene.set_shape_bounds(shape.id, shape.bounds + delta);
+                    // Connected paths may already have changed angle/bounds as their targets moved.
+                    // Translate the press-time vertices instead of reusing their transient enclosure.
+                    if self.scene.attachments(shape.id) != [None, None]
+                        && let Some(before) = &self.history.selection_start
+                    {
+                        changed |= self.scene.translate_connected(before, shape.id, delta);
+                    } else {
+                        changed |= self.scene.set_shape_bounds(shape.id, shape.bounds + delta);
+                    }
                 }
                 if changed {
                     // Single-object rendering can reuse its surrounding layers. Multiple
@@ -606,6 +686,8 @@ impl Engine {
                     if originals.len() == 1 {
                         self.transform_changed();
                     } else {
+                        // Refresh only after every selected object has moved, independent of order.
+                        self.scene.refresh_connectors();
                         self.revision = self.revision.wrapping_add(1);
                     }
                 }
@@ -626,7 +708,17 @@ impl Engine {
 
     /// Cancel a marquee or restore the original bounds of every moved object.
     pub fn cancel_move(&mut self) {
-        self.history.selection_start = None;
+        // Connected paths can change more than the selected object's bounds during a move.
+        // Restore the already-captured scene snapshot instead of reconstructing affected paths.
+        if let Some(before) = self.history.selection_start.take()
+            && (before.has_connectors() || self.scene.has_connectors())
+            && matches!(self.movement, Some(SelectionDrag::Move { .. }))
+        {
+            self.movement = None;
+            self.scene = before;
+            self.revision = self.revision.wrapping_add(1);
+            return;
+        }
         if let Some(SelectionDrag::Move { originals, .. }) = self.movement.take() {
             let mut changed = false;
             for shape in &originals {
@@ -885,11 +977,44 @@ impl Engine {
         if let Some(drag) = &mut self.vertex {
             // The midpoint may return no path until the pointer has actually moved.
             if point.is_finite()
-                && let Some(points) = drag.points(point)
-                && self.scene.set_polyline(drag.original.id, &points)
+                && let Some(mut points) = drag.points(point)
             {
-                // The live path mesh changes without rebuilding the stationary canvas layers.
-                self.transform_changed();
+                let id = drag.original.id;
+                let mut anchors = self.scene.attachments(id);
+                // Dragging an arrow endpoint can attach, change target or detach it.
+                // Interior vertices and midpoint insertion preserve existing bindings.
+                if drag.original.kind == ShapeKind::Arrow
+                    && let PathHandle::Vertex(index) = drag.target
+                    && (index == 0 || index + 1 == points.len())
+                {
+                    let end = usize::from(index != 0);
+                    // Returning to the press position restores the original binding; simply
+                    // clicking an unbound endpoint near an anchor must not attach it.
+                    if point == drag.anchor {
+                        if let Some(before) = &self.history.selection_start {
+                            anchors[end] = before.attachments(id)[end];
+                        }
+                    } else {
+                        let (snapped, anchor) = self
+                            .scene
+                            .snap_anchor(points[index], self.selection_metrics.world_size(12.));
+                        points[index] = snapped;
+                        anchors[end] = anchor;
+                    }
+                }
+                // Reject invalid manual paths before changing bindings; a no-op click never detaches.
+                if points.iter().all(|p| p.is_finite())
+                    && points.windows(2).all(|p| {
+                        let distance = p[0].distance(p[1]);
+                        distance.is_finite() && distance >= 2.
+                    })
+                {
+                    let changed = self.scene.set_polyline(id, &points)
+                        | self.scene.set_attachments(id, anchors);
+                    if changed {
+                        self.transform_changed();
+                    }
+                }
             }
         } else if let Some(drag) = self.rotating {
             if let Some(angle) = drag.angle(point)
@@ -927,6 +1052,26 @@ impl Engine {
 
     /// Restore the original bounds if the resize is canceled, just as with movement.
     pub fn cancel_selection_drag(&mut self) {
+        // An endpoint may now reference a different object, or a target transform may have
+        // changed other paths. Restore all affected data atomically from the existing snapshot.
+        if self
+            .history
+            .selection_start
+            .as_ref()
+            .is_some_and(|before| before.has_connectors() || self.scene.has_connectors())
+            && let Some(before) = self.history.selection_start.take()
+        {
+            self.movement = None;
+            self.table_drag = None;
+            self.vertex = None;
+            self.rotating = None;
+            self.resizing = None;
+            if self.scene != before {
+                self.scene = before;
+                self.revision = self.revision.wrapping_add(1);
+            }
+            return;
+        }
         self.cancel_move();
         if let Some(drag) = self.table_drag.take()
             && self.scene.restore_table(drag.original, drag.snapshot)

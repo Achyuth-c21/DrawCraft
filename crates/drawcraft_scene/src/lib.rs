@@ -17,6 +17,9 @@ pub mod style;
 mod validation;
 // Group membership is document data, independent of temporary selection.
 mod grouping;
+// Persistent arrow attachments reuse scene IDs and transformed shape geometry.
+mod connectors;
+pub use connectors::Attachment;
 // Library copies retain all editable scene payloads and remap scene-local IDs.
 mod library;
 pub use image::ImageAsset;
@@ -89,6 +92,9 @@ pub struct Scene {
     // Persistent flat groups store stable member IDs without changing object geometry or stacking.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     groups: Vec<Vec<u64>>,
+    // Older CBOR documents have no attachments; keep the normal unbound path representation.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    connectors: HashMap<u64, [Option<Attachment>; 2]>,
     next_id: u64,
 }
 
@@ -159,6 +165,8 @@ impl Scene {
         self.styles.remove(&id);
         // A removed member cannot leave a dangling group or singleton group.
         self.remove_group_member(id);
+        // Deleting either body detaches its endpoint at the last visible position.
+        self.remove_connector_references(id);
         true
     }
 
@@ -362,9 +370,15 @@ impl Scene {
 
     /// Replace a path after an insertion or vertex edit, preserving its ID and stacking order.
     pub fn set_polyline(&mut self, id: u64, points: &[Point]) -> bool {
+        // Ordinary manual vertex edits retain the existing minimum edge length.
+        self.write_polyline(id, points, false)
+    }
+
+    /// Materialize attached geometry without losing endpoints when two anchors meet.
+    fn write_polyline(&mut self, id: u64, points: &[Point], allow_short: bool) -> bool {
         if points.len() < 2
             || points.iter().any(|p| !p.is_finite())
-            || points.windows(2).any(|p| p[0].distance(p[1]) < 2.)
+            || (!allow_short && points.windows(2).any(|p| p[0].distance(p[1]) < 2.))
         {
             return false;
         }
@@ -379,7 +393,7 @@ impl Scene {
         if self.segment_points(original) == points {
             return false;
         }
-        if points.len() == 2 {
+        if points.len() == 2 && points[0].distance(points[1]) >= 2. {
             // Straight segments retain the original bounds-and-angle representation.
             return self.set_segment(
                 id,
@@ -389,7 +403,8 @@ impl Scene {
                 },
             );
         }
-        // Enclose vertices with positive dimensions even for a horizontal or vertical path.
+        // A collapsed attached segment keeps its exact endpoints in offset form.
+        // A positive enclosure remains necessary for renderer and document validation.
         let bounds = points
             .iter()
             .copied()
@@ -499,7 +514,8 @@ impl Scene {
         else {
             return false;
         };
-        if shape.bounds == bounds && shape.angle == angle {
+        // A two-point offset path must be cleared even if its old enclosure matches.
+        if shape.bounds == bounds && shape.angle == angle && !self.bends.contains_key(&id) {
             return false;
         }
         shape.bounds = bounds;

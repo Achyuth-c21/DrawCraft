@@ -755,6 +755,8 @@ impl ShapeCanvas {
         kind: Option<ShapeKind>,
     ) -> bool {
         let view = self.view(screen);
+        // Keep arrow snapping in fixed screen points during the drawing gesture, even after zooming.
+        self.engine.set_selection_zoom(f64::from(view.camera.zoom));
         // Replace the rectangle-only enable flag with the chosen shape; non-shape tools cancel drafts.
         let Some(kind) = kind else {
             self.engine.cancel_shape();
@@ -976,6 +978,32 @@ impl ShapeCanvas {
             let painter = ui.painter().with_clip_rect(screen);
             painter.line_segment(points, egui::Stroke::new(8., color.gamma_multiply(0.24)));
             painter.line_segment(points, egui::Stroke::new(3., color));
+        }
+    }
+
+    /// Paint a double-ring snap marker above every canvas rendering path, including live zoom.
+    /// The marker is intentionally larger than a free vertex and never belongs to an export.
+    pub(super) fn paint_connector_guides(
+        &self,
+        ui: &egui::Ui,
+        screen: Rect,
+        color: Color32,
+        background: Color32,
+        hover: Option<Pos2>,
+    ) {
+        let view = self.view(screen);
+        let painter = ui.painter().with_clip_rect(screen);
+        for point in self
+            .engine
+            .connector_guides(hover.map(|p| view.unproject(p)))
+            .into_iter()
+            .flatten()
+        {
+            let center = view.project(point);
+            // Screen-space ring plus central dot makes a connection distinguishable even
+            // without relying on color; theme background provides contrast against any ink.
+            painter.circle(center, 7., background, egui::Stroke::new(2., color));
+            painter.circle_filled(center, 2.5, color);
         }
     }
 
@@ -1202,6 +1230,60 @@ fn resize_cursor(target: drawcraft_scene::transform::ResizeTarget, angle: f64) -
 mod tests {
     use super::*;
     use drawcraft_scene::transform::{Edge, ResizeTarget};
+    /// Hover, draft and committed feedback emit the same fixed-screen-size ring;
+    /// moving away removes it instead of leaving stale canvas ink.
+    #[test]
+    fn connector_snap_ring_is_transient_and_zoom_independent() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800., 600.));
+        let mut canvas = ShapeCanvas::default();
+        canvas
+            .engine
+            .begin_shape(ShapeKind::Rectangle, Point::new(50., 50.));
+        canvas.engine.update_shape(Point::new(150., 150.));
+        canvas.engine.finish_shape().unwrap();
+        let paint = |canvas: &ShapeCanvas, hover| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    canvas.paint_connector_guides(ui, screen, Color32::BLACK, Color32::WHITE, hover)
+                },
+            );
+            // The headless test only inspects vector markers; discard unused font texture deltas.
+            output.textures_delta.clear();
+            output
+                .shapes
+                .into_iter()
+                .filter_map(|s| match s.shape {
+                    egui::Shape::Circle(c) if c.radius == 7. => Some(c.center),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        for zoom in [0.5, 1., 2.] {
+            canvas.camera.zoom_at(screen, screen.min, zoom);
+            canvas.engine.set_selection_zoom(f64::from(zoom));
+            let center = canvas.view(screen).project(Point::new(150., 75.));
+            // A six-screen-point offset snaps, whereas a twenty-point offset does not.
+            let near = center + Vec2::new(6., 0.);
+            assert_eq!(paint(&canvas, Some(near)), vec![center]);
+            assert!(paint(&canvas, Some(center + Vec2::new(20., 0.))).is_empty());
+        }
+        canvas
+            .engine
+            .begin_shape(ShapeKind::Arrow, Point::new(150., 75.));
+        canvas.engine.update_shape(Point::new(220., 75.));
+        let center = canvas.view(screen).project(Point::new(150., 75.));
+        assert_eq!(paint(&canvas, None), vec![center]);
+        canvas.engine.finish_shape().unwrap();
+        assert_eq!(paint(&canvas, None), vec![center]);
+        canvas.engine.clear_selection();
+        assert!(paint(&canvas, None).is_empty());
+    }
+
     /// Canvas shortcuts and both native and egui pinch events never scale the GUI.
     #[test]
     fn zoom_shortcuts_and_native_pinch_are_canvas_only() {

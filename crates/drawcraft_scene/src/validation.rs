@@ -59,11 +59,16 @@ impl Scene {
             || self.tables.keys().any(|id| !matches(id, ShapeKind::Table))
             || self.bends.iter().any(|(id, p)| {
                 !kinds.get(id).is_some_and(|k| k.is_segment())
-                    || p.len() < 3
+                    // An attached arrow may temporarily collapse to a two-offset path.
+                    || p.len() < if matches(id, ShapeKind::Arrow) { 2 } else { 3 }
                     || p.iter().any(|v| !v.is_finite())
             })
         {
             return Err("Unexpected or invalid object payload".into());
+        }
+        // Attachments are scene-local and must identify a supported target and anchor.
+        if !self.connectors_valid() {
+            return Err("Invalid arrow attachment".into());
         }
         // Persistent groups must reference only existing, uniquely grouped objects.
         if !self.groups_valid(&kinds.keys().copied().collect()) {
