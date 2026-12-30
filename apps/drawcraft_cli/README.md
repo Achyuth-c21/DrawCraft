@@ -32,7 +32,11 @@ images and pen strokes; other objects have specialized editing rules.
 A newly created object prints its ID. `inspect` returns the objects in stacking order
 with coordinates, style, groups, text and table cells. Errors go to stderr with a
 nonzero exit code. The CLI never silently replaces an existing file for `new` or
-`export`; pass `--force` when that is intended. Editing an existing file is explicit.
+`export`; pass `--force` when that is intended. Editing an existing file is explicit. Edits follow symbolic links to
+existing regular .drawcraft drawings. New drawings and exported images refuse
+symbolic-link destinations, even with --force. Exclusive creation publishes
+a complete temporary file without overwriting another writer's file; it fails
+safely if the destination filesystem does not support hard links.
 
 ## Batch edits
 
@@ -50,8 +54,16 @@ drawcraft-cli apply circuit.drawcraft - < edits.tsv
 ```
 
 The command fails without changing the saved file if any operation is invalid.
+The CLI refuses a concurrent CLI write to the same canonical drawing path,
+including forced recreation. An active batch may hold an OS lock while waiting
+for input; retry the rejected command after the first command completes.
+Empty lock files persist in a hidden .drawcraft-locks directory beside drawings;
+the operating system releases actual locks on exit (including after a crash).
+Do not remove the lock directory while CLI commands are running.
 Native document changes are not automatically synchronized with a simultaneously
-open desktop window; close/reopen or coordinate edits explicitly. Collaboration,
+open desktop window; close/reopen or coordinate edits explicitly.
+A completed save remains successful if the output consumer disconnects;
+inspect the drawing before retrying if the new-object acknowledgement was lost. Collaboration,
 persistent undo across CLI invocations, and MCP are not part of this first CLI
 version.
 

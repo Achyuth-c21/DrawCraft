@@ -68,6 +68,18 @@ pub fn native_path(path: &Path) -> PathBuf {
 /// Write a sibling temporary file, flush it fully, then replace the destination atomically.
 /// Failed writes never truncate an existing drawing.
 pub fn save(path: &Path, scene: &Scene) -> Result<(), String> {
+    // Existing desktop saves retain the original replacement policy.
+    save_document(path, scene, true)
+}
+
+/// Publish a complete new document without ever replacing an existing directory entry.
+pub fn save_new(path: &Path, scene: &Scene) -> Result<(), String> {
+    // A new CLI drawing must not overwrite a file created after the preliminary check.
+    save_document(path, scene, false)
+}
+
+/// Keep validation and streaming identical for both replacement and exclusive creation.
+fn save_document(path: &Path, scene: &Scene, replace: bool) -> Result<(), String> {
     scene.validate()?;
     if path.extension().is_none_or(|e| e != "drawcraft") {
         return Err("Choose a filename ending in .drawcraft".into());
@@ -79,11 +91,13 @@ pub fn save(path: &Path, scene: &Scene) -> Result<(), String> {
             version: VERSION,
             scene,
         },
+        // Propagate the caller's replacement policy without changing the CBOR envelope.
+        replace,
     )
 }
 
 /// Share atomic replacement between document and Library files without an arbitrary size cap.
-fn write_atomic(path: &Path, value: &impl Serialize) -> Result<(), String> {
+fn write_atomic(path: &Path, value: &impl Serialize, replace: bool) -> Result<(), String> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -104,12 +118,35 @@ fn write_atomic(path: &Path, value: &impl Serialize) -> Result<(), String> {
         writer.flush().map_err(|e| e.to_string())?;
         writer.get_ref().sync_all().map_err(|e| e.to_string())?;
         drop(writer);
-        fs::rename(&temp, path).map_err(|e| e.to_string())
+        // Apply the selected policy only after the complete payload is flushed and synced.
+        publish_atomic(&temp, path, replace)
     })();
     if result.is_err() {
         let _ = fs::remove_file(&temp);
     }
     result
+}
+
+/// Publish a fully written sibling temporary file. For exclusive creation, linking
+/// is atomic and refuses every existing entry, including dangling symbolic links.
+/// If the filesystem cannot link files, fail closed rather than risking replacement.
+pub fn publish_atomic(temp: &Path, path: &Path, replace: bool) -> Result<(), String> {
+    // Explicit replacement retains the original atomic rename behavior.
+    if replace {
+        return fs::rename(temp, path).map_err(|e| e.to_string());
+    }
+    // Exclusive link creation fails if any entry exists, closing the check/save race.
+    fs::hard_link(temp, path).map_err(|e| {
+        // Report collisions separately so automation knows the existing file was preserved.
+        if e.kind() == io::ErrorKind::AlreadyExists {
+            "Destination already exists; use --force to replace it".to_owned()
+        } else {
+            format!("Cannot publish without replacing an existing file: {e}")
+        }
+    })?;
+    // The destination is already complete; cleanup failure must not report a failed save.
+    let _ = fs::remove_file(temp);
+    Ok(())
 }
 
 /// Native exports that require a complete in-memory payload reserve capacity fallibly.
@@ -189,6 +226,26 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    /// A destination created after an earlier existence check must win over a no-clobber publish.
+    #[test]
+    fn exclusive_publication_keeps_an_existing_destination() {
+        let folder = TestDir::new();
+        let staged = folder.0.join("staged.tmp");
+        let path = folder.0.join("destination.drawcraft");
+        // Create a competing destination after staging, as if another writer won the race.
+        fs::write(&staged, b"complete new bytes").unwrap();
+        fs::write(&path, b"other writer").unwrap();
+        // The loser must leave the original destination and completed temporary file intact.
+        assert!(publish_atomic(&staged, &path, false).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"other writer");
+        assert_eq!(fs::read(&staged).unwrap(), b"complete new bytes");
+        // With no competitor, publish the staged bytes and remove the temporary name.
+        fs::remove_file(&path).unwrap();
+        publish_atomic(&staged, &path, false).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"complete new bytes");
+        assert!(!staged.exists());
     }
 
     /// In-memory export still returns the same native bytes as the streaming file path.
@@ -325,11 +382,11 @@ mod tests {
         // Mutate valid binary data rather than testing JSON parse failures.
         let mut value: ciborium::Value = read_native(&path).unwrap();
         *field_mut(&mut value, "version") = ciborium::Value::Integer(999.into());
-        write_atomic(&path, &value).unwrap();
+        write_atomic(&path, &value, true).unwrap(); // Replace the fixture with the next malformed case.
         assert!(load(&path).is_err());
         *field_mut(&mut value, "version") = ciborium::Value::Integer(VERSION.into());
         *field_mut(field_mut(&mut value, "scene"), "texts") = ciborium::Value::Map(vec![]);
-        write_atomic(&path, &value).unwrap();
+        write_atomic(&path, &value, true).unwrap(); // Replace the fixture with the next malformed case.
         assert!(load(&path).is_err());
         fs::write(&path, &original[..original.len() - 1]).unwrap();
         assert!(load(&path).is_err());
@@ -404,7 +461,7 @@ mod tests {
                 ciborium::Value::Integer(a.id.into()),
                 ciborium::Value::Integer(999999.into()),
             ])]);
-        write_atomic(&path, &invalid).unwrap();
+        write_atomic(&path, &invalid, true).unwrap(); // Preserve the existing invalid-file fixture behavior.
         assert!(load(&path).is_err());
     }
 }

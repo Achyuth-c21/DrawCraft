@@ -64,6 +64,7 @@ pub fn save(path: &Path, items: &[LibraryItem]) -> Result<(), String> {
             version: VERSION,
             items: items.to_vec(),
         },
+        true, // Library retains its existing atomic replacement behavior.
     )
 }
 

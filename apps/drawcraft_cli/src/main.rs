@@ -5,10 +5,14 @@ use drawcraft_export::{Format, Options};
 use drawcraft_scene::{Point, Rect, Scene, ShapeKind, style::LineStyle};
 use std::{
     fs,
-    io::{self, BufRead, BufReader},
+    // Fallible Write operations replace panic-prone printing to a disconnected pipe.
+    io::{self, BufRead, BufReader, Write},
     path::{Path, PathBuf},
     process::ExitCode,
 };
+
+// Canonical paths and OS locks keep filesystem coordination separate from drawing operations.
+mod files;
 
 /// Commands operate on explicit native files, with no GUI, global session or hidden document state.
 #[derive(Parser)]
@@ -21,6 +25,7 @@ struct Cli {
     #[command(subcommand)]
     command: Command,
 }
+// Separate file lifecycle, inspection, and editing so read-only commands never save.
 #[derive(Subcommand)]
 enum Command {
     /// Create an empty native document. Existing files are protected unless --force is supplied.
@@ -44,6 +49,7 @@ enum Command {
     Export {
         file: PathBuf,
         output: PathBuf,
+        // Require explicit export selection to avoid accidentally exporting the whole canvas.
         #[arg(long, conflicts_with = "id", required_unless_present = "id")]
         all: bool,
         #[arg(long, value_delimiter = ',', required_unless_present = "all")]
@@ -69,18 +75,21 @@ struct EditLine {
     operation: Edit,
 }
 
+// Keep CLI shape names mapped to the shared scene model.
 #[derive(Clone, Copy, ValueEnum)]
 enum Area {
     Rectangle,
     Triangle,
     Circle,
 }
+// Restrict style names to values supported by the shared renderer.
 #[derive(Clone, Copy, ValueEnum)]
 enum Stroke {
     Solid,
     Dashed,
     Dotted,
 }
+// Reuse one grammar for individual and batch commands; all edits are explicit.
 #[derive(Subcommand)]
 enum Edit {
     /// Draw a rectangle, triangle or ellipse at x/y with positive dimensions.
@@ -175,6 +184,7 @@ enum Edit {
     },
 }
 
+// Shared coordinate arguments use world-space positions, not window pixels.
 #[derive(Args)]
 struct Bounds {
     #[arg(allow_negative_numbers = true)]
@@ -186,6 +196,7 @@ struct Bounds {
 }
 impl Bounds {
     fn rect(&self) -> Result<Rect, String> {
+        // Reject nonfinite and degenerate extents before they reach scene geometry.
         let r = Rect::from_origin_size(Point::new(self.x, self.y), (self.width, self.height));
         if !r.is_finite()
             || !r.center().is_finite()
@@ -199,6 +210,7 @@ impl Bounds {
         Ok(r)
     }
 }
+// Directed geometry retains endpoint ordering instead of discarding direction.
 #[derive(Args)]
 struct Endpoints {
     #[arg(allow_negative_numbers = true)]
@@ -215,6 +227,7 @@ fn color(input: &str) -> Result<Option<[u8; 4]>, String> {
     if input.eq_ignore_ascii_case("none") || input.eq_ignore_ascii_case("default") {
         return Ok(None);
     }
+    // Parse literal colors without a conversion dependency; alpha defaults to opaque.
     let h = input.strip_prefix('#').unwrap_or(input);
     if !matches!(h.len(), 6 | 8) || !h.is_ascii() {
         return Err("Use #RRGGBB, #RRGGBBAA or none".into());
@@ -226,12 +239,14 @@ fn color(input: &str) -> Result<Option<[u8; 4]>, String> {
     }
     Ok(Some(rgba))
 }
+/// Parse one literal freehand sample from the command line.
 fn point(input: &str) -> Result<Point, String> {
     let (x, y) = input.split_once(',').ok_or("Use x,y points")?;
     let p = Point::new(
         x.parse().map_err(|_| "Invalid x coordinate")?,
         y.parse().map_err(|_| "Invalid y coordinate")?,
     );
+    // Reject NaN and infinity before normalizing the pen stroke.
     if !p.is_finite() {
         return Err("Invalid point".into());
     }
@@ -242,6 +257,7 @@ fn draw(engine: &mut Engine, kind: ShapeKind, start: Point, end: Point) -> Resul
     if !start.is_finite() || !end.is_finite() {
         return Err("Invalid drawing coordinates".into());
     }
+    // Replay the normal desktop gesture rather than duplicating shape construction.
     engine.begin_shape(kind, start);
     engine.update_shape(end);
     engine
@@ -249,12 +265,14 @@ fn draw(engine: &mut Engine, kind: ShapeKind, start: Point, end: Point) -> Resul
         .map(|s| s.id)
         .ok_or("Invalid shape geometry".into())
 }
+/// Convert an unsuccessful shared-engine operation into an explicit CLI error.
 fn require(changed: bool, error: &str) -> Result<(), String> {
     if changed { Ok(()) } else { Err(error.into()) }
 }
 
 /// Return a stable new-object ID when the command creates something.
 fn apply(engine: &mut Engine, op: Edit) -> Result<Option<u64>, String> {
+    // The CLI translates arguments; the engine remains responsible for the editable scene.
     let result = match op {
         Edit::Shape { kind, rect } => {
             let b = rect.rect()?;
@@ -263,8 +281,10 @@ fn apply(engine: &mut Engine, op: Edit) -> Result<Option<u64>, String> {
                 Area::Triangle => ShapeKind::Triangle,
                 Area::Circle => ShapeKind::Circle,
             };
+            // Use the approved bounds to drive the existing shape creation gesture.
             Some(draw(engine, kind, b.origin(), Point::new(b.x1, b.y1))?)
         }
+        // Lines and arrows remain directed; the engine computes rotation and bounds.
         Edit::Line { points } => Some(draw(
             engine,
             ShapeKind::Line,
@@ -277,6 +297,7 @@ fn apply(engine: &mut Engine, op: Edit) -> Result<Option<u64>, String> {
             Point::new(points.x1, points.y1),
             Point::new(points.x2, points.y2),
         )?),
+        // Validate all samples before starting a gesture, then use the normal pen pipeline.
         Edit::Pen { points } => {
             let points = points
                 .iter()
@@ -302,6 +323,7 @@ fn apply(engine: &mut Engine, op: Edit) -> Result<Option<u64>, String> {
                     .id,
             )
         }
+        // Reuse the shared image decoder and its natural dimensions to preserve editable assets.
         Edit::Image { path, x, y } => {
             let image = drawcraft_render::load_image(&path)?;
             Some(
@@ -317,6 +339,7 @@ fn apply(engine: &mut Engine, op: Edit) -> Result<Option<u64>, String> {
                     .id,
             )
         }
+        // The table constructor enforces shared dimensions and track-layout rules.
         Edit::Table {
             rows,
             columns,
@@ -327,6 +350,7 @@ fn apply(engine: &mut Engine, op: Edit) -> Result<Option<u64>, String> {
                 .ok_or("Invalid table dimensions")?
                 .id,
         ),
+        // Apply cell changes through the table engine so row and column reflow remain consistent.
         Edit::Cell {
             id,
             row,
@@ -339,6 +363,7 @@ fn apply(engine: &mut Engine, op: Edit) -> Result<Option<u64>, String> {
             )?;
             None
         }
+        // ID-based engine commands avoid pointer hit testing or accidentally selecting a neighbor.
         Edit::Move { id, dx, dy } => {
             engine.move_object(id, dx, dy)?;
             None
@@ -378,6 +403,7 @@ fn apply(engine: &mut Engine, op: Edit) -> Result<Option<u64>, String> {
                 .find(|s| s.id == id)
                 .ok_or("Unknown object ID")?
                 .kind;
+            // Start with the saved style so unspecified options never reset existing properties.
             let previous = engine.scene().style(id);
             let mut style = previous;
             if let Some(s) = stroke {
@@ -399,14 +425,17 @@ fn apply(engine: &mut Engine, op: Edit) -> Result<Option<u64>, String> {
                     Stroke::Dotted => LineStyle::Dotted,
                 };
             }
+            // Text size changes require remeasurement; other shape kinds have no standalone text layout.
             if let Some(size) = font_size {
                 if kind != ShapeKind::Text {
                     return Err("Font size applies to text objects".into());
                 }
                 style.text.size = size;
             }
+            // Validate the complete style before touching the scene; unchanged styles need no engine edit.
             require(style.valid(), "Invalid object style")?;
             if style != previous {
+                // A font change reflows text bounds; ordinary appearance changes need no reflow.
                 let changed = if style.text != previous.text {
                     engine.set_text_format(id, style, drawcraft_render::measure_styled_text)
                 } else {
@@ -421,69 +450,112 @@ fn apply(engine: &mut Engine, op: Edit) -> Result<Option<u64>, String> {
 }
 /// Load and validate exactly once for an entire edit sequence.
 fn open_engine(path: &Path) -> Result<Engine, String> {
+    // Each command starts from the validated saved scene, not a hidden GUI session.
     let mut engine = Engine::default();
     engine.open_scene(drawcraft_storage::load(path)?)?;
     Ok(engine)
 }
-/// Avoid unexpected replacement on new-document and export operations.
-fn check_destination(path: &Path, force: bool) -> Result<(), String> {
-    if path.try_exists().map_err(|e| e.to_string())? && !force {
-        return Err("Destination already exists; use --force to replace it".into());
+/// Read-only output uses fallible writes so piping inspect into head never panics.
+fn inspect_scene(scene: &Scene, out: &mut impl Write) -> io::Result<()> {
+    // Preserve the original inspect format; propagating I/O errors avoids println! panics.
+    writeln!(out, "objects={}", scene.shapes().len())?;
+    for s in scene.shapes() {
+        writeln!(
+            out,
+            "id={} kind={:?} x={} y={} width={} height={} angle={} group={:?} style={:?} text={:?}",
+            s.id,
+            s.kind,
+            s.bounds.x0,
+            s.bounds.y0,
+            s.bounds.width(),
+            s.bounds.height(),
+            s.angle,
+            scene.group_of(s.id),
+            scene.style(s.id),
+            scene.text(s.id)
+        )?;
+        // Print cells by row and column so automation can identify editable cells.
+        if let Some(table) = scene.table(s.id) {
+            for row in 0..table.rows() {
+                for col in 0..table.columns() {
+                    writeln!(
+                        out,
+                        "cell id={} row={} column={} text={:?}",
+                        s.id,
+                        row,
+                        col,
+                        table.cell(row, col)
+                    )?;
+                }
+            }
+        }
     }
-    Ok(())
+    // Flush explicitly so downstream failures can be handled by Inspect.
+    out.flush()
 }
+
+/// A successful file commit must never turn into a false failure because its acknowledgement
+/// cannot be delivered. Automation must inspect the saved drawing before retrying an uncertain command.
+fn report_committed(write: impl FnOnce(&mut io::StdoutLock<'_>) -> io::Result<()>) {
+    let mut out = io::stdout().lock();
+    // The file is already committed: acknowledgement failure must not invite a duplicate retry.
+    let _ = write(&mut out).and_then(|_| out.flush());
+}
+
+/// Dispatch each parsed command and return its operation status to the process entry point.
 fn run(cli: Cli) -> Result<(), String> {
     match cli.command {
         Command::New { file, force } => {
             let path = drawcraft_storage::native_path(&file);
-            check_destination(&path, force)?;
-            drawcraft_storage::save(&path, &Scene::default())?;
-            println!("created {}", path.display());
+            // Canonicalize only the parent; following the final entry would hide a symbolic link.
+            let resolved = files::destination(&path)?;
+            // Forced recreation participates in the same lock as edits of the existing document.
+            let lock = files::lock_drawing(&resolved)?;
+            // Reject unsafe entries early, then enforce no-overwrite atomically at publication.
+            files::check_destination(&resolved, force)?;
+            // Only explicit --force permits the original atomic replacement path.
+            if force {
+                drawcraft_storage::save(&resolved, &Scene::default())?;
+            } else {
+                drawcraft_storage::save_new(&resolved, &Scene::default())?;
+            }
+            // Release before reporting so a slow output consumer cannot hold the writer lock.
+            drop(lock);
+            // Report the requested path after successful publication, not before it.
+            report_committed(|out| writeln!(out, "created {}", path.display()));
         }
         Command::Inspect { file } => {
             let scene = drawcraft_storage::load(&file)?;
-            println!("objects={}", scene.shapes().len());
-            for s in scene.shapes() {
-                println!(
-                    "id={} kind={:?} x={} y={} width={} height={} angle={} group={:?} style={:?} text={:?}",
-                    s.id,
-                    s.kind,
-                    s.bounds.x0,
-                    s.bounds.y0,
-                    s.bounds.width(),
-                    s.bounds.height(),
-                    s.angle,
-                    scene.group_of(s.id),
-                    scene.style(s.id),
-                    scene.text(s.id)
-                );
-                if let Some(table) = scene.table(s.id) {
-                    for row in 0..table.rows() {
-                        for col in 0..table.columns() {
-                            println!(
-                                "cell id={} row={} column={} text={:?}",
-                                s.id,
-                                row,
-                                col,
-                                table.cell(row, col)
-                            );
-                        }
-                    }
-                }
+            // A reader such as head may close stdout deliberately; treat that as normal termination.
+            let mut out = io::stdout().lock();
+            match inspect_scene(&scene, &mut out) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {}
+                Err(error) => return Err(error.to_string()),
             }
         }
         Command::Edit { file, operation } => {
-            let mut engine = open_engine(&file)?;
+            // Resolve aliases before locking so two paths to the same drawing cannot race.
+            let path = files::existing_drawing(&file)?;
+            let lock = files::lock_drawing(&path)?;
+            // Load after locking so another CLI cannot overwrite the scene between load and save.
+            let mut engine = open_engine(&path)?;
             let id = apply(&mut engine, operation)?;
-            drawcraft_storage::save(&file, engine.scene())?;
-            if let Some(id) = id {
-                println!("id={id}");
-            } else {
-                println!("ok");
-            }
+            drawcraft_storage::save(&path, engine.scene())?;
+            // Saving is complete; release the lock independently of stdout.
+            drop(lock);
+            // Preserve the acknowledgement format only after the edit is saved.
+            report_committed(|out| match id {
+                Some(id) => writeln!(out, "id={id}"),
+                None => writeln!(out, "ok"),
+            });
         }
         Command::Apply { file, script } => {
-            let mut engine = open_engine(&file)?;
+            // Hold the same lock across loading, all edits and the final atomic save.
+            let path = files::existing_drawing(&file)?;
+            let lock = files::lock_drawing(&path)?;
+            let mut engine = open_engine(&path)?;
+            // Stdin and files use the same literal parser and atomic batch semantics.
             let input: Box<dyn BufRead> = if script == Path::new("-") {
                 Box::new(io::stdin().lock())
             } else {
@@ -491,6 +563,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     fs::File::open(script).map_err(|e| e.to_string())?,
                 ))
             };
+            // Collect IDs until the batch succeeds; failed scripts must not announce saved objects.
             let mut ids = Vec::new();
             let mut count = 0usize;
             for (index, line) in input.lines().enumerate() {
@@ -509,15 +582,21 @@ fn run(cli: Cli) -> Result<(), String> {
                 }
                 count += 1;
             }
+            // An empty script has no meaningful transaction to publish.
             if count == 0 {
                 return Err("No edit commands".into());
             }
             // Every command must succeed before replacing the existing file.
-            drawcraft_storage::save(&file, engine.scene())?;
-            for id in ids {
-                println!("id={id}");
-            }
-            println!("applied={count}");
+            drawcraft_storage::save(&path, engine.scene())?;
+            // Saving is complete; release the lock independently of stdout.
+            drop(lock);
+            // Emit IDs and count only after publishing the complete batch.
+            report_committed(|out| {
+                for id in ids {
+                    writeln!(out, "id={id}")?;
+                }
+                writeln!(out, "applied={count}")
+            });
         }
         Command::Export {
             file,
@@ -538,28 +617,35 @@ fn run(cli: Cli) -> Result<(), String> {
                 Some("svg") => Format::Svg,
                 _ => return Err("Export filename must end in .png or .svg".into()),
             };
-            check_destination(&output, force)?;
-            drawcraft_export::save(
-                &output,
-                &selected,
-                format,
-                Options {
-                    background: !transparent,
-                    dark,
-                    scale,
-                    embed_scene,
-                },
-            )?;
-            println!("exported {}", output.display());
+            // Inspect the actual output directory entry, preserving existing shortcuts.
+            let path = files::destination(&output)?;
+            files::check_destination(&path, force)?;
+            // Both output policies use the same requested appearance and embedded-scene options.
+            let options = Options {
+                background: !transparent,
+                dark,
+                scale,
+                embed_scene,
+            };
+            // The exclusive writer checks at publication, not just before the costly render.
+            if force {
+                drawcraft_export::save(&path, &selected, format, options)?;
+            } else {
+                drawcraft_export::save_new(&path, &selected, format, options)?;
+            }
+            // The image is complete; a closed output pipe cannot invalidate it.
+            report_committed(|out| writeln!(out, "exported {}", output.display()));
         }
     }
     Ok(())
 }
+/// Return stable exit codes for automation; report errors without panicking on closed stderr.
 fn main() -> ExitCode {
     match run(Cli::parse()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("Error: {error}");
+            // An unavailable diagnostic stream must not panic on invalid input.
+            let _ = writeln!(io::stderr().lock(), "Error: {error}");
             ExitCode::FAILURE
         }
     }

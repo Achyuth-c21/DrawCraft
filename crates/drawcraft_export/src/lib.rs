@@ -205,6 +205,24 @@ pub fn encode(scene: &Scene, format: Format, opts: Options) -> Result<Vec<u8>, S
 static TEMP_ID: AtomicU64 = AtomicU64::new(0);
 /// Complete the encode before atomically replacing the requested output file.
 pub fn save(path: &Path, scene: &Scene, format: Format, opts: Options) -> Result<(), String> {
+    // Preserve the desktop exporter's existing overwrite behavior.
+    save_image(path, scene, format, opts, true)
+}
+
+/// Publish a new image without replacing existing files, even if another process writes first.
+pub fn save_new(path: &Path, scene: &Scene, format: Format, opts: Options) -> Result<(), String> {
+    // New CLI exports must not overwrite a destination created during image encoding.
+    save_image(path, scene, format, opts, false)
+}
+
+/// Preserve the existing image encoder and atomic write path for both output policies.
+fn save_image(
+    path: &Path,
+    scene: &Scene,
+    format: Format,
+    opts: Options,
+    replace: bool,
+) -> Result<(), String> {
     if path.extension().is_none_or(|e| e != format.extension()) {
         return Err(format!("Choose a .{} file", format.extension()));
     }
@@ -233,7 +251,8 @@ pub fn save(path: &Path, scene: &Scene, format: Format, opts: Options) -> Result
         file.write_all(&bytes).map_err(|e| e.to_string())?;
         file.sync_all().map_err(|e| e.to_string())?;
         drop(file);
-        fs::rename(&temp, path).map_err(|e| e.to_string())
+        // Apply the shared publication policy after the encoded image is complete, not before rendering.
+        drawcraft_storage::publish_atomic(&temp, path, replace)
     })();
     if result.is_err() {
         let _ = fs::remove_file(temp);
