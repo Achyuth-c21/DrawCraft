@@ -57,11 +57,20 @@ pub fn update(
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     // Lock the persistent sibling, not the catalog inode that atomic replacement changes.
-    let _lock = try_lock_file(&path.with_extension("drawcraft.lock"))?;
-    let mut items = load(path)?;
-    change(&mut items);
-    save(path, &items)?;
-    Ok(items)
+    let lock = try_lock_file(&path.with_extension("drawcraft.lock"))?;
+    let result = (|| {
+        let mut items = load(path)?;
+        change(&mut items);
+        save(path, &items)?;
+        Ok(items)
+    })();
+    // Explicitly release the lock when the transaction finishes, even on error.
+    // A concurrent child process can briefly inherit the descriptor across fork;
+    // dropping only the parent handle can otherwise leave a transient lock held.
+    // Publication may already have succeeded, so never report an unlock failure
+    // as a failed write that would encourage the caller to repeat the mutation.
+    let _ = lock.unlock();
+    result
 }
 
 /// Validate before atomic replacement; callers must own the catalog transaction.

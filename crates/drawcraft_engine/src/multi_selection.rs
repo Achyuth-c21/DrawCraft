@@ -27,7 +27,16 @@ impl Engine {
         self.multi_selected
             .first()
             .and_then(|id| self.scene.group_of(*id))
-            .is_some_and(|group| group == self.multi_selected)
+            .is_some_and(|group| {
+                // Normal selection order matches stacking order. Valid external
+                // documents may store a different order; membership, not sequence,
+                // determines whether all selected members form exactly one group.
+                group == self.multi_selected
+                    || (group.len() == self.multi_selected.len() && {
+                        let members: std::collections::HashSet<_> = group.iter().collect();
+                        self.multi_selected.iter().all(|id| members.contains(id))
+                    })
+            })
     }
 
     /// Group or ungroup the selected set as one document edit, keeping the set selected.
@@ -279,5 +288,29 @@ mod tests {
         assert_eq!(engine.scene(), &scene);
         assert!(engine.redo());
         assert_eq!(engine.scene(), &grouped);
+    }
+}
+
+#[cfg(test)]
+mod stability_group_tests {
+    use super::*;
+
+    /// Membership is a set, while selection and native group order may differ.
+    #[test]
+    fn group_recognition_is_independent_of_member_order() {
+        let mut e = Engine::default();
+        for x in [20., 100.] {
+            e.begin_shape(ShapeKind::Rectangle, Point::new(x, 20.));
+            e.update_shape(Point::new(x + 40., 60.));
+            e.finish_shape().unwrap();
+        }
+        let ids: Vec<_> = e.scene().shapes().iter().map(|s| s.id).collect();
+        assert!(e.group_objects(&ids));
+        e.multi_selected = ids.iter().rev().copied().collect();
+        assert!(e.selection_is_group());
+        assert!(e.toggle_group());
+        assert!(e.scene().group_of(ids[0]).is_none());
+        assert!(e.undo());
+        assert!(e.scene().group_of(ids[0]).is_some());
     }
 }

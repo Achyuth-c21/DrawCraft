@@ -237,3 +237,56 @@ mod tests {
         assert_eq!(files.title(), "test.drawcraft");
     }
 }
+
+#[cfg(test)]
+mod stability_path_tests {
+    use super::*;
+    use drawcraft_scene::{Rect, ShapeKind};
+
+    /// A validated native document must save back to its real opened target,
+    /// whether the suffix is uppercase or the shell used an alias to a suffixless file.
+    #[cfg(unix)]
+    #[test]
+    fn reopened_native_paths_can_save_without_replacing_alias() {
+        let dir =
+            std::env::temp_dir().join(format!("drawcraft-path-stability-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        // Remove only this test's files even if an assertion fails.
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+        let original = dir.join("original.drawcraft");
+        let mut scene = Scene::default();
+        scene
+            .add_shape(ShapeKind::Rectangle, Rect::new(0., 0., 40., 40.))
+            .unwrap();
+        for name in ["UPPER.DRAWCRAFT", "without-extension"] {
+            drawcraft_storage::save(&original, &scene).unwrap();
+            let target = dir.join(name);
+            std::fs::rename(&original, &target).unwrap();
+            let alias = dir.join(format!("{name}.alias.drawcraft"));
+            std::os::unix::fs::symlink(&target, &alias).unwrap();
+            let opened = open_native(alias.clone()).unwrap().unwrap();
+            let FileResult::Opened(path, mut loaded) = opened else {
+                panic!("not a drawing")
+            };
+            loaded
+                .add_shape(ShapeKind::Circle, Rect::new(50., 50., 90., 90.))
+                .unwrap();
+            let result = choose_save(Some(&path), &loaded, false);
+            assert_eq!(result.unwrap(), Some(target.clone()));
+            assert_eq!(drawcraft_storage::load(&target).unwrap(), loaded);
+            assert!(
+                std::fs::symlink_metadata(&alias)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

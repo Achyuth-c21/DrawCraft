@@ -81,7 +81,13 @@ pub fn save_new(path: &Path, scene: &Scene) -> Result<(), String> {
 /// Keep validation and streaming identical for both replacement and exclusive creation.
 fn save_document(path: &Path, scene: &Scene, replace: bool) -> Result<(), String> {
     scene.validate()?;
-    if path.extension().is_none_or(|e| e != "drawcraft") {
+    let native_suffix = path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("drawcraft"));
+    // The opener accepts validated native contents, including an alias whose real
+    // target has no native suffix. Allow replacement of such an existing document
+    // only after validation; a new or unrelated file still needs the proper suffix.
+    if !native_suffix && !(replace && load(path).is_ok()) {
         return Err("Choose a filename ending in .drawcraft".into());
     }
     write_atomic(
