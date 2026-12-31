@@ -40,11 +40,16 @@ impl OpenRequests {
 /// One drawing per window: launch the same executable with the real Path, not a shell string.
 pub(super) fn new_window(path: &Path) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    std::process::Command::new(exe)
+    let mut child = std::process::Command::new(exe)
         .arg(path)
         .spawn()
-        .map(|_| ())
-        .map_err(|e| format!("Cannot open {}: {e}", path.display()))
+        .map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
+    // Dropping Child does not reap an exited process on Unix. Wait off the UI
+    // thread so closing a second window never leaves a zombie or blocks drawing.
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
 }
 
 #[cfg(test)]

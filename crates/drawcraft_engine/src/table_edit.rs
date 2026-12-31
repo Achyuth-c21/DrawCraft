@@ -105,14 +105,99 @@ impl TableDrag {
                     ),
                     ResizeTarget::Edge(e) => (e == Edge::Left, e == Edge::Top),
                 };
-                let x = if left { desired.x1 - w } else { desired.x0 };
-                let y = if top { desired.y1 - h } else { desired.y0 };
+                // The pointer may cross the original fixed edge. Use the desired
+                // center in press-time local axes to identify the side it moved to,
+                // not the original handle side, which is reversed after a flip.
+                let original_bounds = original.bounds;
+                let fixed_x = if left {
+                    original_bounds.x1
+                } else {
+                    original_bounds.x0
+                };
+                let fixed_y = if top {
+                    original_bounds.y1
+                } else {
+                    original_bounds.y0
+                };
+                let desired_local = transform::rotate_point(
+                    desired.center(),
+                    original_bounds.center(),
+                    -original.angle,
+                );
+                let x = if desired_local.x < fixed_x {
+                    fixed_x - w
+                } else {
+                    fixed_x
+                };
+                let y = if desired_local.y < fixed_y {
+                    fixed_y - h
+                } else {
+                    fixed_y
+                };
                 let local = Rect::from_origin_size(Point::new(x, y), (w, h));
-                let center =
-                    transform::rotate_point(local.center(), desired.center(), original.angle);
+                let center = transform::rotate_point(
+                    local.center(),
+                    original_bounds.center(),
+                    original.angle,
+                );
                 scene.set_shape_bounds(original.id, local + (center - local.center()));
                 true
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod stability_outer_resize_tests {
+    use super::*;
+    use drawcraft_scene::ShapeKind;
+
+    /// Flipping through the fixed corner while clamped by minimum track sizes
+    /// must not move that corner, including for a rotated table.
+    #[test]
+    fn flipped_table_resize_preserves_fixed_corner() {
+        for angle in [0., std::f64::consts::FRAC_PI_4] {
+            let mut scene = Scene::default();
+            let shape = scene
+                .add_table(Table::new(3, 3).unwrap(), Rect::new(200., 200., 440., 305.))
+                .unwrap();
+            assert_eq!(shape.kind, ShapeKind::Table);
+            scene.set_shape_angle(shape.id, angle);
+            let original = scene.shapes()[0];
+            let local = original.bounds;
+            let world = |p| transform::rotate_point(p, local.center(), angle);
+            let anchor = world(Point::new(local.x1, local.y1));
+            let resize = ResizeDrag {
+                original,
+                target: ResizeTarget::Corner(Corner::BottomRight),
+                anchor,
+                original_text_wrap: None,
+            };
+            let mut drag = TableDrag::new(
+                original,
+                scene.table(shape.id).unwrap().clone(),
+                anchor,
+                TableDragKind::Outer(resize),
+            );
+            let measure = |text: &str, _: Option<f64>| (text.len() as f64 * 10., 20.);
+            assert!(drag.update(
+                &mut scene,
+                world(Point::new(local.x0 - 12., local.y1 + 15.)),
+                measure
+            ));
+            let after = scene.shapes()[0];
+            // The moving corner crossed the original left edge, so the unchanged
+            // anchor is now the top-right corner of the resized rectangle.
+            let fixed = world(Point::new(local.x0, local.y0));
+            let actual = transform::rotate_point(
+                Point::new(after.bounds.x1, after.bounds.y0),
+                after.bounds.center(),
+                angle,
+            );
+            assert!(
+                fixed.distance(actual) < 1e-8,
+                "angle={angle}: {fixed:?} -> {actual:?}"
+            );
         }
     }
 }
