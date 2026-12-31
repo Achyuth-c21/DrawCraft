@@ -774,6 +774,16 @@ impl ShapeCanvas {
             return true;
         }
         let allowed = |p: Pos2| screen.contains(p) && !occupied.iter().any(|rect| rect.contains(p));
+        // A panel can lie between two allowed samples; break the engine's
+        // interpolation before forwarding the new point, including release.
+        let erase_to = |engine: &mut Engine, pos: Pos2| {
+            if engine.erase_anchor().is_some_and(|start| {
+                super::canvas_view::crosses_panel(view.project(start), pos, occupied)
+            }) {
+                engine.pause_erase();
+            }
+            engine.erase_to(view.unproject(pos));
+        };
         ui.input(|input| {
             for event in &input.events {
                 match event {
@@ -784,7 +794,7 @@ impl ShapeCanvas {
                         ..
                     } if allowed(*pos) => self.engine.begin_erase(view.unproject(*pos)),
                     egui::Event::PointerMoved(pos) if allowed(*pos) => {
-                        self.engine.erase_to(view.unproject(*pos))
+                        erase_to(&mut self.engine, *pos)
                     }
                     egui::Event::PointerMoved(_) => self.engine.pause_erase(),
                     egui::Event::PointerButton {
@@ -794,7 +804,7 @@ impl ShapeCanvas {
                         ..
                     } => {
                         if allowed(*pos) {
-                            self.engine.erase_to(view.unproject(*pos));
+                            erase_to(&mut self.engine, *pos);
                         }
                         self.engine.finish_erase();
                     }
@@ -2409,7 +2419,10 @@ mod tests {
             canvas.engine.finish_shape();
         }
         let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(800., 600.));
-        let occupied = [Rect::from_min_max(Pos2::new(0., 0.), Pos2::new(100., 60.))];
+        let occupied = [
+            Rect::from_min_max(Pos2::new(0., 0.), Pos2::new(100., 60.)),
+            Rect::from_min_max(Pos2::new(395., 90.), Pos2::new(425., 150.)),
+        ];
         let click = |pos, pressed| egui::Event::PointerButton {
             pos,
             button: egui::PointerButton::Primary,
@@ -2458,6 +2471,15 @@ mod tests {
             frame(vec![egui::Event::PointerMoved(Pos2::new(410., 120.))], true),
             (1, 0)
         );
+        // A single fast motion across a floating panel must not erase the hidden object.
+        let start = Pos2::new(380., 120.);
+        let end = Pos2::new(440., 120.);
+        frame(
+            vec![egui::Event::PointerMoved(start), click(start, true)],
+            true,
+        );
+        assert_eq!(frame(vec![egui::Event::PointerMoved(end)], true), (1, 0));
+        assert_eq!(frame(vec![click(end, false)], true), (1, 0));
         // Switching away from the eraser cannot leave a live gesture.
         assert_eq!(
             frame(vec![click(Pos2::new(410., 120.), true)], false),

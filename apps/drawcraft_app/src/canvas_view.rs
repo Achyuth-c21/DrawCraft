@@ -2,6 +2,23 @@
 use drawcraft_scene::{Point, Rect as WorldRect};
 use eframe::egui::{self, Pos2, Rect, Vec2};
 
+/// Detect a sparse screen-space pointer segment that crosses a floating control.
+/// Endpoints alone miss fast movements; the bounds reject parallel misses and
+/// the two opposing rays limit the intersection to the actual finite segment.
+pub(super) fn crosses_panel(from: Pos2, to: Pos2, occupied: &[Rect]) -> bool {
+    if from == to || !from.is_finite() || !to.is_finite() {
+        return false;
+    }
+    let bounds = Rect::from_two_pos(from, to);
+    let direction = (to - from).normalized();
+    occupied.iter().any(|rect| {
+        rect.is_positive()
+            && rect.intersects(bounds)
+            && rect.intersects_ray(from, direction)
+            && rect.intersects_ray(to, -direction)
+    })
+}
+
 /// The world coordinate at the viewport's top-left and its logical screen scale.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Camera {

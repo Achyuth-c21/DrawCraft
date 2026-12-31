@@ -77,6 +77,12 @@ impl Engine {
         }
     }
 
+    /// Read the previous accepted erase point so the desktop can reject a
+    /// hidden sweep before the shared engine interpolates through a panel.
+    pub fn erase_anchor(&self) -> Option<Point> {
+        self.erase_anchor
+    }
+
     /// Avoid drawing a synthetic eraser path across floating controls.
     pub fn pause_erase(&mut self) {
         self.erase_anchor = None;

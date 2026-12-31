@@ -53,10 +53,10 @@ impl LaserTrail {
                     } if allowed(*pos) => {
                         self.pressed = true;
                         self.connected = false;
-                        self.sample(*pos, now);
+                        self.sample(*pos, now, occupied);
                     }
                     egui::Event::PointerMoved(pos) if self.pressed && allowed(*pos) => {
-                        self.sample(*pos, now)
+                        self.sample(*pos, now, occupied)
                     }
                     egui::Event::PointerMoved(_) => self.connected = false,
                     egui::Event::PointerButton {
@@ -66,7 +66,7 @@ impl LaserTrail {
                         ..
                     } => {
                         if self.pressed && allowed(*pos) {
-                            self.sample(*pos, now);
+                            self.sample(*pos, now, occupied);
                         }
                         self.pressed = false;
                         self.connected = false;
@@ -99,7 +99,17 @@ impl LaserTrail {
     }
 
     /// Sample changed pointer positions only; keep a small cap for exceptionally fast input.
-    fn sample(&mut self, pos: Pos2, time: f64) {
+    fn sample(&mut self, pos: Pos2, time: f64, occupied: &[Rect]) {
+        // Sparse mouse events can jump over a control without sampling inside it.
+        // Break the trail before the new point instead of painting hidden ink.
+        if self.connected
+            && self
+                .samples
+                .back()
+                .is_some_and(|sample| super::canvas_view::crosses_panel(sample.pos, pos, occupied))
+        {
+            self.connected = false;
+        }
         if self.connected && self.samples.back().is_some_and(|sample| sample.pos == pos) {
             return;
         }
@@ -171,7 +181,16 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| {
-                    laser.interact(ui, screen, &[], enabled);
+                    // The panel is outside the original trail but on the new fast sweep.
+                    laser.interact(
+                        ui,
+                        screen,
+                        &[Rect::from_min_max(
+                            Pos2::new(290., 90.),
+                            Pos2::new(350., 110.),
+                        )],
+                        enabled,
+                    );
                     laser.paint(ui, screen);
                 },
             );
@@ -193,5 +212,12 @@ mod tests {
         assert_eq!(frame(0.3, vec![click(b, false)], true), (2, true));
         assert_eq!(frame(0.4, vec![click(a, true)], true), (3, false));
         assert_eq!(frame(1.5, vec![click(a, false)], true), (0, false));
+        let start = Pos2::new(270., 100.);
+        let end = Pos2::new(370., 100.);
+        assert_eq!(frame(1.6, vec![click(start, true)], true), (1, false));
+        assert_eq!(
+            frame(1.7, vec![egui::Event::PointerMoved(end)], true),
+            (2, false)
+        );
     }
 }
