@@ -719,7 +719,7 @@ impl eframe::App for DrawCraft {
         self.shape_canvas
             .paint_text_editor(ui, screen, colors.text, history_rect);
         self.shape_canvas
-            .paint_table_editor(ui, screen, colors.text, history_rect);
+            .paint_table_editor(ui, screen, colors.text, history_rect, &occupied);
 
         // Disable control activation while a native document dialog owns the input.
         if self.export.open()

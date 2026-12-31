@@ -527,6 +527,7 @@ impl ShapeCanvas {
         screen: Rect,
         color: Color32,
         history_rect: Rect,
+        occupied: &[Rect],
     ) {
         let view = self.view(screen);
         // Match the engine's grab radius to the camera before routing any handle input.
@@ -553,6 +554,10 @@ impl ShapeCanvas {
                     .then(|| i.pointer.interact_pos())
                     .flatten()
             })
+            // Use the same occupied screen rectangles as other canvas gestures.
+            // Committing a cell on an outside click must not also grab a divider
+            // hidden by a toolbar or floating panel at that screen position.
+            .filter(|p| !occupied.iter().any(|r| r.contains(*p)))
             .map(|p| view.unproject(p))
             .filter(|p| self.engine.table_divider_at(*p).is_some());
         if let Some(save) = if divider_press.is_some() {
@@ -2116,7 +2121,7 @@ mod tests {
                         }
                     }
                     canvas.paint(ui, screen, Color32::BLACK);
-                    canvas.paint_table_editor(ui, screen, Color32::BLACK, Rect::NOTHING);
+                    canvas.paint_table_editor(ui, screen, Color32::BLACK, Rect::NOTHING, &[]);
                 },
             );
             output.textures_delta.clear();
@@ -2936,5 +2941,63 @@ mod stability_pointer_threshold_tests {
             assert!(canvas.engine.scene().shapes().is_empty(), "zoom {zoom}");
             assert!(!canvas.engine.can_undo());
         }
+    }
+}
+
+#[cfg(test)]
+mod stability_covered_divider_tests {
+    use super::*;
+
+    /// An occupied floating panel can cover a divider. Clicking that panel
+    /// while editing a cell must not initiate a hidden resize gesture.
+    #[test]
+    fn covered_divider_press_does_not_resize_table() {
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800., 600.));
+        let mut scene = drawcraft_scene::Scene::default();
+        let shape = scene
+            .add_table(
+                drawcraft_scene::table::Table::new(2, 2).unwrap(),
+                drawcraft_scene::Rect::new(100., 100., 340., 240.),
+            )
+            .unwrap();
+        let cell = scene
+            .table(shape.id)
+            .unwrap()
+            .cell_bounds(shape.bounds, 0, 0)
+            .unwrap();
+        let divider = Point::new(cell.x1, cell.center().y);
+        let mut canvas = ShapeCanvas::default();
+        canvas.open_document(scene.clone()).unwrap();
+        let view = canvas.view(screen);
+        canvas.table_editor = TableEditor::new(&canvas.engine, shape, cell.center(), view);
+        assert!(canvas.table_editor.is_some());
+        canvas.engine.begin_table_edit();
+        let pos = view.project(divider);
+        let covered = Rect::from_center_size(pos, Vec2::new(40., 40.));
+        assert!(covered.contains(pos));
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                focused: true,
+                events: vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ui| canvas.paint_table_editor(ui, screen, Color32::BLACK, Rect::NOTHING, &[covered]),
+        );
+        out.textures_delta.clear();
+        canvas.engine.update_selection_with_table(
+            Point::new(divider.x + 50., divider.y),
+            drawcraft_render::measure_text,
+        );
+        assert_eq!(canvas.engine.scene(), &scene);
     }
 }
