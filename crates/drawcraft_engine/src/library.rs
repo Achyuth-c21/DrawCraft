@@ -18,11 +18,8 @@ impl Engine {
         if let Some(bounds) = self.multi_selection_box() {
             return bounds.contains(point);
         }
-        self.selected.is_some_and(|id| {
-            self.scene
-                .shape_at(point)
-                .is_some_and(|shape| shape.id == id)
-        })
+        self.selected
+            .is_some_and(|id| self.shape_at(point).is_some_and(|shape| shape.id == id))
     }
 
     /// Insert editable copies as one history entry and select the new set.

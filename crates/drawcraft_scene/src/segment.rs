@@ -108,6 +108,11 @@ impl Segment {
 
     /// Hit-test a segment and optional arrowhead in the same coordinates as its points.
     pub fn contains_local(self, point: Point, kind: ShapeKind) -> bool {
+        self.contains_at_radius(point, kind, 5.)
+    }
+
+    /// Hit-test with the caller's world radius (screen-normalized for selection).
+    pub(crate) fn contains_at_radius(self, point: Point, kind: ShapeKind, radius: f64) -> bool {
         let near = |start: Point, end: Point| {
             let delta = end - start;
             let len2 = delta.hypot2();
@@ -115,7 +120,7 @@ impl Segment {
                 return false;
             }
             let t = ((point - start).dot(delta) / len2).clamp(0., 1.);
-            (start + delta * t).distance(point) <= 5.
+            (start + delta * t).distance(point) <= radius
         };
         near(self.start, self.end)
             || (kind == ShapeKind::Arrow

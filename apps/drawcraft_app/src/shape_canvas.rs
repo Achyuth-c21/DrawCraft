@@ -62,7 +62,7 @@ impl ShapeCanvas {
     /// Use the same world-space hit testing as selection to distinguish blank canvas.
     pub(super) fn empty_at(&self, screen: Rect, pos: Pos2) -> bool {
         let point = self.view(screen).unproject(pos);
-        self.engine.scene().shape_at(point).is_none()
+        self.engine.shape_at(point).is_none()
             && self
                 .engine
                 .multi_selection_box()
@@ -518,10 +518,10 @@ impl ShapeCanvas {
         if self.engine.table_divider_at(point).is_some() {
             return false;
         }
-        let Some(shape) =
-            self.engine.scene().shape_at(point).filter(|s| {
-                s.kind == ShapeKind::Table && self.engine.scene().group_of(s.id).is_none()
-            })
+        let Some(shape) = self
+            .engine
+            .shape_at(point)
+            .filter(|s| s.kind == ShapeKind::Table && self.engine.scene().group_of(s.id).is_none())
         else {
             return false;
         };
@@ -631,10 +631,10 @@ impl ShapeCanvas {
             return false;
         }
         let point = view.unproject(pos);
-        if let Some(shape) =
-            self.engine.scene().shape_at(point).filter(|s| {
-                s.kind == ShapeKind::Text && self.engine.scene().group_of(s.id).is_none()
-            })
+        if let Some(shape) = self
+            .engine
+            .shape_at(point)
+            .filter(|s| s.kind == ShapeKind::Text && self.engine.scene().group_of(s.id).is_none())
             && let Some(content) = self.engine.scene().text(shape.id)
         {
             self.text_editor = Some(

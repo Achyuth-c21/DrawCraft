@@ -172,6 +172,17 @@ impl Scene {
 
     /// Return the topmost shape containing a canvas point (last drawn wins).
     pub fn shape_at(&self, point: Point) -> Option<Shape> {
+        self.shape_at_with_metrics(point, transform::SelectionMetrics::default())
+    }
+
+    /// Desktop selection uses the same topmost hit logic with a fixed logical
+    /// screen distance for open strokes. Default callers retain 100% geometry.
+    pub fn shape_at_with_metrics(
+        &self,
+        point: Point,
+        metrics: transform::SelectionMetrics,
+    ) -> Option<Shape> {
+        let radius = metrics.world_size(5.);
         self.shapes
             .iter()
             .rev()
@@ -183,7 +194,7 @@ impl Scene {
                 if r.kind == ShapeKind::Pen {
                     self.pen_strokes
                         .get(&r.id)
-                        .is_some_and(|stroke| stroke.contains(**r, point))
+                        .is_some_and(|stroke| stroke.contains(**r, point, radius))
                 } else if r.kind.is_segment() && self.bends.contains_key(&r.id) {
                     let points = self.segment_points(**r);
                     points.windows(2).enumerate().any(|(i, pair)| {
@@ -196,8 +207,11 @@ impl Scene {
                             start: pair[0],
                             end: pair[1],
                         }
-                        .contains_local(point, kind)
+                        .contains_at_radius(point, kind, radius)
                     })
+                } else if r.kind.is_segment() {
+                    // Avoid allocating path vertices for an ordinary straight segment.
+                    Segment::from_shape(**r).contains_at_radius(point, r.kind, radius)
                 } else {
                     r.contains(point)
                 }

@@ -70,12 +70,12 @@ impl PenStroke {
     }
 
     /// A pen stroke is selected by its ink, not by whitespace inside its bounding rectangle.
-    pub(super) fn contains(&self, shape: Shape, point: Point) -> bool {
+    pub(super) fn contains(&self, shape: Shape, point: Point, radius: f64) -> bool {
         let mut points = self.canvas_points(shape);
         let Some(mut previous) = points.next() else {
             return false;
         };
-        if previous.distance(point) <= 5. {
+        if previous.distance(point) <= radius {
             return true;
         }
         for next in points {
@@ -83,7 +83,7 @@ impl PenStroke {
                 start: previous,
                 end: next,
             })
-            .contains_local(point, ShapeKind::Line)
+            .contains_at_radius(point, ShapeKind::Line, radius)
             {
                 return true;
             }

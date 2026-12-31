@@ -467,6 +467,12 @@ impl Engine {
         self.selection_metrics = transform::SelectionMetrics::for_zoom(zoom);
     }
 
+    /// Resolve the topmost body at the current selection zoom; headless defaults to 100%.
+    pub fn shape_at(&self, point: Point) -> Option<Shape> {
+        self.scene
+            .shape_at_with_metrics(point, self.selection_metrics)
+    }
+
     /// Select the topmost object under the pointer and begin a potential move.
     /// Pressing an empty area clears the selection without changing the scene.
     pub fn begin_selection(&mut self, point: Point) {
@@ -577,7 +583,6 @@ impl Engine {
         // A member hit selects the whole persistent group, before the table-divider path.
         // Reuse the collective gesture instead of introducing a separate movement model.
         if let Some(group) = self
-            .scene
             .shape_at(point)
             .and_then(|shape| self.scene.group_of(shape.id))
         {
@@ -602,7 +607,7 @@ impl Engine {
             return;
         }
         // Use the scene's shape-aware hit test; stacking order is still last drawn wins.
-        let hit = self.scene.shape_at(point);
+        let hit = self.shape_at(point);
         let selected = hit.map(|rectangle| rectangle.id);
         self.selected = selected;
         // A normal object hit uses the same move variant as a multi-selection;
@@ -854,7 +859,7 @@ impl Engine {
                 return Some((shape, divider));
             }
         }
-        if let Some(shape) = self.scene.shape_at(point) {
+        if let Some(shape) = self.shape_at(point) {
             if shape.kind != ShapeKind::Table || self.scene.group_of(shape.id).is_some() {
                 return None;
             }
@@ -1673,6 +1678,34 @@ mod stability_small_body_tests {
                 object.bounds + Point::new(50., 30.).to_vec2(),
                 "{kind:?}"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod stability_stroke_hit_tests {
+    use super::*;
+
+    /// The hit distance for unselected drawing paths is measured in screen
+    /// points, rather than expanding and shrinking with zoom.
+    #[test]
+    fn stroke_body_hit_is_screen_sized() {
+        for kind in [ShapeKind::Line, ShapeKind::Arrow, ShapeKind::Pen] {
+            for zoom in [0.1, 0.25, 1., 5.] {
+                let mut e = Engine::default();
+                e.begin_shape(kind, Point::new(100., 100.));
+                e.update_shape(Point::new(300., 100.));
+                let shape = e.finish_shape().unwrap();
+                e.set_selection_zoom(zoom);
+                e.clear_selection();
+                e.begin_selection(Point::new(200., 100. + 3. / zoom));
+                e.finish_selection_drag();
+                assert_eq!(e.selected(), Some(shape.id), "{kind:?} zoom={zoom}");
+                e.clear_selection();
+                e.begin_selection(Point::new(200., 100. + 20. / zoom));
+                e.finish_selection_drag();
+                assert_eq!(e.selected(), None, "far hit {kind:?} zoom={zoom}");
+            }
         }
     }
 }
