@@ -231,7 +231,12 @@ impl Engine {
             shape.bounds.origin(),
             (wrap.map_or(w, |width| width.max(w)), h),
         );
-        self.scene.set_shape_bounds(id, bounds);
+        // Changing dimensions moves the rotation center. Match the existing
+        // table reflow policy by translating the new center so the visible
+        // rotated top-left stays fixed, rather than shifting the paragraph.
+        let center = transform::rotate_point(bounds.center(), shape.bounds.center(), shape.angle);
+        self.scene
+            .set_shape_bounds(id, bounds + (center - bounds.center()));
         self.history.record(before, &self.scene);
         self.revision = self.revision.wrapping_add(1);
         true
@@ -1519,5 +1524,39 @@ mod property_tests {
         engine.redo();
         assert_eq!(engine.scene().table(shape.id).unwrap().columns(), 3);
         engine.scene().validate().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod stability_rotated_text_tests {
+    use super::*;
+
+    /// Formatting a rotated paragraph must not move its displayed top-left anchor.
+    #[test]
+    fn rotated_text_format_preserves_world_anchor() {
+        let mut e = Engine::default();
+        let text = e
+            .add_text("Text".into(), Rect::new(100., 100., 200., 140.))
+            .unwrap();
+        e.scene
+            .set_shape_angle(text.id, std::f64::consts::FRAC_PI_2);
+        let original = e.scene.shapes()[0];
+        let anchor = |shape: Shape| {
+            transform::rotate_point(shape.bounds.origin(), shape.bounds.center(), shape.angle)
+        };
+        let before = anchor(original);
+        let style = drawcraft_scene::ObjectStyle {
+            text: drawcraft_scene::style::TextFormat {
+                size: 40.,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let measure = |_: &str, _: Option<f64>, _: drawcraft_scene::style::TextFormat| (200., 80.);
+        assert!(e.set_text_format(text.id, style, measure));
+        let after = anchor(e.scene.shapes()[0]);
+        assert!(before.distance(after) < 1e-8, "{before:?} -> {after:?}");
+        assert!(e.undo());
+        assert_eq!(e.scene.shapes()[0], original);
     }
 }

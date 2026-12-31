@@ -125,8 +125,10 @@ impl TextLayout {
                 format,
                 &prepared.equations,
             );
-            layout.break_all_lines(math_wrap_width(width, &prepared.equations));
+            // Parley applies alignment during line breaking, not retroactively.
+            // Set the requested alignment first so the actual positioned runs move.
             apply_alignment(&mut layout, format);
+            layout.break_all_lines(math_wrap_width(width, &prepared.equations));
             self.reflow = Some(CachedReflow {
                 text: text.to_owned(),
                 layout,
@@ -140,10 +142,11 @@ impl TextLayout {
             .as_mut()
             .expect("paragraph was just initialized");
         if cached.width != width {
+            // Reflow must retain the same alignment policy before line breaking.
+            apply_alignment(&mut cached.layout, format);
             cached
                 .layout
                 .break_all_lines(math_wrap_width(width, &cached.equations));
-            apply_alignment(&mut cached.layout, format);
             cached.width = width;
         }
         cached
@@ -714,5 +717,53 @@ Text";
             required >= mw - 0.1,
             "an oversized equation must retain its width"
         );
+    }
+}
+
+#[cfg(test)]
+mod stability_alignment_tests {
+    use super::*;
+    #[test]
+    fn paragraph_alignment_changes_the_short_line_position() {
+        // Compare actual positioned line geometry for both a constrained
+        // paragraph and an unwrapped multiline paragraph, including reflow.
+        let source = "abcdefghijklmnop\na";
+        for wrap in [None, Some(240.)] {
+            let mut layout = TextLayout::new();
+            let positions: Vec<_> = [TextAlign::Left, TextAlign::Center, TextAlign::Right]
+                .into_iter()
+                .map(|align| {
+                    let format = TextFormat {
+                        align,
+                        ..Default::default()
+                    };
+                    layout
+                        .reflow_format(source, wrap, format)
+                        .layout
+                        .lines()
+                        .last()
+                        .unwrap()
+                        .metrics()
+                        .offset
+                })
+                .collect();
+            assert!(
+                positions[0] < positions[1] && positions[1] < positions[2],
+                "{positions:?} wrap={wrap:?}"
+            );
+            let format = TextFormat {
+                align: TextAlign::Right,
+                ..Default::default()
+            };
+            let wider = layout
+                .reflow_format(source, Some(350.), format)
+                .layout
+                .lines()
+                .last()
+                .unwrap()
+                .metrics()
+                .offset;
+            assert!(wider > positions[2]);
+        }
     }
 }
