@@ -19,6 +19,10 @@ pub(super) struct ShapePicker {
     pub(super) chosen: Icon,
     // Track hover continuity while moving from the toolbar into the popup.
     open: bool,
+    // Keyboard navigation keeps the popup open independently of pointer hover.
+    keyboard_open: bool,
+    // Geometry computed once before canvas input; show paints only this menu.
+    menu: Option<Rect>,
 }
 
 impl Default for ShapePicker {
@@ -28,6 +32,8 @@ impl Default for ShapePicker {
             chosen: Icon::Rectangle,
             // Do not display the menu until the pointer hovers over its button.
             open: false,
+            keyboard_open: false,
+            menu: None,
         }
     }
 }
@@ -52,6 +58,13 @@ pub(super) fn shape_name(icon: Icon) -> &'static str {
 }
 
 impl ShapePicker {
+    /// Dismiss the popup and release its occupied region together.
+    pub(super) fn close(&mut self) {
+        self.open = false;
+        self.keyboard_open = false;
+        self.menu = None;
+    }
+
     /// Compute the visible popup area before canvas events are handled.
     pub(super) fn occupied_rect(
         &mut self,
@@ -73,30 +86,55 @@ impl ShapePicker {
                 2. * PAD + row_count * ROW_HEIGHT + (row_count - 1.).max(0.) * GAP,
             ),
         );
-        // The bridge prevents the menu disappearing when the mouse moves from the slot through its padding.
+        // The diagonal route to a wider menu also needs a bridge. Include it
+        // in canvas hit exclusion without changing the visible menu geometry.
         let bridge = Rect::from_min_max(
-            Pos2::new(anchor.left(), anchor.bottom()),
-            Pos2::new(anchor.right(), menu.top()),
+            Pos2::new(anchor.left().min(menu.left()), anchor.bottom()),
+            Pos2::new(anchor.right().max(menu.right()), menu.top()),
         );
+        let slot = ui.scope_id().with("shape-slot");
+        if ui.memory(|m| m.has_focus(slot))
+            && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown))
+        {
+            // Keep the existing hover design: Down from the focused slot opens
+            // the alternatives and focuses the first row without a new button.
+            self.keyboard_open = true;
+            if let Some((icon, _)) = alternative_shapes(self.chosen).next() {
+                ui.memory_mut(|m| m.request_focus(ui.scope_id().with(("shape-picker", icon))));
+            }
+        }
+        if self.keyboard_open
+            && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            self.close();
+            ui.memory_mut(|m| m.request_focus(slot));
+            return None;
+        }
+        if self.keyboard_open
+            && ui.input(|i| {
+                i.pointer.any_pressed()
+                    && i.pointer.interact_pos().is_some_and(|p| {
+                        !anchor.contains(p) && !menu.contains(p) && !bridge.contains(p)
+                    })
+            })
+        {
+            self.close();
+        }
         let hover = ui.input(|i| i.pointer.hover_pos());
-        self.open = hover.is_some_and(|point| {
-            anchor.contains(point)
-                || (self.open && (menu.contains(point) || bridge.contains(point)))
-        });
-        // Only a visible popup is an occupied canvas area; a closed menu blocks nothing.
-        self.open.then_some(menu)
+        self.open = self.keyboard_open
+            || hover.is_some_and(|point| {
+                anchor.contains(point)
+                    || (self.open && (menu.contains(point) || bridge.contains(point)))
+            });
+        self.menu = self.open.then_some(menu);
+        // Cache the actual menu for painting; occupy the bridge only while open.
+        self.menu.map(|menu| menu.union(bridge))
     }
 
     /// Show the popup on hover, keep it open across the narrow gap to the popup, and close on selection.
-    pub(super) fn show(
-        &mut self,
-        ui: &mut egui::Ui,
-        anchor: Rect,
-        toolbar: Rect,
-        colors: Palette,
-    ) -> Option<Icon> {
-        // Reuse the same geometry as the canvas hit test; no invisible objects are drawn.
-        let menu = self.occupied_rect(ui, anchor, toolbar)?;
+    pub(super) fn show(&mut self, ui: &mut egui::Ui, colors: Palette) -> Option<Icon> {
+        // Paint the exact menu already calculated for this frame's input exclusion.
+        let menu = self.menu?;
         let width = menu.width();
         let alternatives = alternative_shapes(self.chosen);
         // Use the existing palette and floating-panel style; no toolbar position or size changes.
@@ -150,7 +188,11 @@ impl ShapePicker {
             if response.clicked() {
                 // Choosing a shape switches tools; only a subsequent canvas drag creates an object.
                 self.chosen = icon;
-                self.open = false;
+                // Preserve keyboard focus on the stable shared slot after choosing.
+                if self.keyboard_open {
+                    ui.memory_mut(|m| m.request_focus(ui.scope_id().with("shape-slot")));
+                }
+                self.close();
                 return Some(icon);
             }
         }
@@ -183,5 +225,90 @@ mod tests {
                 assert_eq!(alternatives.contains(&other), other != chosen);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod stability_popup_navigation_tests {
+    use super::*;
+    #[test]
+    fn diagonal_bridge_remains_open_and_blocks_canvas() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800., 600.));
+        let toolbar = Rect::from_min_size(Pos2::new(100., 20.), Vec2::new(500., 60.));
+        let anchor = Rect::from_min_size(Pos2::new(200., 26.), Vec2::new(48., 48.));
+        let mut picker = ShapePicker::default();
+        let bridge = Pos2::new(280., toolbar.bottom() + 2.);
+        for point in [anchor.center(), bridge] {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    focused: true,
+                    events: vec![egui::Event::PointerMoved(point)],
+                    ..Default::default()
+                },
+                |ui| {
+                    let occupied = picker.occupied_rect(ui, anchor, toolbar);
+                    assert!(occupied.is_some());
+                    if point == bridge {
+                        assert!(occupied.unwrap().contains(bridge));
+                    }
+                },
+            );
+            out.textures_delta.clear();
+        }
+    }
+}
+
+#[cfg(test)]
+mod stability_keyboard_popup_tests {
+    use super::*;
+    #[test]
+    fn focused_slot_opens_and_closes_popup_without_hover() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800., 600.));
+        let toolbar = Rect::from_min_size(Pos2::new(100., 20.), Vec2::new(500., 60.));
+        let anchor = Rect::from_min_size(Pos2::new(200., 26.), Vec2::new(48., 48.));
+        let mut picker = ShapePicker::default();
+        let colors = Palette::new(false);
+        let key = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut frame = |events, request| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    focused: true,
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    if request {
+                        ui.memory_mut(|m| m.request_focus(ui.scope_id().with("shape-slot")));
+                    }
+                    picker.occupied_rect(ui, anchor, toolbar);
+                    // Register the stable slot as the actual toolbar does.
+                    super::super::button(
+                        ui,
+                        anchor,
+                        picker.chosen,
+                        "",
+                        shape_name(picker.chosen),
+                        (false, true),
+                        colors,
+                    );
+                    picker.show(ui, colors);
+                },
+            );
+            output.textures_delta.clear();
+            picker.open
+        };
+        assert!(frame(vec![key(egui::Key::ArrowDown)], true));
+        assert!(frame(vec![], false));
+        assert!(!frame(vec![key(egui::Key::Escape)], false));
     }
 }

@@ -409,6 +409,19 @@ fn toolbar_layout(screen: Rect) -> [Rect; 3] {
     [title, tools, utility]
 }
 
+/// Bottom controls occupy exactly their visible rectangles; leave the gap as canvas.
+fn bottom_panel_rects(screen: Rect) -> [Rect; 2] {
+    let zoom = Rect::from_min_size(
+        Pos2::new(screen.left() + MARGIN, screen.bottom() - MARGIN - 60.),
+        Vec2::new(194., 60.),
+    );
+    let history = Rect::from_min_size(
+        Pos2::new(zoom.right() + 12., zoom.top()),
+        Vec2::new(129., 60.),
+    );
+    [zoom, history]
+}
+
 /// Position a drawing tool without changing its height or the gaps between controls.
 fn tool_button_rect(panel: Rect, index: usize, button_width: f32, scale: f32) -> Rect {
     let dividers = [1, 9].into_iter().filter(|&i| i <= index).count();
@@ -562,16 +575,9 @@ impl eframe::App for DrawCraft {
         let [title_rect, tools_rect, utility_rect] = toolbar_layout(screen);
         let scale = title_rect.height() / 60.0;
 
-        // The existing panels remain unchanged and are excluded from gesture starts.
-        let bottom_controls = Rect::from_min_size(
-            Pos2::new(screen.left() + MARGIN, screen.bottom() - MARGIN - 60.),
-            Vec2::new(194. + 12. + 129., 60.),
-        );
-        // Use the exact history panel for editor input protection and painting.
-        let history_rect = Rect::from_min_max(
-            Pos2::new(bottom_controls.right() - 129., bottom_controls.top()),
-            bottom_controls.max,
-        );
+        // Preserve the two actual painted panels, not one union that makes the
+        // transparent 12-point canvas gap unclickable.
+        let [zoom_rect, history_rect] = bottom_panel_rects(screen);
         // Replace the inline panel array with one shared list so drawing and selection
         // both exclude the exact same control areas from gesture starts.
         // A visible hover popup must also block canvas presses, so choosing a shape never
@@ -579,7 +585,20 @@ impl eframe::App for DrawCraft {
         let button_width = toolbar_button_width(screen.width());
         // The shape slot is the fourth toolbar button, so use its exact existing hit area.
         let anchor = tool_button_rect(tools_rect, 3, button_width, scale);
-        let popup = self.shape_picker.occupied_rect(ui, anchor, tools_rect);
+        let popup = if self.files.busy()
+            || self.image_import.busy()
+            || self.export.open()
+            || self.library.naming()
+            || self.file_menu_open
+            || self.confirm_file_action.is_some()
+            || self.file_notice.is_some()
+        {
+            // Modal surfaces own input; stale hover/keyboard popup state cannot consume their keys.
+            self.shape_picker.close();
+            None
+        } else {
+            self.shape_picker.occupied_rect(ui, anchor, tools_rect)
+        };
         // The properties panel follows the selected object and shares its input exclusion rectangle.
         let props = self.shape_canvas.selected_properties(screen);
         let props_rect = props.map(|p| properties::bounds(title_rect, screen, p));
@@ -600,7 +619,8 @@ impl eframe::App for DrawCraft {
                 title_rect,
                 tools_rect,
                 utility_rect,
-                bottom_controls,
+                zoom_rect,
+                history_rect,
                 props_rect.unwrap_or(Rect::NOTHING),
                 group_rect.unwrap_or(Rect::NOTHING),
                 library_rect.unwrap_or(Rect::NOTHING),
@@ -612,7 +632,8 @@ impl eframe::App for DrawCraft {
             title_rect,
             tools_rect,
             utility_rect,
-            bottom_controls,
+            zoom_rect,
+            history_rect,
             // When the popup is closed, an empty rectangle blocks no canvas input.
             popup.unwrap_or(Rect::NOTHING),
             props_rect.unwrap_or(Rect::NOTHING),
@@ -786,7 +807,7 @@ impl eframe::App for DrawCraft {
         }
         self.paint_tools_panel(ui, tools_rect, colors, button_width, scale);
         self.paint_utility_panel(ui, utility_rect, colors, button_width, scale);
-        self.paint_bottom_panels(ui, screen, colors, history_rect);
+        self.paint_bottom_panels(ui, screen, colors, zoom_rect, history_rect);
         // Paint the approved Library on top of the canvas and dispatch insertion through the engine.
         if !self.export.open()
             && let Some(fragment) = self.library.paint(ui, screen, utility_rect, colors)
@@ -1013,14 +1034,11 @@ impl DrawCraft {
                 colors.border,
             );
         }
-        // Record the actual shape button location for placing the popup after the toolbar.
-        let mut shape_anchor = None;
         for (i, (icon, name, key)) in TOOLS.iter().enumerate() {
             let rect = tool_button_rect(tools_rect, i, button_width, scale);
             // The Rectangle slot now represents the current shape; other buttons are unchanged.
             if *icon == Icon::Rectangle {
                 let shape = self.shape_picker.chosen;
-                shape_anchor = Some(rect);
                 // Preserve the original rectangle shortcut hint; popup rows show names only.
                 if button(
                     ui,
@@ -1054,9 +1072,7 @@ impl DrawCraft {
             }
         }
         // Append the popup beneath the original slot, without allocating any new toolbar space.
-        if let Some(anchor) = shape_anchor
-            && let Some(shape) = self.shape_picker.show(ui, anchor, tools_rect, colors)
-        {
+        if let Some(shape) = self.shape_picker.show(ui, colors) {
             // Selecting a popup row activates that shape without creating an object yet.
             self.active = shape;
         }
@@ -1122,15 +1138,11 @@ impl DrawCraft {
         ui: &mut egui::Ui,
         screen: Rect,
         colors: Palette,
+        zoom_rect: Rect,
         history_rect: Rect,
     ) {
         let p = ui.painter().clone();
-        // Bottom-left panels stay aligned with the outer canvas margin.
-        let bottom = screen.bottom() - MARGIN - 60.;
-        let zoom_rect = Rect::from_min_size(
-            Pos2::new(screen.left() + MARGIN, bottom),
-            Vec2::new(194., 60.),
-        );
+        // Reuse the two rectangles already used for canvas input.
         panel(&p, zoom_rect, colors, 1.0);
         let minus = Rect::from_min_size(
             zoom_rect.min + Vec2::splat(PAD),
@@ -1521,5 +1533,24 @@ mod stability_toolbar_focus_tests {
         let output = frame(Icon::Triangle, "Triangle", false);
         assert!(ctx.memory(|m| m.has_focus(slot.get().unwrap())));
         assert!(output.shapes.iter().any(|s| matches!(&s.shape,egui::Shape::Rect(r) if r.rect==rect && r.stroke.width>0. && r.stroke.color==colors.active_border)));
+    }
+}
+
+#[cfg(test)]
+mod stability_bottom_gap_tests {
+    use super::*;
+
+    /// The transparent space between separate panels remains ordinary canvas.
+    #[test]
+    fn bottom_control_gap_is_not_occupied() {
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800., 600.));
+        let panels = bottom_panel_rects(screen);
+        let point = Pos2::new(
+            (panels[0].right() + panels[1].left()) / 2.,
+            panels[0].center().y,
+        );
+        assert_eq!(panels[1].left() - panels[0].right(), 12.);
+        assert!(!panels.iter().any(|r| r.contains(point)));
+        assert!(panels[0].union(panels[1]).contains(point));
     }
 }
