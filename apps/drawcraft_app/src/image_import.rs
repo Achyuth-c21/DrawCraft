@@ -39,7 +39,16 @@ impl ImageImport {
     }
 
     /// Poll without blocking the canvas; cancellation leaves the scene unchanged.
-    pub(super) fn poll(&mut self) -> Option<Result<Option<ImportedImage>, String>> {
+    pub(super) fn poll(
+        &mut self,
+        screen: egui::Rect,
+    ) -> Option<Result<Option<ImportedImage>, String>> {
+        // Placement needs a positive viewport. The old consumer opened the
+        // queue even while minimized, then rejected the resulting zero-size
+        // geometry and lost the decoded image. Leave it queued until drawable.
+        if !screen.is_finite() || !screen.is_positive() {
+            return None;
+        }
         let result = match self.pending.as_ref()?.try_recv() {
             Ok(result) => result,
             Err(TryRecvError::Empty) => return None,
@@ -99,5 +108,31 @@ mod tests {
             logical_height: 20.,
         };
         assert_eq!(placement(&small, screen).width(), 40.);
+    }
+}
+
+#[cfg(test)]
+mod stability_import_tests {
+    use super::*;
+
+    /// A decoded result must remain pending until a drawable window is available.
+    #[test]
+    fn minimized_viewport_does_not_consume_import() {
+        let (send, receive) = mpsc::channel();
+        send.send(Ok(Some(ImportedImage {
+            asset: drawcraft_scene::ImageAsset::from_rgba(1, 1, vec![255; 4]).unwrap(),
+            logical_width: 20.,
+            logical_height: 10.,
+        })))
+        .unwrap();
+        let mut import = ImageImport {
+            pending: Some(receive),
+        };
+        let empty = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::ZERO);
+        assert!(import.poll(empty).is_none());
+        assert!(import.busy());
+        let visible = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800., 600.));
+        assert!(matches!(import.poll(visible), Some(Ok(Some(_)))));
+        assert!(!import.busy());
     }
 }

@@ -525,7 +525,7 @@ impl eframe::App for DrawCraft {
         }
         // Consume the decoded asset once and place it centered in the unchanged canvas.
         if !self.files.busy()
-            && let Some(result) = self.image_import.poll()
+            && let Some(result) = self.image_import.poll(screen)
         {
             match result {
                 Ok(Some(image)) => {
