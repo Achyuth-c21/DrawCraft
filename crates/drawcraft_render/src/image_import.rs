@@ -39,7 +39,7 @@ pub fn load_image(path: &Path) -> Result<ImportedImage, String> {
     decode_image(&bytes, path.extension().and_then(|ext| ext.to_str()))
 }
 
-/// Detect raster formats from their actual bytes; SVG is dispatched through its extension.
+/// Detect actual raster bytes first, then known raster suffixes or the SVG parser.
 pub fn decode_image(bytes: &[u8], extension: Option<&str>) -> Result<ImportedImage, String> {
     if bytes.is_empty() || bytes.len() as u64 > MAX_FILE_BYTES {
         return Err("Empty image or file exceeds the import limit".into());
@@ -47,10 +47,14 @@ pub fn decode_image(bytes: &[u8], extension: Option<&str>) -> Result<ImportedIma
     if extension.is_some_and(|ext| ext.eq_ignore_ascii_case("svg")) {
         return decode_svg(bytes);
     }
-    let format = image::guess_format(bytes)
+    let Some(format) = image::guess_format(bytes)
         .ok()
         .or_else(|| extension.and_then(image::ImageFormat::from_extension))
-        .ok_or_else(|| "Unsupported image format".to_string())?;
+    else {
+        // SVG has no fixed raster magic bytes. Let the existing bounded parser
+        // validate it even without a suffix; malformed or unsupported data still fails.
+        return decode_svg(bytes);
+    };
     let mut reader = image::ImageReader::with_format(Cursor::new(bytes), format);
     // Reject oversized decoded dimensions/allocations before allocating a raster image.
     let mut limits = image::Limits::default();
@@ -82,26 +86,35 @@ fn decode_svg(bytes: &[u8]) -> Result<ImportedImage, String> {
     options.fontdb_mut().load_system_fonts();
     let tree = resvg::usvg::Tree::from_data(bytes, &options)
         .map_err(|e| format!("Could not parse SVG: {e}"))?;
-    let width = tree.size().width();
-    let height = tree.size().height();
-    // Rasterize SVG at two times its natural size where possible, bounded by memory limits.
-    let scale = 2_f32
-        .min(MAX_DIMENSION as f32 / width.max(height))
-        .min((MAX_PIXELS as f32 / (width * height)).sqrt());
-    let w = (width * scale).floor().max(1.) as u32;
-    let h = (height * scale).floor().max(1.) as u32;
+    // SVG accepts very large finite f32 dimensions. Widen before multiplying;
+    // f32 area overflow previously reduced otherwise valid vector art to 1×1.
+    let width = f64::from(tree.size().width());
+    let height = f64::from(tree.size().height());
+    let scale = 2_f64
+        .min(f64::from(MAX_DIMENSION) / width.max(height))
+        .min((MAX_PIXELS as f64 / (width * height)).sqrt());
+    let scaled = (width * scale, height * scale);
+    if scaled.0 < 1. || scaled.1 < 1. {
+        // No uniform scale fits at least one pixel on both axes within the
+        // allocation budget. Reject rather than stretching the narrow axis.
+        return Err("SVG aspect ratio cannot fit the raster import limits".into());
+    }
+    let w = scaled.0.floor() as u32;
+    let h = scaled.1.floor() as u32;
+    // Rounding the dimensions must not introduce different x/y scales.
+    let scale = (f64::from(w) / width).min(f64::from(h) / height) as f32;
     let mut pixmap = Pixmap::new(w, h).ok_or_else(|| "SVG dimensions are too large".to_string())?;
     resvg::render(
         &tree,
-        Transform::from_scale(w as f32 / width, h as f32 / height),
+        Transform::from_scale(scale, scale),
         &mut pixmap.as_mut(),
     );
     let asset = ImageAsset::from_premultiplied(w, h, pixmap.take())
         .ok_or_else(|| "Invalid SVG raster pixels".to_string())?;
     Ok(ImportedImage {
         asset,
-        logical_width: f64::from(width),
-        logical_height: f64::from(height),
+        logical_width: width,
+        logical_height: height,
     })
 }
 
@@ -216,6 +229,38 @@ mod tests {
         .unwrap();
         assert!(rotated.pixel(60, 45).unwrap().red() > 200);
         assert_eq!(scene.image(shape.id).unwrap().width(), 120);
+    }
+
+    /// The allocation limit must not overflow for a huge vector canvas.
+    #[test]
+    fn huge_svg_keeps_bounded_aspect() {
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="100000000000000000000" height="10000000000000000000"/>"#;
+        let imported = decode_image(svg, Some("svg")).unwrap();
+        assert!(
+            imported.asset.width() > 1000,
+            "finite vector extent must not collapse to one pixel"
+        );
+        assert!(
+            (f64::from(imported.asset.width()) / f64::from(imported.asset.height()) - 10.).abs()
+                < 0.03
+        );
+        assert!(
+            u64::from(imported.asset.width()) * u64::from(imported.asset.height()) <= MAX_PIXELS
+        );
+    }
+
+    /// An extreme aspect ratio cannot be represented at the raster size limit.
+    #[test]
+    fn unrepresentable_svg_is_rejected_instead_of_stretched() {
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16384" height="1"/>"#;
+        assert!(decode_image(svg, Some("svg")).is_err());
+    }
+
+    /// SVG content remains importable without relying on a filename suffix.
+    #[test]
+    fn extensionless_svg_imports() {
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="60" height="40"><rect width="60" height="40" fill="red"/></svg>"#;
+        assert!(decode_image(svg, None).is_ok());
     }
 
     /// Invalid or impossible image input does not create a scene object.
