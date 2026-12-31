@@ -536,12 +536,11 @@ impl ShapeCanvas {
         self.table_editor.is_some()
     }
 
-    /// Finish or draw the single-cell input overlay.
-    pub(super) fn paint_table_editor(
+    /// Resolve cell commit/cancel before painting the scene's hidden-cell texture.
+    pub(super) fn prepare_table_editor(
         &mut self,
-        ui: &mut egui::Ui,
+        ui: &egui::Ui,
         screen: Rect,
-        color: Color32,
         protected_controls: &[Rect],
         occupied: &[Rect],
     ) {
@@ -554,7 +553,6 @@ impl ShapeCanvas {
         // Draw the disabled editor but do not route a modal's pointer/keyboard
         // events through the native cell transaction.
         if !ui.is_enabled() {
-            editor.paint(&mut self.engine, ui, color, view);
             return;
         }
         // History is disabled during editing; the title/menu may lead to a
@@ -565,7 +563,6 @@ impl ShapeCanvas {
                     .interact_pos()
                     .is_some_and(|p| protected_controls.iter().any(|r| r.contains(p)))
         }) {
-            editor.paint(&mut self.engine, ui, color, view);
             return;
         }
         // The widened divider target must also win over the text editor when it overlaps the cell interior.
@@ -595,7 +592,13 @@ impl ShapeCanvas {
                 self.engine.begin_selection(point);
             }
             ui.ctx().request_repaint();
-        } else {
+        }
+    }
+
+    /// Draw only a still-active cell editor after the document ink.
+    pub(super) fn paint_table_editor(&mut self, ui: &mut egui::Ui, screen: Rect, color: Color32) {
+        let view = self.view(screen);
+        if let Some(editor) = &mut self.table_editor {
             editor.paint(&mut self.engine, ui, color, view);
         }
     }
@@ -655,12 +658,11 @@ impl ShapeCanvas {
         true
     }
 
-    /// Paint or finish the text editor. Outside clicks never create a second drawing beneath it.
-    pub(super) fn paint_text_editor(
+    /// Resolve text commit/cancel before painting the hidden-text scene layer.
+    pub(super) fn prepare_text_editor(
         &mut self,
-        ui: &mut egui::Ui,
+        ui: &egui::Ui,
         screen: Rect,
-        color: Color32,
         protected_controls: &[Rect],
     ) {
         let view = self.view(screen);
@@ -671,7 +673,6 @@ impl ShapeCanvas {
         };
         // A modal owns input; do not let its outside click commit the draft.
         if !ui.is_enabled() {
-            editor.paint(ui, view, color);
             return;
         }
         // Keep the edit alive for history and title/menu presses. Neither is
@@ -683,11 +684,10 @@ impl ShapeCanvas {
                     .interact_pos()
                     .is_some_and(|p| protected_controls.iter().any(|r| r.contains(p)))
         }) {
-            editor.paint(ui, view, color);
             return;
         }
         match editor.action(ui, view) {
-            EditAction::Continue => editor.paint(ui, view, color),
+            EditAction::Continue => {}
             action => {
                 if let Some(editor) = self.text_editor.take()
                     && matches!(
@@ -706,9 +706,17 @@ impl ShapeCanvas {
                         self.engine.begin_selection(point);
                     }
                 }
-                // Invalidate the hidden-text cache and show the saved result on the next frame.
+                // The following scene paint sees the new editor/scene state in this frame.
                 ui.ctx().request_repaint();
             }
+        }
+    }
+
+    /// Draw only a still-active standalone editor after the document ink.
+    pub(super) fn paint_text_editor(&mut self, ui: &mut egui::Ui, screen: Rect, color: Color32) {
+        let view = self.view(screen);
+        if let Some(editor) = &mut self.text_editor {
+            editor.paint(ui, view, color);
         }
     }
 
@@ -2166,7 +2174,8 @@ mod tests {
                         }
                     }
                     canvas.paint(ui, screen, Color32::BLACK);
-                    canvas.paint_table_editor(ui, screen, Color32::BLACK, &[], &[]);
+                    canvas.prepare_table_editor(ui, screen, &[], &[]);
+                    canvas.paint_table_editor(ui, screen, Color32::BLACK);
                 },
             );
             output.textures_delta.clear();
@@ -2468,7 +2477,8 @@ mod tests {
                         canvas.interact_selection(ui, screen, &[], !text_enabled);
                     }
                     canvas.paint(ui, screen, Color32::BLACK);
-                    canvas.paint_text_editor(ui, screen, Color32::BLACK, &[]);
+                    canvas.prepare_text_editor(ui, screen, &[]);
+                    canvas.paint_text_editor(ui, screen, Color32::BLACK);
                 },
             );
             // A headless test has no GPU surface; explicitly discard texture updates.
@@ -2750,7 +2760,8 @@ mod stability_history_tests {
                     ..Default::default()
                 },
                 |ui| {
-                    canvas.paint_text_editor(ui, screen, Color32::BLACK, &[history]);
+                    canvas.prepare_text_editor(ui, screen, &[history]);
+                    canvas.paint_text_editor(ui, screen, Color32::BLACK);
                 },
             );
             output.textures_delta.clear();
@@ -3036,7 +3047,10 @@ mod stability_covered_divider_tests {
                 ],
                 ..Default::default()
             },
-            |ui| canvas.paint_table_editor(ui, screen, Color32::BLACK, &[], &[covered]),
+            |ui| {
+                canvas.prepare_table_editor(ui, screen, &[], &[covered]);
+                canvas.paint_table_editor(ui, screen, Color32::BLACK);
+            },
         );
         out.textures_delta.clear();
         canvas.engine.update_selection_with_table(
@@ -3227,5 +3241,120 @@ mod stability_midpoint_jitter_tests {
                 Point::new(300., 100.)
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod stability_editor_close_frame_tests {
+    use super::*;
+
+    /// Canceling an existing text editor must reveal saved text in the same
+    /// rendered frame, not retain the old hidden-text cache until the next one.
+    #[test]
+    fn text_cancel_frame_reveals_saved_text() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800., 600.));
+        let mut scene = drawcraft_scene::Scene::default();
+        let shape = scene
+            .add_text(
+                "saved text".into(),
+                drawcraft_scene::Rect::new(100., 100., 250., 140.),
+            )
+            .unwrap();
+        let mut canvas = ShapeCanvas::default();
+        canvas.open_document(scene.clone()).unwrap();
+        canvas.text_editor = Some(TextEditor::existing(shape, "changed draft", false));
+        let frame = |canvas: &mut ShapeCanvas, events| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    focused: true,
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    canvas.prepare_text_editor(ui, screen, &[]);
+                    canvas.paint(ui, screen, Color32::BLACK);
+                    canvas.paint_text_editor(ui, screen, Color32::BLACK);
+                },
+            );
+            out.textures_delta.clear();
+        };
+        frame(&mut canvas, vec![]);
+        assert_eq!(canvas.key.unwrap().hidden_text, Some(shape.id));
+        frame(
+            &mut canvas,
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(canvas.text_editor.is_none());
+        assert_eq!(canvas.engine.scene(), &scene);
+        assert_eq!(canvas.key.unwrap().hidden_text, None);
+    }
+}
+
+#[cfg(test)]
+mod stability_cell_close_frame_tests {
+    use super::*;
+
+    /// The same frame-order guarantee applies to an active table cell.
+    #[test]
+    fn cell_cancel_frame_reveals_saved_cell() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800., 600.));
+        let mut scene = drawcraft_scene::Scene::default();
+        let shape = scene
+            .add_table(
+                drawcraft_scene::table::Table::new(2, 2).unwrap(),
+                drawcraft_scene::Rect::new(100., 100., 340., 240.),
+            )
+            .unwrap();
+        scene.set_cell(shape.id, 0, 0, "saved cell".into());
+        let point = scene
+            .table(shape.id)
+            .unwrap()
+            .cell_bounds(shape.bounds, 0, 0)
+            .unwrap()
+            .center();
+        let mut canvas = ShapeCanvas::default();
+        canvas.open_document(scene.clone()).unwrap();
+        canvas.table_editor = TableEditor::new(&canvas.engine, shape, point, canvas.view(screen));
+        canvas.engine.begin_table_edit();
+        let frame = |canvas: &mut ShapeCanvas, events| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    focused: true,
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    canvas.prepare_table_editor(ui, screen, &[], &[]);
+                    canvas.paint(ui, screen, Color32::BLACK);
+                    canvas.paint_table_editor(ui, screen, Color32::BLACK);
+                },
+            );
+            out.textures_delta.clear();
+        };
+        frame(&mut canvas, vec![]);
+        assert_eq!(canvas.key.unwrap().hidden_cell, Some((shape.id, 0, 0)));
+        frame(
+            &mut canvas,
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(canvas.table_editor.is_none());
+        assert_eq!(canvas.engine.scene(), &scene);
+        assert_eq!(canvas.key.unwrap().hidden_cell, None);
     }
 }

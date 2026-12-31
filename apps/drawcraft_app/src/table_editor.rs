@@ -58,15 +58,28 @@ impl TableEditor {
     /// Enter inserts a newline; Ctrl+Enter or an outside click saves, Escape cancels.
     pub(super) fn finish(&mut self, engine: &Engine, ui: &egui::Ui, view: View) -> Option<bool> {
         self.rect = Self::cell_rect(engine, self.id, self.row, self.col, view)?;
+        let shape = *engine.scene().shapes().iter().find(|s| s.id == self.id)?;
+        let cell = engine
+            .scene()
+            .table(self.id)?
+            .cell_bounds(shape.bounds, self.row, self.col)?;
+        // The native TextEdit remains upright for readable source editing, but
+        // its rectangular widget does not cover a rotated cell. Test the real
+        // rotated cell in local axes as well, so an interior click cannot close it.
+        let inside = |p| {
+            self.rect.contains(p)
+                || cell.contains(transform::rotate_point(
+                    view.unproject(p),
+                    shape.bounds.center(),
+                    -shape.angle,
+                ))
+        };
         ui.input(|input| {
             if input.key_pressed(egui::Key::Escape) {
                 Some(false)
             } else if (input.modifiers.command && input.key_pressed(egui::Key::Enter))
                 || (input.pointer.any_pressed()
-                    && input
-                        .pointer
-                        .interact_pos()
-                        .is_some_and(|p| !self.rect.contains(p)))
+                    && input.pointer.interact_pos().is_some_and(|p| !inside(p)))
             {
                 Some(true)
             } else {
@@ -206,5 +219,54 @@ mod tests {
             );
         });
         output.textures_delta.clear();
+    }
+}
+
+#[cfg(test)]
+mod stability_rotated_cell_hit_tests {
+    use super::super::canvas_view::Camera;
+    use super::*;
+
+    /// The actual rotated cell interior is still inside the edit even when the
+    /// native upright TextEdit rectangle does not cover a distant vertical end.
+    #[test]
+    fn rotated_cell_interior_click_does_not_close() {
+        let mut engine = Engine::default();
+        let table = engine
+            .add_table(1, 1, drawcraft_scene::Rect::new(100., 100., 330., 140.))
+            .unwrap();
+        let mut scene = engine.scene().clone();
+        scene.set_shape_angle(table.id, std::f64::consts::FRAC_PI_2);
+        engine.open_scene(scene).unwrap();
+        let shape = engine.scene().shapes()[0];
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(800., 600.));
+        let view = Camera::default().view(screen);
+        let center = shape.bounds.center();
+        let mut editor = TableEditor::new(&engine, shape, center, view).unwrap();
+        let actual =
+            transform::rotate_point(Point::new(center.x + 60., center.y), center, shape.angle);
+        let pos = view.project(actual);
+        assert!(!editor.rect.contains(pos));
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                focused: true,
+                events: vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ui| {
+                assert_eq!(editor.finish(&engine, ui, view), None);
+            },
+        );
+        out.textures_delta.clear();
     }
 }

@@ -719,6 +719,18 @@ impl eframe::App for DrawCraft {
                 self.active == Icon::Select,
             );
         }
+        // Finish editor transitions before rendering; otherwise the old
+        // hidden-content texture survives for one blank frame after close.
+        if !blocked {
+            self.shape_canvas
+                .prepare_text_editor(ui, screen, &[history_rect, title_rect]);
+            self.shape_canvas.prepare_table_editor(
+                ui,
+                screen,
+                &[history_rect, title_rect],
+                &occupied,
+            );
+        }
         self.shape_canvas.paint(ui, screen, colors.text);
         // Paint the selection rectangle over the drawing but beneath floating panels.
         self.shape_canvas
@@ -737,19 +749,9 @@ impl eframe::App for DrawCraft {
             if blocked {
                 ui.disable();
             }
-            self.shape_canvas.paint_text_editor(
-                ui,
-                screen,
-                colors.text,
-                &[history_rect, title_rect],
-            );
-            self.shape_canvas.paint_table_editor(
-                ui,
-                screen,
-                colors.text,
-                &[history_rect, title_rect],
-                &occupied,
-            );
+            self.shape_canvas.paint_text_editor(ui, screen, colors.text);
+            self.shape_canvas
+                .paint_table_editor(ui, screen, colors.text);
         });
 
         // Disable control activation while a native document dialog owns the input.
@@ -1402,8 +1404,9 @@ mod stability_cancel_file_tests {
                 },
                 |ui| {
                     app.shape_canvas.interact_text(ui, screen, &[], true, false);
+                    app.shape_canvas.prepare_text_editor(ui, screen, &[]);
                     app.shape_canvas
-                        .paint_text_editor(ui, screen, Color32::BLACK, &[]);
+                        .paint_text_editor(ui, screen, Color32::BLACK);
                 },
             );
             out.textures_delta.clear();
@@ -1437,8 +1440,9 @@ mod stability_cancel_file_tests {
                 ..Default::default()
             },
             |ui| {
+                app.shape_canvas.prepare_text_editor(ui, screen, &[title]);
                 app.shape_canvas
-                    .paint_text_editor(ui, screen, Color32::BLACK, &[title]);
+                    .paint_text_editor(ui, screen, Color32::BLACK);
             },
         );
         out.textures_delta.clear();
@@ -1466,8 +1470,9 @@ mod stability_cancel_file_tests {
             },
             |ui| {
                 ui.disable();
+                app.shape_canvas.prepare_text_editor(ui, screen, &[]);
                 app.shape_canvas
-                    .paint_text_editor(ui, screen, Color32::BLACK, &[]);
+                    .paint_text_editor(ui, screen, Color32::BLACK);
             },
         );
         out.textures_delta.clear();
