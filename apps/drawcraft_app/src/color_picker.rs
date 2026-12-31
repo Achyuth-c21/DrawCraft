@@ -13,6 +13,8 @@ pub(super) struct ColorPicker {
     hsv: [f32; 3],
     alpha: u8,
     hex: String,
+    // Track actual typing separately from the committed RGB (including no-fill white).
+    hex_dirty: bool,
 }
 
 impl ColorPicker {
@@ -24,6 +26,7 @@ impl ColorPicker {
             hsv: rgb_to_hsv([rgba[0], rgba[1], rgba[2]]),
             alpha: rgba[3],
             hex: format_hex(rgba),
+            hex_dirty: false,
         }
     }
 
@@ -44,6 +47,13 @@ impl ColorPicker {
         let bounds = picker_bounds(properties, self.anchor, ui.ctx().content_rect());
         let mut keep = true;
         let mut commit = false;
+        // Read completion/cancel before the native text widget can consume the keys.
+        let (enter, escape) = ui.input(|i| {
+            (
+                i.key_pressed(egui::Key::Enter),
+                i.key_pressed(egui::Key::Escape),
+            )
+        });
         // A foreground area keeps the controls above the canvas and the property panel.
         egui::Area::new(Id::unique("drawcraft-color-picker"))
             .order(egui::Order::Foreground)
@@ -112,14 +122,19 @@ impl ColorPicker {
                         .char_limit(7)
                         .hint_text("#RRGGBB"),
                 );
-                if edit.changed()
-                    && let Some(rgb) = parse_hex(&self.hex)
-                {
-                    self.hsv = rgb_to_hsv(rgb);
-                    commit = true;
-                }
-                if edit.lost_focus() {
+                // Valid intermediate text is still a draft. Completing the field
+                // creates one property edit; Escape or an invalid value preserves RGB.
+                self.hex_dirty |= edit.changed();
+                if edit.lost_focus() || (enter && edit.has_focus()) {
+                    if self.hex_dirty
+                        && !escape
+                        && let Some(rgb) = parse_hex(&self.hex)
+                    {
+                        self.hsv = rgb_to_hsv(rgb);
+                        commit = true;
+                    }
                     self.hex = format_hex(self.rgba());
+                    self.hex_dirty = false;
                 }
 
                 // Track pointer and keyboard movement through the same normalized control geometry.
@@ -148,10 +163,12 @@ impl ColorPicker {
                     self.hsv[1] = s;
                     self.hsv[2] = 1. - v;
                     self.hex = format_hex(self.rgba());
+                    self.hex_dirty = false;
                 }
                 if let Some([h, _]) = hue_pos {
                     self.hsv[0] = h;
                     self.hex = format_hex(self.rgba());
+                    self.hex_dirty = false;
                 }
                 if let Some([a, _]) = alpha_pos {
                     self.alpha = (a * 255.).round() as u8;
@@ -220,7 +237,7 @@ impl ColorPicker {
                     .interact_pos()
                     .is_some_and(|p| !bounds.contains(p) && !properties.contains(p))
         });
-        keep &= !outside && !ui.input(|i| i.key_pressed(egui::Key::Escape));
+        keep &= !outside && !escape;
         // One completed drag or valid HEX edit uses the same engine style/history command.
         if commit {
             // A white preview is not an applied white fill: None and Some(white)
@@ -445,6 +462,102 @@ fn opaque(hsv: [f32; 3]) -> Color32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Typing a complete HEX value is a draft until Enter/blur; Escape discards it.
+    #[test]
+    fn hex_edit_requires_completion() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1100., 600.));
+        let panel = Rect::from_min_size(Pos2::new(40., 80.), Vec2::new(252., 420.));
+        let anchor = Rect::from_min_size(panel.min + Vec2::new(210., 52.), Vec2::new(30., 26.));
+        let position = picker_bounds(panel, anchor, screen).min + Vec2::new(160., 72.);
+        let original = [255, 0, 0, 255];
+        let mut picker = ColorPicker::new(false, anchor, original);
+        let mut style = ObjectStyle {
+            stroke: Some(original),
+            ..Default::default()
+        };
+        let command = egui::Modifiers {
+            ctrl: true,
+            command: true,
+            ..Default::default()
+        };
+        let key = |key, modifiers| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        let click = |pressed| egui::Event::PointerButton {
+            pos: position,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut frame = |events, _modifiers| {
+            let mut keep = true;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    focused: true,
+                    ..Default::default()
+                },
+                |ui| {
+                    keep = picker.paint(ui, panel, Palette::new(false), &mut style);
+                },
+            );
+            out.textures_delta.clear();
+            (style.stroke, keep, picker.hex.clone())
+        };
+        frame(vec![], egui::Modifiers::NONE);
+        frame(vec![], egui::Modifiers::NONE);
+        frame(
+            vec![egui::Event::PointerMoved(position), click(true)],
+            egui::Modifiers::NONE,
+        );
+        frame(vec![click(false)], egui::Modifiers::NONE);
+        let typed = frame(
+            vec![
+                key(egui::Key::A, command),
+                egui::Event::Paste("#00FF00".into()),
+            ],
+            command,
+        );
+        assert_eq!(typed.2, "#00FF00");
+        assert_eq!(
+            typed.0,
+            Some(original),
+            "typing is not a completed property edit"
+        );
+        let accepted = frame(
+            vec![key(egui::Key::Enter, egui::Modifiers::NONE)],
+            egui::Modifiers::NONE,
+        );
+        assert_eq!(accepted.0, Some([0, 255, 0, 255]));
+        // Re-focus, type a second valid color, then cancel instead of committing it.
+        frame(
+            vec![egui::Event::PointerMoved(position), click(true)],
+            egui::Modifiers::NONE,
+        );
+        frame(vec![click(false)], egui::Modifiers::NONE);
+        let typed = frame(
+            vec![
+                key(egui::Key::A, command),
+                egui::Event::Paste("#0000FF".into()),
+            ],
+            command,
+        );
+        assert_eq!(typed.2, "#0000FF");
+        assert_eq!(typed.0, Some([0, 255, 0, 255]));
+        let canceled = frame(
+            vec![key(egui::Key::Escape, egui::Modifiers::NONE)],
+            egui::Modifiers::NONE,
+        );
+        assert_eq!(canceled.0, Some([0, 255, 0, 255]));
+        assert!(!canceled.1);
+    }
+
     /// Exact RGB round trips and valid HEX, including fully transparent stored colors.
     #[test]
     fn color_values_round_trip() {
