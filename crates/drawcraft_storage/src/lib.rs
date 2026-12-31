@@ -170,6 +170,32 @@ fn write_native(mut writer: impl Write, value: &impl Serialize) -> Result<(), St
     ciborium::into_writer(value, writer).map_err(|e| e.to_string())
 }
 
+/// Acquire a persistent regular lock entry without waiting for another writer.
+/// The caller retains the handle through the complete read/modify/write transaction.
+pub fn try_lock_file(path: &Path) -> Result<File, String> {
+    // A write-open of a FIFO blocks before try_lock can enforce its fail-fast contract.
+    // Reject special entries and aliases before open; cooperating writers never unlink the entry.
+    match fs::symlink_metadata(path) {
+        Ok(info) if !info.is_file() => return Err("Write lock is not a regular file".into()),
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.to_string()),
+    }
+    let lock = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .map_err(|e| e.to_string())?;
+    // Confirm the actual opened entry is a regular file before locking it.
+    if !lock.metadata().map_err(|e| e.to_string())?.is_file() {
+        return Err("Write lock is not a regular file".into());
+    }
+    lock.try_lock()
+        .map_err(|e| format!("Cannot acquire write lock; another writer may be active: {e}"))?;
+    Ok(lock)
+}
+
 /// Stream exactly one native document; reject legacy text, truncation and trailing data.
 fn read_native<T: DeserializeOwned>(path: &Path) -> Result<T, String> {
     // A named pipe blocks in File::open before a descriptor can be inspected.
@@ -249,9 +275,9 @@ mod tests {
     }
 
     /// Each test owns a separate directory and removes only its own temporary files.
-    struct TestDir(PathBuf);
+    pub(super) struct TestDir(pub(super) PathBuf);
     impl TestDir {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             let dir = std::env::temp_dir().join(format!(
                 "drawcraft-test-{}-{}",
                 std::process::id(),

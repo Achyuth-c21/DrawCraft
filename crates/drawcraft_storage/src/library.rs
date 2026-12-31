@@ -1,5 +1,5 @@
 //! Versioned local Library catalog; all items contain complete editable scene fragments.
-use super::{VERSION, read_native, write_atomic};
+use super::{VERSION, read_native, try_lock_file, write_atomic};
 use drawcraft_scene::Scene;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -47,8 +47,25 @@ pub fn load(path: &Path) -> Result<Vec<LibraryItem>, String> {
     Ok(catalog.items)
 }
 
-/// Validate before atomic replacement; corrupt input is never silently overwritten.
-pub fn save(path: &Path, items: &[LibraryItem]) -> Result<(), String> {
+/// Apply a single catalog change to the latest on-disk state under a stable lock.
+/// A window's stale cached list must never replace additions from another window.
+pub fn update(
+    path: &Path,
+    change: impl FnOnce(&mut Vec<LibraryItem>),
+) -> Result<Vec<LibraryItem>, String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    // Lock the persistent sibling, not the catalog inode that atomic replacement changes.
+    let _lock = try_lock_file(&path.with_extension("drawcraft.lock"))?;
+    let mut items = load(path)?;
+    change(&mut items);
+    save(path, &items)?;
+    Ok(items)
+}
+
+/// Validate before atomic replacement; callers must own the catalog transaction.
+fn save(path: &Path, items: &[LibraryItem]) -> Result<(), String> {
     // Use the same native binary envelope as drawing files with the catalog-specific type.
     if path.extension().is_none_or(|e| e != "drawcraft") {
         return Err("Choose a Library filename ending in .drawcraft".into());
@@ -108,5 +125,55 @@ mod tests {
         assert!(load(&path).is_err());
         fs::remove_file(&path).unwrap();
         fs::remove_dir(&dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod concurrent_catalog_tests {
+    use super::*;
+    use drawcraft_scene::{Rect, ShapeKind};
+
+    /// Two windows may have the same old view. Apply individual mutations to
+    /// the current catalog, and make a contested write fail without changing it.
+    #[test]
+    fn stale_windows_preserve_each_others_changes() {
+        let dir = super::super::tests::TestDir::new();
+        let path = dir.0.join("library.drawcraft");
+        let mut scene = Scene::default();
+        scene
+            .add_shape(ShapeKind::Rectangle, Rect::new(0., 0., 40., 40.))
+            .unwrap();
+        let item = |name: &str| LibraryItem {
+            name: name.into(),
+            scene: scene.clone(),
+        };
+        update(&path, |items| items.push(item("base"))).unwrap();
+        let stale = load(&path).unwrap();
+        update(&path, |items| items.push(item("window A"))).unwrap();
+        update(&path, |items| items.push(item("window B"))).unwrap();
+        assert_eq!(
+            load(&path).unwrap(),
+            vec![item("base"), item("window A"), item("window B")]
+        );
+        // The second window can delete the item it saw earlier without dropping newer additions.
+        update(&path, |items| {
+            if let Some(index) = items.iter().position(|entry| entry == &stale[0]) {
+                items.remove(index);
+            }
+        })
+        .unwrap();
+        assert_eq!(
+            load(&path).unwrap(),
+            vec![item("window A"), item("window B")]
+        );
+        let held = try_lock_file(&path.with_extension("drawcraft.lock")).unwrap();
+        assert!(update(&path, |items| items.clear()).is_err());
+        assert_eq!(
+            load(&path).unwrap(),
+            vec![item("window A"), item("window B")]
+        );
+        drop(held);
+        update(&path, |items| items.push(item("retry"))).unwrap();
+        assert_eq!(load(&path).unwrap().len(), 3);
     }
 }

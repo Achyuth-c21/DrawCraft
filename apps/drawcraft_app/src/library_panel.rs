@@ -156,24 +156,28 @@ impl LibraryPanel {
         }
     }
 
-    /// Only replace memory after atomic save succeeds; failed load never overwrites a catalog.
-    fn store(&mut self, items: Vec<LibraryItem>) {
+    /// Apply the requested operation to the latest catalog, replacing memory only on success.
+    fn store(&mut self, change: impl FnOnce(&mut Vec<LibraryItem>)) -> bool {
         if self.load_failed {
             self.notice = Some("Library could not be loaded; existing file was preserved".into());
-            return;
+            return false;
         }
         match self
             .path
             .as_ref()
             .map_err(Clone::clone)
-            .and_then(|p| library::save(p, &items))
+            .and_then(|p| library::update(p, change))
         {
-            Ok(()) => {
+            Ok(items) => {
                 self.items = items;
                 self.thumbnails.clear();
                 self.notice = None;
+                true
             }
-            Err(e) => self.notice = Some(e),
+            Err(e) => {
+                self.notice = Some(e);
+                false
+            }
         }
     }
 
@@ -430,9 +434,14 @@ impl LibraryPanel {
                 });
         }
         if let Some(i) = delete {
-            let mut next = self.items.clone();
-            next.remove(i);
-            self.store(next);
+            // A stale index may identify a different item in the current catalog.
+            // Match the selected entry itself, removing at most one identical entry.
+            let selected = self.items[i].clone();
+            self.store(move |items| {
+                if let Some(index) = items.iter().position(|item| *item == selected) {
+                    items.remove(index);
+                }
+            });
         }
         if let Some((r, scene)) = &self.context {
             let mut add = false;
@@ -505,14 +514,16 @@ impl LibraryPanel {
                     cancel = ui.button("Cancel").clicked()
                         || ui.input(|i| i.key_pressed(egui::Key::Escape));
                 });
-            if save && let Some(scene) = self.pending.take() {
-                let mut next = self.items.clone();
-                next.push(LibraryItem {
+            if save && let Some(scene) = self.pending.clone() {
+                let item = LibraryItem {
                     name: self.name.trim().into(),
                     scene,
-                });
-                self.store(next);
-                self.open = true;
+                };
+                // A busy or failed transaction must not discard the user's pending item.
+                if self.store(move |items| items.push(item)) {
+                    self.pending = None;
+                    self.open = true;
+                }
             } else if cancel {
                 self.pending = None;
             }

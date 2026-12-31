@@ -1,6 +1,6 @@
 //! Canonical paths and short-lived OS locks for cooperating CLI writers.
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io,
     path::{Path, PathBuf},
 };
@@ -41,32 +41,8 @@ pub fn lock_drawing(path: &Path) -> Result<File, String> {
     // A stable separate inode is necessary because atomic save replaces the drawing inode.
     let directory = parent.join(".drawcraft-locks");
     fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
-    let lock_path = directory.join(name);
-    // Inspect an existing entry before opening it: write-opening a FIFO would block
-    // before try_lock could enforce the fail-fast contract. Do not follow lock aliases.
-    match fs::symlink_metadata(&lock_path) {
-        Ok(info) if !info.is_file() => return Err("Drawing lock is not a regular file".into()),
-        Ok(_) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.to_string()),
-    }
-    // Reuse the empty lock entry across processes; never truncate or remove it while locked.
-    let lock = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(lock_path)
-        .map_err(|e| e.to_string())?;
-    // Verify the opened entry too rather than locking a different file type.
-    if !lock.metadata().map_err(|e| e.to_string())?.is_file() {
-        return Err("Drawing lock is not a regular file".into());
-    }
-    // Fail promptly on contention, including an interactive batch waiting for stdin.
-    lock.try_lock().map_err(|e| {
-        format!("Cannot acquire drawing write lock; another CLI may be editing it: {e}")
-    })?;
-    // Ownership of this handle keeps the OS lock alive until save, error, or process exit.
-    Ok(lock)
+    // Use the storage layer's stable-file lock policy for both drawing and Library writes.
+    drawcraft_storage::try_lock_file(&directory.join(name))
 }
 
 /// Check directory entries without following symlinks (even broken shortcuts exist).
