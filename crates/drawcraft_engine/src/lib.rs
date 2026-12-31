@@ -48,7 +48,29 @@ struct ShapeDrag {
 impl ShapeDrag {
     /// Normalize the bounds so drawing works in every drag direction.
     fn bounds(self) -> Rect {
-        Rect::from_points(self.start, self.end)
+        let bounds = Rect::from_points(self.start, self.end);
+        if self.kind != ShapeKind::Table {
+            return bounds;
+        }
+        use drawcraft_scene::table::Table;
+        // A tap keeps its approved default grid. A straight drag still needs
+        // positive track extents; use the scene's existing per-track minima
+        // for both the preview and commit rather than rejecting the zero axis.
+        if self.start.distance(self.end) < 4. {
+            Rect::from_origin_size(self.start, (240., 105.))
+        } else {
+            Rect::from_origin_size(
+                bounds.origin(),
+                (
+                    bounds
+                        .width()
+                        .max(Table::MIN_COLUMN * Table::DEFAULT_COLUMNS as f64),
+                    bounds
+                        .height()
+                        .max(Table::MIN_ROW * Table::DEFAULT_ROWS as f64),
+                ),
+            )
+        }
     }
 }
 
@@ -420,16 +442,11 @@ impl Engine {
             self.scene.set_attachments(shape.id, attachments);
             shape
         } else if drag.kind == ShapeKind::Table {
-            // A single click places a usable default grid; a drag chooses its extent.
+            // Shared draft bounds already encode the default and minimum extents.
             use drawcraft_scene::table::Table;
-            let bounds = if drag.start.distance(drag.end) < 4. {
-                Rect::from_origin_size(drag.start, (240., 105.))
-            } else {
-                drag.bounds()
-            };
             self.scene.add_table(
                 Table::new(Table::DEFAULT_ROWS, Table::DEFAULT_COLUMNS)?,
-                bounds,
+                drag.bounds(),
             )?
         } else {
             self.scene.add_shape(drag.kind, drag.bounds())?
@@ -1809,5 +1826,39 @@ mod stability_text_resize_tests {
         assert!(e.resize_target_at(top).is_none());
         e.begin_selection(top);
         assert!(!e.is_text_resizing());
+    }
+}
+
+#[cfg(test)]
+mod stability_table_placement_tests {
+    use super::*;
+    use drawcraft_scene::table::Table;
+
+    /// A straight drag still requests a usable grid; preview and commit must
+    /// agree on the minimum track sizes, including the existing tap default.
+    #[test]
+    fn table_axis_drag_preserves_requested_extent() {
+        for (end, dimensions) in [
+            (
+                Point::new(220., 100.),
+                (120., Table::MIN_ROW * Table::DEFAULT_ROWS as f64),
+            ),
+            (
+                Point::new(100., 240.),
+                (Table::MIN_COLUMN * Table::DEFAULT_COLUMNS as f64, 140.),
+            ),
+            (Point::new(100., 100.), (240., 105.)),
+        ] {
+            let mut e = Engine::default();
+            e.begin_shape(ShapeKind::Table, Point::new(100., 100.));
+            e.update_shape(end);
+            let preview = e.preview().unwrap().1;
+            let shape = e.finish_shape().expect("the grid must be placed");
+            assert_eq!(shape.bounds, preview);
+            assert_eq!((shape.bounds.width(), shape.bounds.height()), dimensions);
+            assert!(e.undo());
+            assert!(e.redo());
+            assert_eq!(e.scene().shapes()[0], shape);
+        }
     }
 }
