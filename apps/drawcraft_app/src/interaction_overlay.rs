@@ -632,6 +632,14 @@ fn paint_pen_styled(
     let color = style_color(style, color);
     let width = view.length(style.width);
     let positions: Vec<_> = points.map(|p| view.project(p)).collect();
+    // The endpoint caps bypass styled_path, so keep nonfinite screen coordinates
+    // out of the same tessellator here as well.
+    if positions
+        .iter()
+        .any(|p| !p.x.is_finite() || !p.y.is_finite())
+    {
+        return;
+    }
     if let (Some(first), Some(last)) = (positions.first().copied(), positions.last().copied()) {
         if positions.len() > 1 {
             styled_path(
@@ -706,7 +714,19 @@ fn style_color(style: ObjectStyle, theme: Color32) -> Color32 {
     rgba(style.ink(theme.to_srgba_unmultiplied(), 1.))
 }
 /// Preserve the same style ratios as the CPU painter while zooming or transforming.
-fn styled_path(painter: &egui::Painter, points: Vec<Pos2>, stroke: egui::Stroke, line: LineStyle) {
+fn styled_path(
+    painter: &egui::Painter,
+    mut points: Vec<Pos2>,
+    stroke: egui::Stroke,
+    line: LineStyle,
+) {
+    // World points that differ in f64 may project to the same f32 screen point.
+    // Only discard consecutive zero-length segments at the tessellation boundary,
+    // leaving the stored path and meaningful nearby samples unchanged.
+    points.dedup();
+    if points.len() < 2 || points.iter().any(|p| !p.x.is_finite() || !p.y.is_finite()) {
+        return;
+    }
     match line {
         LineStyle::Solid => {
             painter.add(egui::Shape::line(points, stroke));
@@ -1201,5 +1221,52 @@ mod tests {
                 .len(),
             3
         );
+    }
+}
+
+#[cfg(test)]
+mod stability_mesh_tests {
+    use super::*;
+
+    /// Distinct world f64 samples can round to an identical projected f32 point.
+    /// The screen path must not hand zero-length segments to egui's tessellator.
+    #[test]
+    fn projected_duplicate_path_has_no_nonfinite_mesh_vertices() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(800., 600.));
+        let same = Pos2::new(100., 100.);
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                styled_path(
+                    ui.painter(),
+                    vec![same, same, same],
+                    egui::Stroke::new(2., Color32::BLACK),
+                    LineStyle::Solid,
+                );
+                // A valid nonzero segment adjacent to repeated points remains visible.
+                styled_path(
+                    ui.painter(),
+                    vec![same, same, Pos2::new(150., 120.), Pos2::new(150., 120.)],
+                    egui::Stroke::new(2., Color32::BLACK),
+                    LineStyle::Solid,
+                );
+            },
+        );
+        out.textures_delta.clear();
+        let primitives = ctx.tessellate(out.shapes, out.pixels_per_point);
+        assert!(!primitives.is_empty(), "valid segment must still render");
+        assert!(primitives.iter().all(|p| {
+            match &p.primitive {
+                egui::epaint::Primitive::Mesh(mesh) => mesh
+                    .vertices
+                    .iter()
+                    .all(|v| v.pos.x.is_finite() && v.pos.y.is_finite()),
+                _ => true,
+            }
+        }));
     }
 }
