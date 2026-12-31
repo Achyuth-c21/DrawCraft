@@ -537,6 +537,9 @@ impl Engine {
                         target: handle,
                         started: matches!(handle, PathHandle::Vertex(_)),
                         anchor: point,
+                        // Match the native egui default maximum click distance
+                        // in logical screen points, not an arbitrary world distance.
+                        click_slop: self.selection_metrics.world_size(6.),
                     });
                     return;
                 }
@@ -767,6 +770,19 @@ impl Engine {
                         )
                         .is_some()
                 })
+    }
+
+    /// Identify a completed press on a still-unmoved midpoint before releasing
+    /// the selection gesture. The desktop uses this to match the two clicks.
+    pub fn pending_midpoint_click(&self) -> Option<(u64, usize)> {
+        let drag = self.vertex.as_ref()?;
+        if drag.started {
+            return None;
+        }
+        let PathHandle::Midpoint(index) = drag.target else {
+            return None;
+        };
+        Some((drag.original.id, index))
     }
 
     /// Double-clicking a midpoint creates a real vertex without moving either existing endpoint.

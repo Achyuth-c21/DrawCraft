@@ -12,14 +12,17 @@ pub(super) struct VertexDrag {
     // Wait for real pointer movement so a simple click never inserts a bend.
     pub(super) started: bool,
     pub(super) anchor: Point,
+    // World distance corresponding to the native desktop click-slop threshold.
+    pub(super) click_slop: f64,
 }
 
 impl VertexDrag {
     /// Apply the pointer delta to a real vertex, or insert a vertex at a dragged midpoint.
     pub(super) fn points(&mut self, point: Point) -> Option<Vec<Point>> {
         let delta = point - self.anchor;
-        // A short drag threshold keeps single clicks and double-click insertion unchanged.
-        if !self.started && delta.hypot() < 2. {
+        // Start a midpoint drag only beyond the same screen slop used to
+        // classify clicks, otherwise a jittery double-click creates a bend early.
+        if !self.started && delta.hypot() <= self.click_slop {
             return None;
         }
         self.started = true;

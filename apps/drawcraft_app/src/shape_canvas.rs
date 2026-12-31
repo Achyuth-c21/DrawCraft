@@ -52,6 +52,8 @@ pub(super) struct ShapeCanvas {
     table_editor: Option<TableEditor>,
     // Hover-only geometry is painted by egui, without rebuilding the cached raster.
     table_guide: Option<[Point; 2]>,
+    // Only two actual clicks on the same midpoint may insert a vertex.
+    previous_midpoint_click: Option<(u64, usize)>,
     // Desktop-only eraser cursor geometry, independent of the raster cache.
     eraser_cursor: Option<(Pos2, bool)>,
     // Presentation laser overlay is separate from permanent canvas objects.
@@ -424,6 +426,7 @@ impl ShapeCanvas {
         self.interaction_overlay = InteractionOverlay::default();
         self.navigation_overlay.clear();
         self.table_guide = None;
+        self.previous_midpoint_click = None;
         self.eraser_cursor = None;
         self.laser = Default::default();
         Ok(())
@@ -921,18 +924,21 @@ impl ShapeCanvas {
         self.engine.set_selection_zoom(f64::from(view.camera.zoom));
         if !enabled || !ui.input(|i| i.focused) {
             // Cancel either a move or resize, not just movement.
+            self.previous_midpoint_click = None;
             self.engine.cancel_selection_drag();
             return;
         }
         if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             // Cancel the current drag without losing the selected handles.
             // A second Escape while idle performs ordinary deselection.
+            self.previous_midpoint_click = None;
             self.engine.escape_selection();
             return;
         }
         ui.input(|input| {
             // Text reflow is anchor-relative: process only the final motion per frame.
             let mut text_motion = None;
+            let mut matching_midpoint_clicks = false;
             for event in &input.events {
                 match event {
                     egui::Event::PointerButton {
@@ -972,6 +978,16 @@ impl ShapeCanvas {
                                 drawcraft_render::measure_text,
                             );
                         }
+                        // Record the actual unmoved midpoint press, not just the
+                        // shape selected after release. A missed click or drag
+                        // invalidates the previous midpoint candidate.
+                        let click = self
+                            .engine
+                            .pending_midpoint_click()
+                            .filter(|_| input.pointer.button_clicked(egui::PointerButton::Primary));
+                        matching_midpoint_clicks =
+                            click.is_some() && click == self.previous_midpoint_click;
+                        self.previous_midpoint_click = click;
                         // Finish the active gesture, whether it moves or resizes the shape.
                         self.engine.finish_selection_drag();
                     }
@@ -984,14 +1000,16 @@ impl ShapeCanvas {
             }
             // A double-click on a path midpoint inserts a vertex only after the release.
             // Respect the same panel exclusions as ordinary drawing/selection.
-            if input
-                .pointer
-                .button_double_clicked(egui::PointerButton::Primary)
+            if matching_midpoint_clicks
+                && input
+                    .pointer
+                    .button_double_clicked(egui::PointerButton::Primary)
                 && let Some(pos) = input.pointer.interact_pos()
                 && screen.contains(pos)
                 && !occupied.iter().any(|r| r.contains(pos))
             {
                 self.engine.insert_path_vertex_at(view.unproject(pos));
+                self.previous_midpoint_click = None;
             }
             // Losing the release must not leave a movement gesture stuck to the pointer.
             if !input.pointer.primary_down() {
@@ -3103,5 +3121,111 @@ mod stability_escape_selection_tests {
         );
         frame(&mut canvas, vec![escape]);
         assert_eq!(canvas.engine.selected(), None);
+    }
+}
+
+#[cfg(test)]
+mod stability_midpoint_click_tests {
+    use super::*;
+
+    /// A first miss must not be treated as a midpoint click just because the
+    /// next press selects the line and egui classifies the pair as a double click.
+    #[test]
+    fn first_miss_then_click_does_not_insert_midpoint() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800., 600.));
+        let mut canvas = ShapeCanvas::default();
+        canvas
+            .engine
+            .begin_shape(ShapeKind::Line, Point::new(100., 100.));
+        canvas.engine.update_shape(Point::new(300., 100.));
+        let line = canvas.engine.finish_shape().unwrap();
+        canvas.engine.clear_selection();
+        let mut time = 0.;
+        let mut click = |canvas: &mut ShapeCanvas, pos: Pos2| {
+            for pressed in [true, false] {
+                time += 0.05;
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        focused: true,
+                        time: Some(time),
+                        events: vec![
+                            egui::Event::PointerMoved(pos),
+                            egui::Event::PointerButton {
+                                pos,
+                                button: egui::PointerButton::Primary,
+                                pressed,
+                                modifiers: egui::Modifiers::NONE,
+                            },
+                        ],
+                        ..Default::default()
+                    },
+                    |ui| canvas.interact_selection(ui, screen, &[], true),
+                );
+                out.textures_delta.clear();
+            }
+        };
+        click(&mut canvas, Pos2::new(200., 105.5));
+        assert!(canvas.engine.selected().is_none());
+        click(&mut canvas, Pos2::new(200., 100.));
+        assert_eq!(canvas.engine.selected(), Some(line.id));
+        assert_eq!(canvas.engine.scene().segment_points(line).len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod stability_midpoint_jitter_tests {
+    use super::*;
+
+    /// Slight movement within egui's click slop on the first click does not
+    /// insert a displaced vertex; a real same-midpoint double-click inserts once.
+    #[test]
+    fn midpoint_double_click_with_jitter_inserts_exact_center_once() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800., 600.));
+        let mut canvas = ShapeCanvas::default();
+        canvas
+            .engine
+            .begin_shape(ShapeKind::Line, Point::new(100., 100.));
+        canvas.engine.update_shape(Point::new(300., 100.));
+        let line = canvas.engine.finish_shape().unwrap();
+        let mut time = 0.;
+        let mut event = |canvas: &mut ShapeCanvas, pos: Pos2, pressed| {
+            time += 0.05;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    focused: true,
+                    time: Some(time),
+                    events: vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ui| canvas.interact_selection(ui, screen, &[], true),
+            );
+            out.textures_delta.clear();
+        };
+        event(&mut canvas, Pos2::new(200., 100.), true);
+        event(&mut canvas, Pos2::new(200., 103.), false);
+        assert_eq!(canvas.engine.scene().segment_points(line).len(), 2);
+        event(&mut canvas, Pos2::new(200., 100.), true);
+        event(&mut canvas, Pos2::new(200., 100.), false);
+        let actual = canvas.engine.scene().shapes()[0];
+        assert_eq!(
+            canvas.engine.scene().segment_points(actual),
+            vec![
+                Point::new(100., 100.),
+                Point::new(200., 100.),
+                Point::new(300., 100.)
+            ]
+        );
     }
 }
