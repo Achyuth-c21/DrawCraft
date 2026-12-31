@@ -2553,6 +2553,91 @@ mod tests {
         );
     }
 
+    /// Escape, focus loss and tool change cancel a mixed eraser sweep without
+    /// deleting any scene content. Release still erases atomically and can be undone.
+    #[test]
+    fn mixed_eraser_cancel_and_focus_loss_preserve_scene() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800., 600.));
+        let mut canvas = ShapeCanvas::default();
+        canvas
+            .engine
+            .add_text(
+                "notes".into(),
+                drawcraft_scene::Rect::new(100., 100., 150., 140.),
+            )
+            .unwrap();
+        canvas
+            .engine
+            .add_image(
+                drawcraft_scene::ImageAsset::from_rgba(1, 1, vec![255; 4]).unwrap(),
+                drawcraft_scene::Rect::new(180., 100., 220., 140.),
+            )
+            .unwrap();
+        canvas
+            .engine
+            .begin_shape(ShapeKind::Pen, Point::new(250., 120.));
+        canvas.engine.update_shape(Point::new(290., 120.));
+        canvas.engine.finish_shape().unwrap();
+        let original = canvas.engine.scene().clone();
+        let start = Pos2::new(125., 120.);
+        let end = Pos2::new(270., 120.);
+        let click = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut frame = |events, focused, enabled| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    focused,
+                    ..Default::default()
+                },
+                |ui| {
+                    canvas.interact_eraser(ui, screen, &[], enabled);
+                    canvas.paint(ui, screen, Color32::BLACK);
+                },
+            );
+            out.textures_delta.clear();
+            (
+                canvas.engine.scene().clone(),
+                canvas.engine.erase_marks().len(),
+            )
+        };
+        let press = || {
+            vec![
+                egui::Event::PointerMoved(start),
+                click(start, true),
+                egui::Event::PointerMoved(end),
+            ]
+        };
+        let escape = egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        assert_eq!(frame(press(), true, true), (original.clone(), 3));
+        assert_eq!(frame(vec![escape], true, true), (original.clone(), 0));
+        frame(vec![click(end, false)], true, true);
+        assert_eq!(frame(press(), true, true), (original.clone(), 3));
+        assert_eq!(frame(vec![], false, true), (original.clone(), 0));
+        frame(vec![click(end, false)], true, true);
+        assert_eq!(frame(press(), true, true), (original.clone(), 3));
+        assert_eq!(frame(vec![], true, false), (original.clone(), 0));
+        frame(vec![click(end, false)], true, true);
+        assert_eq!(frame(press(), true, true), (original.clone(), 3));
+        let (deleted, marks) = frame(vec![click(end, false)], true, true);
+        assert!(deleted.shapes().is_empty());
+        assert_eq!(marks, 0);
+        assert!(canvas.engine.undo());
+        assert_eq!(*canvas.engine.scene(), original);
+    }
+
     /// Exercise real egui pointer and text events through the desktop canvas and editor.
     #[test]
     fn text_click_type_and_commit_via_ui_events() {

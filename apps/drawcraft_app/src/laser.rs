@@ -110,7 +110,15 @@ impl LaserTrail {
         {
             self.connected = false;
         }
-        if self.connected && self.samples.back().is_some_and(|sample| sample.pos == pos) {
+        // Ignore subpixel travel relative to the last retained point, not
+        // the last raw event. Actual motion accumulates, but jitter cannot
+        // exhaust the fading trail's fixed sample budget.
+        if self.connected
+            && self
+                .samples
+                .back()
+                .is_some_and(|sample| sample.pos.distance_sq(pos) < 0.25)
+        {
             return;
         }
         self.samples.push_back(Sample {
@@ -158,6 +166,36 @@ impl LaserTrail {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Sub-pixel jitter must not evict meaningful trail points before they fade.
+    #[test]
+    fn subpixel_jitter_preserves_meaningful_trail() {
+        let mut laser = LaserTrail::default();
+        let start = Pos2::new(100., 100.);
+        laser.sample(start, 0., &[]);
+        for i in 1..=1200 {
+            laser.sample(
+                start + egui::Vec2::new(i as f32 * 0.01, 0.),
+                i as f64 * 0.0005,
+                &[],
+            );
+        }
+        assert_eq!(laser.samples.front().unwrap().pos, start);
+        assert!(
+            laser.samples.len() < 100,
+            "{} near-identical samples",
+            laser.samples.len()
+        );
+        assert!(
+            laser
+                .samples
+                .back()
+                .unwrap()
+                .pos
+                .distance(start + egui::Vec2::new(12., 0.))
+                <= 0.5
+        );
+    }
+
     #[test]
     fn laser_trail_fades_and_breaks_between_gestures() {
         let ctx = egui::Context::default();
