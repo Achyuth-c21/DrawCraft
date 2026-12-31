@@ -463,6 +463,10 @@ impl eframe::App for DrawCraft {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let colors = Palette::new(self.dark);
         let screen = ui.max_rect();
+        // Drain Wayland even when a minimized surface returns early. The factor
+        // belongs to this frame, never a later visible or modal-free frame.
+        #[cfg(target_os = "linux")]
+        let native_factor = self.native_pinch.as_ref().map(|pinch| pinch.factor());
         // Apply completed file operations before drawing the next frame.
         if let Some(result) = self.files.poll() {
             match result {
@@ -669,11 +673,6 @@ impl eframe::App for DrawCraft {
             self.library
                 .dismiss_on_empty_canvas(ui, screen, &occupied, &self.shape_canvas);
         }
-        // Native Wayland pinch is delivered even though winit does not emit Linux PinchGesture.
-        #[cfg(target_os = "linux")]
-        if let Some(pinch) = &self.native_pinch {
-            self.shape_canvas.add_native_pinch(pinch.factor());
-        }
         // Navigation owns its gesture before editing tools receive pointer events.
         let blocked = self.export.open()
             || self.library.naming()
@@ -683,6 +682,13 @@ impl eframe::App for DrawCraft {
             || self.confirm_file_action.is_some();
         // The custom picker owns canvas input while its floating surface is open.
         let property_popup = egui::Popup::is_any_open(ui.ctx()) || self.properties.picker_open();
+        // Native Wayland bypasses egui's modal event handling, so apply the same
+        // gate as navigation before forwarding any gesture into the canvas.
+        #[cfg(target_os = "linux")]
+        if let Some(factor) = native_factor {
+            self.shape_canvas
+                .add_native_pinch(factor, blocked || property_popup);
+        }
         let navigation = !blocked
             && !property_popup
             && self.shape_canvas.interact_navigation(

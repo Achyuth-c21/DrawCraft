@@ -213,8 +213,13 @@ impl ShapeCanvas {
         super::image_import::placement(image, local) + (world.origin() - Point::ZERO)
     }
 
-    /// Receive an independent Wayland pinch delta from the window integration.
-    pub(super) fn add_native_pinch(&mut self, factor: f32) {
+    /// Receive a Wayland pinch delta only when canvas input is allowed; blocked
+    /// gestures must be discarded, not accumulated for the next modal-free frame.
+    pub(super) fn add_native_pinch(&mut self, factor: f32, blocked: bool) {
+        if blocked {
+            self.native_pinch = None;
+            return;
+        }
         if factor.is_finite() && (factor - 1.).abs() > 1e-6 {
             self.native_pinch = Some(self.native_pinch.unwrap_or(1.) * factor);
         }
@@ -1624,7 +1629,14 @@ mod tests {
         assert_eq!(canvas.zoom_percent(), 110);
         run(&mut canvas, vec![key(egui::Key::Minus)]);
         assert_eq!(canvas.zoom_percent(), 100);
-        canvas.add_native_pinch(1.5);
+        // A burst during a modal must not zoom the canvas on dismissal.
+        for _ in 0..5 {
+            canvas.add_native_pinch(1.2, true);
+        }
+        run(&mut canvas, vec![]);
+        assert_eq!(canvas.zoom_percent(), 100);
+        // The next allowed gesture still applies normally.
+        canvas.add_native_pinch(1.5, false);
         run(&mut canvas, vec![]);
         assert_eq!(canvas.zoom_percent(), 150);
         run(&mut canvas, vec![egui::Event::Zoom(2.)]);
