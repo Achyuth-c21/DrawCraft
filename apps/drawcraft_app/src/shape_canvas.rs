@@ -193,12 +193,16 @@ impl ShapeCanvas {
     }
 
     pub(super) fn zoom_step(&mut self, screen: Rect, delta: i32, now: f64) {
-        self.begin_zoom_preview(now);
+        let previous = self.camera.zoom;
         self.camera.zoom_at(
             screen,
             screen.center(),
             (self.zoom_percent() + delta) as f32 / 100.,
         );
+        // At the limit there is no new scale to preview or settle.
+        if self.camera.zoom != previous {
+            self.begin_zoom_preview(now);
+        }
     }
     /// Place imported media at the center of the visible world, not the original screen origin.
     pub(super) fn image_placement(
@@ -250,7 +254,10 @@ impl ShapeCanvas {
         let previous = self.camera;
         if reset {
             self.camera.zoom_at(screen, screen.center(), 1.);
-            self.begin_zoom_preview(now);
+            // Reset is also a no-op when already at 100%.
+            if self.camera.zoom != previous.zoom {
+                self.begin_zoom_preview(now);
+            }
         } else if plus {
             self.zoom_step(screen, 10, now);
         } else if minus {
@@ -269,12 +276,16 @@ impl ShapeCanvas {
             let hover = i.pointer.hover_pos();
             let factor = native.unwrap_or_else(|| i.zoom_delta());
             if (factor - 1.).abs() > 1e-6 {
+                let zoom_before = self.camera.zoom;
                 self.camera.zoom_at(
                     screen,
                     hover.filter(|p| allowed(*p)).unwrap_or(screen.center()),
                     self.camera.zoom * factor,
                 );
-                self.begin_zoom_preview(now);
+                // A pinch beyond either clamp cannot restart the preview timer.
+                if self.camera.zoom != zoom_before {
+                    self.begin_zoom_preview(now);
+                }
                 consumed = true;
             } else if hover.is_some_and(allowed) && i.smooth_scroll_delta != Vec2::ZERO {
                 self.camera.pan(i.smooth_scroll_delta);
@@ -335,6 +346,12 @@ impl ShapeCanvas {
             && ui.input(|i| i.pointer.hover_pos().is_some_and(allowed))
         {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+            // Idle Space-hover owns the canvas cursor. Do not steal an
+            // already-started selection drag or its release from the engine.
+            consumed |= ui.input(|i| {
+                !i.pointer.primary_down()
+                    && !i.pointer.button_released(egui::PointerButton::Primary)
+            });
         }
         // Camera movement also includes hand and scroll panning. Keep the existing
         // navigation painter active through the gesture and settle once movement stops.
@@ -1646,6 +1663,62 @@ mod tests {
         assert_eq!(canvas.zoom_percent(), 300);
         run(&mut canvas, vec![key(egui::Key::Num0)]);
         assert_eq!(canvas.zoom_percent(), 100);
+    }
+
+    /// Space hovering over an actual resize handle owns the hand-tool cursor.
+    #[test]
+    fn space_hover_keeps_hand_cursor() {
+        use drawcraft_scene::transform::{Corner, corner_handle};
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800., 600.));
+        let mut canvas = ShapeCanvas::default();
+        canvas
+            .engine
+            .begin_shape(ShapeKind::Rectangle, Point::new(100., 100.));
+        canvas.engine.update_shape(Point::new(200., 200.));
+        let shape = canvas.engine.finish_shape().unwrap();
+        let pos = canvas
+            .view(screen)
+            .project(corner_handle(shape.bounds, Corner::BottomRight));
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                focused: true,
+                events: vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::Key {
+                        key: egui::Key::Space,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ui| {
+                if !canvas.interact_navigation(ui, screen, &[], false) {
+                    canvas.interact_selection(ui, screen, &[], true);
+                }
+            },
+        );
+        out.textures_delta.clear();
+        assert_eq!(out.platform_output.cursor_icon, egui::CursorIcon::Grab);
+    }
+
+    /// Zoom at the limit is a no-op, never a fresh low-density preview.
+    #[test]
+    fn clamped_zoom_does_not_restart_preview() {
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800., 600.));
+        let mut canvas = ShapeCanvas::default();
+        canvas.camera.zoom = 5.;
+        let previous = canvas.camera;
+        canvas.zoom_step(screen, 10, 1.);
+        assert_eq!(canvas.camera, previous);
+        assert!(!canvas.live_zoom);
+        canvas.zoom_step(screen, -10, 2.);
+        assert_eq!(canvas.zoom_percent(), 490);
+        assert!(canvas.live_zoom);
     }
 
     /// Real mouse navigation changes only camera state, then drawing and selection use world coordinates.

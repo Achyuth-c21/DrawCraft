@@ -46,8 +46,13 @@ impl Camera {
         if !zoom.is_finite() || !anchor.is_finite() {
             return;
         }
+        // A clamped no-op must not recompute the origin or introduce drift.
+        let zoom = zoom.clamp(0.1, 5.);
+        if self.zoom == zoom {
+            return;
+        }
         let world = self.view(screen).unproject(anchor);
-        self.zoom = zoom.clamp(0.1, 5.);
+        self.zoom = zoom;
         let offset = anchor - screen.min;
         self.origin = Point::new(
             world.x - f64::from(offset.x / self.zoom),
