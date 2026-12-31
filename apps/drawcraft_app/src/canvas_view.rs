@@ -190,9 +190,11 @@ const GRID_TILE_POINTS: f64 = 250.;
 fn grid_uv(view: View) -> Rect {
     let zoom = f64::from(view.camera.zoom);
     // Apply zoom only to the origin's screen position, not to the tile dimensions.
-    // Wrapping the origin preserves precision for large positive or negative pan offsets.
-    let u = (view.camera.origin.x * zoom / GRID_TILE_POINTS).rem_euclid(1.) as f32;
-    let v = (view.camera.origin.y * zoom / GRID_TILE_POINTS).rem_euclid(1.) as f32;
+    // Wrap the finite world origin before multiplication. Multiplying extreme
+    // finite offsets by zoom first overflows and produces NaN texture phases.
+    let period = GRID_TILE_POINTS / zoom;
+    let u = (view.camera.origin.x.rem_euclid(period) / period) as f32;
+    let v = (view.camera.origin.y.rem_euclid(period) / period) as f32;
     Rect::from_min_max(
         Pos2::new(u, v),
         Pos2::new(
@@ -204,6 +206,19 @@ fn grid_uv(view: View) -> Rect {
 
 /// Draw one repeating reference grid tile on the GPU, leaving document rendering untouched.
 pub(super) fn paint_grid(painter: &egui::Painter, view: View, color: egui::Color32) {
+    // No grid texture or mesh is useful for an invalid/zero-size surface.
+    if !view.screen.is_finite()
+        || !view.screen.is_positive()
+        || !view.camera.origin.is_finite()
+        || !view.camera.zoom.is_finite()
+        || view.camera.zoom <= 0.
+    {
+        return;
+    }
+    let uv = grid_uv(view);
+    if !uv.is_finite() {
+        return;
+    }
     let id = egui::Id::unique("drawcraft.fixed-grid.tile");
     let cached = painter
         .ctx()
@@ -223,12 +238,9 @@ pub(super) fn paint_grid(painter: &egui::Painter, view: View, color: egui::Color
         }
     };
     // The tile is reused at every camera zoom; the mesh changes only its phase and visible coverage.
-    painter.with_clip_rect(view.screen).image(
-        texture.id(),
-        view.screen,
-        grid_uv(view),
-        egui::Color32::WHITE,
-    );
+    painter
+        .with_clip_rect(view.screen)
+        .image(texture.id(), view.screen, uv, egui::Color32::WHITE);
 }
 
 /// Preserve the approved FigCraft dashed/solid pattern. Present this tile at 250 screen points,
@@ -333,5 +345,45 @@ mod tests {
         assert!(region.covers(c.view(screen), 1.));
         c.pan(Vec2::new(500., 500.));
         assert!(!region.covers(c.view(screen), 1.));
+    }
+}
+
+#[cfg(test)]
+mod stability_grid_uv_tests {
+    use super::*;
+    #[test]
+    fn extreme_finite_origin_keeps_grid_uv_finite() {
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800., 600.));
+        let camera = Camera {
+            origin: Point::new(1e308, -1e308),
+            zoom: 5.,
+        };
+        assert!(grid_uv(camera.view(screen)).is_finite());
+    }
+
+    #[test]
+    fn empty_viewport_does_not_allocate_grid() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800., 600.));
+        let empty = Rect::from_min_size(Pos2::ZERO, Vec2::ZERO);
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                paint_grid(
+                    ui.painter(),
+                    Camera::default().view(empty),
+                    egui::Color32::WHITE,
+                );
+            },
+        );
+        out.textures_delta.clear();
+        let id = egui::Id::unique("drawcraft.fixed-grid.tile");
+        assert!(
+            ctx.data_mut(|d| d.get_temp::<(egui::Color32, egui::TextureHandle)>(id))
+                .is_none()
+        );
     }
 }

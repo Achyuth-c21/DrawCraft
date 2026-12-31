@@ -146,7 +146,6 @@ pub fn encode(scene: &Scene, format: Format, opts: Options) -> Result<Vec<u8>, S
     }
     let r = bounds(scene)?;
     let density = opts.scale as f32;
-    let (w, h) = size(r, density)?;
     let metadata = if opts.embed_scene {
         Some(STANDARD.encode(drawcraft_storage::encode(scene)?))
     } else {
@@ -154,6 +153,8 @@ pub fn encode(scene: &Scene, format: Format, opts: Options) -> Result<Vec<u8>, S
     };
     match format {
         Format::Png => {
+            // Only raster export needs the pixel allocation bound.
+            let (w, h) = size(r, density)?;
             let pix = raster(scene, r, density, opts)?;
             let rgba = pix
                 .pixels()
@@ -179,6 +180,13 @@ pub fn encode(scene: &Scene, format: Format, opts: Options) -> Result<Vec<u8>, S
             Ok(bytes)
         }
         Format::Svg => {
+            // Vector output writes paths, not a viewport-sized pixel buffer.
+            // Reject invalid dimensions but do not impose PNG allocation caps.
+            let w = (r.width() * f64::from(density)).ceil();
+            let h = (r.height() * f64::from(density)).ceil();
+            if !w.is_finite() || !h.is_finite() || w < 1. || h < 1. {
+                return Err("Invalid SVG extent".into());
+            }
             let mut xml = format!(
                 "<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\" width=\"{w}\" height=\"{h}\" viewBox=\"{} {} {} {}\">",
                 r.x0,
@@ -398,5 +406,27 @@ mod stability_export_tests {
         let target_kept = fs::read(&target).unwrap() == b"keep";
         fs::remove_dir_all(dir).unwrap();
         assert!(result.is_err() && linked && target_kept);
+    }
+}
+
+#[cfg(test)]
+mod stability_vector_limits_tests {
+    use super::*;
+
+    /// A wide vector-only document does not allocate a pixel buffer. The PNG
+    /// resource limit remains, but it should not be imposed on SVG.
+    #[test]
+    fn wide_vector_export_does_not_inherit_raster_limit() {
+        let mut scene = Scene::default();
+        scene
+            .add_shape(
+                drawcraft_scene::ShapeKind::Rectangle,
+                Rect::new(0., 0., 20000., 20.),
+            )
+            .unwrap();
+        let opts = Options::default();
+        assert!(encode(&scene, Format::Png, opts).is_err());
+        let svg = String::from_utf8(encode(&scene, Format::Svg, opts).unwrap()).unwrap();
+        assert!(svg.starts_with("<svg") && svg.contains("<path"));
     }
 }
