@@ -1628,3 +1628,51 @@ mod stability_text_selection_tests {
         assert!(e.scene().shapes().is_empty());
     }
 }
+
+#[cfg(test)]
+mod stability_small_body_tests {
+    use super::*;
+    use drawcraft_scene::ImageAsset;
+
+    /// Body drags must remain possible even when fixed-size resize hit boxes
+    /// overlap tiny object geometry at a low zoom.
+    #[test]
+    fn tiny_area_image_and_straight_pen_body_can_move() {
+        for kind in [ShapeKind::Rectangle, ShapeKind::Image, ShapeKind::Pen] {
+            let mut e = Engine::default();
+            let object = match kind {
+                ShapeKind::Image => e
+                    .add_image(
+                        ImageAsset::from_rgba(1, 1, vec![255; 4]).unwrap(),
+                        Rect::new(100., 100., 120., 102.),
+                    )
+                    .unwrap(),
+                ShapeKind::Pen => {
+                    e.begin_shape(kind, Point::new(100., 100.));
+                    e.update_shape(Point::new(120., 100.));
+                    e.finish_shape().unwrap()
+                }
+                _ => {
+                    e.begin_shape(kind, Point::new(100., 100.));
+                    e.update_shape(Point::new(120., 120.));
+                    e.finish_shape().unwrap()
+                }
+            };
+            e.set_selection_zoom(0.1);
+            let center = object.bounds.center();
+            // Pen creation does not select; first click selects, second moves.
+            e.begin_selection(center);
+            e.finish_selection_drag();
+            assert_eq!(e.selected(), Some(object.id));
+            e.begin_selection(center);
+            e.update_selection_drag(center + Point::new(50., 30.).to_vec2());
+            e.finish_selection_drag();
+            let actual = e.scene().shapes()[0];
+            assert_eq!(
+                actual.bounds,
+                object.bounds + Point::new(50., 30.).to_vec2(),
+                "{kind:?}"
+            );
+        }
+    }
+}

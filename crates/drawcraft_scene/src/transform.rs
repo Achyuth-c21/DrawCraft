@@ -96,6 +96,12 @@ impl SelectionMetrics {
     }
     /// Find the nearest handle within the fixed screen-space grab radius.
     pub fn hit_resize_handle(self, bounds: Rect, point: Point) -> Option<Corner> {
+        // Preserve the visible outline's constant size, but never let the
+        // enlarged external hit region consume the object's own interior.
+        // Small/zoomed-out objects must remain movable and text editable.
+        if bounds.contains(point) {
+            return None;
+        }
         Corner::ALL
             .into_iter()
             .filter_map(|corner| {
@@ -148,6 +154,10 @@ pub fn hit_resize_target(bounds: Rect, point: Point) -> Option<ResizeTarget> {
 impl SelectionMetrics {
     /// Check corners first, then the nearest edge within a five-point screen tolerance.
     pub fn hit_resize_target(self, bounds: Rect, point: Point) -> Option<ResizeTarget> {
+        // The same interior priority applies to the outline edges.
+        if bounds.contains(point) {
+            return None;
+        }
         if let Some(corner) = self.hit_resize_handle(bounds, point) {
             return Some(ResizeTarget::Corner(corner));
         }
