@@ -213,7 +213,15 @@ pub fn ellipse_sketch_paths(shape: crate::Shape, roughness: Roughness) -> Vec<Ve
                     let a = -FRAC_PI_2 + (TAU + overlap) * fraction + trace as f64 * 0.06;
                     let (sin, cos) = a.sin_cos();
                     let normal = kurbo::Vec2::new(cos * ry, sin * rx);
-                    let normal = normal / normal.hypot();
+                    // Kurbo's fast squared norm underflows for tiny ellipses
+                    // and overflows for huge ones. Use the robust scalar hypot,
+                    // with component division rather than a reciprocal multiply.
+                    let length = normal.x.hypot(normal.y);
+                    let normal = if length > 0. && length.is_finite() {
+                        kurbo::Vec2::new(normal.x / length, normal.y / length)
+                    } else {
+                        kurbo::Vec2::ZERO
+                    };
                     let wobble = (3. * a + trace_phase).sin() * 0.52
                         + (5. * a - trace_phase * 0.8).sin() * 0.30
                         + (8. * a + trace_phase * 0.6).sin() * 0.18;
@@ -316,6 +324,25 @@ pub fn hatch_segments(points: &[crate::Point], pattern: FillPattern) -> Vec<[cra
 mod ellipse_tests {
     use super::*;
     use crate::{Point, Rect, Shape, ShapeKind};
+
+    /// Even extreme finite ellipse dimensions must never emit non-finite points.
+    #[test]
+    fn ellipse_sketch_handles_extreme_finite_sizes() {
+        for size in [1e-200, 1e200] {
+            let shape = Shape {
+                id: 7,
+                kind: ShapeKind::Circle,
+                bounds: Rect::new(0., 0., size, size),
+                angle: 0.,
+            };
+            let paths = ellipse_sketch_paths(shape, Roughness::Cartoonist);
+            assert_eq!(paths.len(), 2);
+            assert!(
+                paths.iter().flatten().all(|p| p.is_finite()),
+                "ellipse {size:e}"
+            );
+        }
+    }
 
     /// The three modes produce distinct, repeatable traces without deforming the source bounds.
     #[test]
