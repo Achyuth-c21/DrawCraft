@@ -58,6 +58,14 @@ impl LibraryPanel {
     pub fn bounds(&self, screen: Rect, utility: Rect) -> Rect {
         let right = screen.right() - 24.;
         let top = utility.bottom() + 12.;
+        let width = WIDTH.min(screen.width() - 48.);
+        let available = screen.bottom() - 24. - top;
+        // The existing search and three-column controls need positive usable
+        // space. Like the bottom toolbar, hide rather than create invalid
+        // rectangles if the compositor forces an impossible viewport.
+        if width < 190. || available <= HEADER + PAD {
+            return Rect::NOTHING;
+        }
         let query = self.search.to_lowercase();
         let count = self
             .items
@@ -71,12 +79,8 @@ impl LibraryPanel {
             rows as f32 * CARD_HEIGHT + (rows - 1) as f32 * GAP
         };
         let notice = if self.notice.is_some() { 38. } else { 0. };
-        let height =
-            (HEADER + content + notice + PAD).min((screen.bottom() - 24. - top).max(HEADER + PAD));
-        Rect::from_min_size(
-            Pos2::new(right - WIDTH.min(screen.width() - 48.), top),
-            Vec2::new(WIDTH.min(screen.width() - 48.), height),
-        )
+        let height = (HEADER + content + notice + PAD).min(available);
+        Rect::from_min_size(Pos2::new(right - width, top), Vec2::new(width, height))
     }
 
     /// Keep naming/search keystrokes out of document shortcuts.
@@ -127,6 +131,19 @@ impl LibraryPanel {
             self.context = None;
             return;
         }
+        // A context menu with fixed controls cannot fit a smaller surface.
+        // Also discard a previously visible menu if a window resize clips it.
+        let size = Vec2::new(190., 48.);
+        if screen.width() < size.x || screen.height() < size.y {
+            self.context = None;
+            return;
+        }
+        if self
+            .context_bounds()
+            .is_some_and(|r| !screen.contains_rect(r))
+        {
+            self.context = None;
+        }
         let (right, primary, escape, pos) = ui.input(|i| {
             (
                 i.pointer.secondary_clicked(),
@@ -146,7 +163,6 @@ impl LibraryPanel {
             && !occupied.iter().any(|r| r.contains(pos))
         {
             self.context = canvas.library_selection(screen, pos).ok().map(|scene| {
-                let size = Vec2::new(190., 48.);
                 let at = Pos2::new(
                     pos.x.min(screen.right() - size.x),
                     pos.y.min(screen.bottom() - size.y),
@@ -192,8 +208,13 @@ impl LibraryPanel {
         let ctx = ui.ctx().clone();
         let mut insert = None;
         let mut delete = None;
-        if self.open {
-            let r = self.bounds(screen, utility);
+        // Reuse the same feasible rectangle as input exclusion; an impossible
+        // window must not allocate the hidden panel's widgets or textures.
+        if let Some(r) = self
+            .open
+            .then(|| self.bounds(screen, utility))
+            .filter(|r| r.is_positive())
+        {
             egui::Area::new(egui::Id::unique("drawcraft-library"))
                 .order(egui::Order::Foreground)
                 .fixed_pos(r.min)
@@ -574,6 +595,27 @@ fn thumbnail(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The compositor can force a surface below the normal application minimum.
+    #[test]
+    fn library_never_exceeds_forced_small_viewport() {
+        let panel = LibraryPanel::default();
+        for (width, height) in [
+            (1., 600.),
+            (40., 600.),
+            (480., 100.),
+            (480., 250.),
+            (960., 600.),
+        ] {
+            let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(width, height));
+            let utility = Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 60.));
+            let r = panel.bounds(screen, utility);
+            assert!(
+                r == Rect::NOTHING || (r.is_positive() && screen.contains_rect(r)),
+                "{width}×{height}: {r:?}"
+            );
+        }
+    }
     use drawcraft_scene::{Rect as WorldRect, ShapeKind};
 
     /// Real press/release on the approved grid inserts the stored scene, not a thumbnail.
