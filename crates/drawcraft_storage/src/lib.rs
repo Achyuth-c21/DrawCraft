@@ -131,8 +131,16 @@ fn write_atomic(path: &Path, value: &impl Serialize, replace: bool) -> Result<()
 /// is atomic and refuses every existing entry, including dangling symbolic links.
 /// If the filesystem cannot link files, fail closed rather than risking replacement.
 pub fn publish_atomic(temp: &Path, path: &Path, replace: bool) -> Result<(), String> {
-    // Explicit replacement retains the original atomic rename behavior.
+    // Explicit replacement is for regular files only. Renaming over a symlink
+    // destroys the link itself, not its target; reject special entries immediately
+    // before publication so desktop and CLI share the same replacement policy.
     if replace {
+        match fs::symlink_metadata(path) {
+            Ok(info) if !info.is_file() => return Err("Destination is not a regular file".into()),
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.to_string()),
+        }
         return fs::rename(temp, path).map_err(|e| e.to_string());
     }
     // Exclusive link creation fails if any entry exists, closing the check/save race.

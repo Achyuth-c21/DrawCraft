@@ -18,7 +18,40 @@ pub fn export_bounds(scene: &Scene) -> Option<Rect> {
         .shapes()
         .iter()
         .copied()
-        .map(rotated_extent)
+        .map(|shape| {
+            // Preserve the established padding for text, image and table content.
+            // A thick miter or rough arrow can exceed it; use the exact renderer
+            // path and stroke transform to include that ink rather than guessing
+            // a larger constant margin.
+            let mut extent = rotated_extent(shape);
+            vector_paths(
+                scene,
+                shape,
+                [0, 0, 0, 255],
+                1.,
+                |path, _, stroke, matrix| {
+                    let outline = if let Some(mut stroke) = stroke {
+                        // A solid stroke conservatively bounds every dash of the same path.
+                        stroke.dash = None;
+                        path.stroke(&stroke, 1.)
+                    } else {
+                        Some(path)
+                    };
+                    if let Some(path) = outline.and_then(|p| p.transform(matrix)) {
+                        let b = path.bounds();
+                        // Round outward to the world-pixel grid and allow antialias coverage.
+                        let ink = Rect::new(
+                            f64::from(b.left()).floor() - 1.,
+                            f64::from(b.top()).floor() - 1.,
+                            f64::from(b.right()).ceil() + 1.,
+                            f64::from(b.bottom()).ceil() + 1.,
+                        );
+                        extent = extent.union(ink);
+                    }
+                },
+            );
+            extent
+        })
         .reduce(|a, b| a.union(b))
 }
 

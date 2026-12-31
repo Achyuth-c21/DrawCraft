@@ -333,3 +333,70 @@ mod tests {
         assert!(encode(&Scene::default(), Format::Png, opts).is_err());
     }
 }
+
+#[cfg(test)]
+mod stability_export_tests {
+    use super::*;
+    use drawcraft_scene::{ObjectStyle, ShapeKind};
+
+    /// The exact thick triangle that historically lost 224 top-edge ink pixels
+    /// must be fully contained in the computed PNG and shared SVG view bounds.
+    #[test]
+    fn export_keeps_thick_miter_ink() {
+        let mut scene = Scene::default();
+        let triangle = scene
+            .add_shape(ShapeKind::Triangle, Rect::new(0., 0., 100., 175.))
+            .unwrap();
+        assert!(scene.set_style(
+            triangle.id,
+            ObjectStyle {
+                width: 32.,
+                ..Default::default()
+            }
+        ));
+        let opts = Options {
+            background: false,
+            ..Default::default()
+        };
+        for density in [1., 2., 3.] {
+            let r = bounds(&scene).unwrap();
+            let exported = raster(&scene, r, density, opts).unwrap();
+            let expanded = raster(&scene, r.inflate(80., 80.), density, opts).unwrap();
+            let nontransparent =
+                |pix: &Pixmap| pix.pixels().iter().filter(|p| p.alpha() > 0).count();
+            assert_eq!(
+                nontransparent(&exported),
+                nontransparent(&expanded),
+                "density {density}"
+            );
+        }
+    }
+
+    /// A forced desktop overwrite must never rename an output over a symlink.
+    #[cfg(unix)]
+    #[test]
+    fn export_preserves_existing_symbolic_link() {
+        let dir = std::env::temp_dir().join(format!(
+            "drawcraft-export-link-test-{}-{}",
+            std::process::id(),
+            TEMP_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&dir).unwrap();
+        let target = dir.join("target.png");
+        let link = dir.join("out.png");
+        fs::write(&target, b"keep").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let mut scene = Scene::default();
+        scene
+            .add_shape(ShapeKind::Rectangle, Rect::new(0., 0., 100., 100.))
+            .unwrap();
+        let result = save(&link, &scene, Format::Png, Options::default());
+        let linked = fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink();
+        let target_kept = fs::read(&target).unwrap() == b"keep";
+        fs::remove_dir_all(dir).unwrap();
+        assert!(result.is_err() && linked && target_kept);
+    }
+}
