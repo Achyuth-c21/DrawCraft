@@ -301,6 +301,23 @@ impl OutlinePen for GlyphPen<'_> {
     }
 }
 
+/// Select the shared standalone layout policy for both raster and SVG.
+pub(super) fn uses_paragraph_layout(text: &str, wrapped: bool, format: TextFormat) -> bool {
+    if wrapped || format != TextFormat::default() {
+        return true;
+    }
+    // A literal currency/escaped/unmatched dollar is not a parsed equation.
+    // Reuse the existing paragraph cache to detect real formulas so old
+    // unwrapped fitted text keeps its original geometry in both renderers.
+    text.contains('$')
+        && LAYOUT.with(|ctx| {
+            !ctx.borrow_mut()
+                .reflow_format(text, None, format)
+                .equations
+                .is_empty()
+        })
+}
+
 /// Render a standalone text box. Constrained boxes reflow at their fixed width without glyph scaling.
 pub(super) fn paint(
     pixmap: &mut Pixmap,
@@ -311,8 +328,8 @@ pub(super) fn paint(
     wrapped: bool,
     format: TextFormat,
 ) {
-    // Potential math uses the same reflow layout even for an unconstrained, default-format box.
-    if wrapped || format != TextFormat::default() || text.contains('$') {
+    // Actual math uses reflow even for an unconstrained, default-format box.
+    if uses_paragraph_layout(text, wrapped, format) {
         paint_layout(
             pixmap,
             text,
@@ -765,5 +782,42 @@ mod stability_alignment_tests {
                 .offset;
             assert!(wider > positions[2]);
         }
+    }
+}
+
+#[cfg(test)]
+mod stability_literal_dollar_tests {
+    use super::*;
+
+    /// A currency dollar in a legacy unwrapped box is ordinary fitted text,
+    /// not a reason to switch away from its existing geometry policy.
+    #[test]
+    fn literal_dollar_keeps_legacy_fitting() {
+        let mut scene = drawcraft_scene::Scene::default();
+        let source = "Price $5";
+        let shape = scene
+            .add_text(
+                source.into(),
+                drawcraft_scene::Rect::new(20., 20., 300., 100.),
+            )
+            .unwrap();
+        let mut actual = Pixmap::new(350, 140).unwrap();
+        let mut expected = Pixmap::new(350, 140).unwrap();
+        let mut ink = Paint::default();
+        ink.set_color_rgba8(20, 20, 20, 255);
+        paint(
+            &mut actual,
+            source,
+            shape,
+            &ink,
+            1.,
+            false,
+            TextFormat::default(),
+        );
+        paint_with_clip(&mut expected, source, shape, &ink, 1., None, None);
+        assert!(
+            actual.data() == expected.data(),
+            "literal dollar changed legacy fitted pixels"
+        );
     }
 }

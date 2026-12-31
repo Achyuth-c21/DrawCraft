@@ -20,6 +20,11 @@ enum EquationContent {
     Checkbox(bool),
 }
 
+// Use an internal alpha sentinel only in the cached layout. TeX color syntax
+// supplies a nonnegative alpha, so explicit black remains distinct from
+// inherited paragraph ink. The sentinel is replaced before SVG output.
+const INHERITED_INK: Color = Color::new(0., 0., 0., -1.);
+
 impl Equation {
     /// Invalid or incomplete formulas return None so the original source remains visible/editable.
     pub fn parse(source: &str, display: bool, size: f32) -> Option<Self> {
@@ -34,11 +39,14 @@ impl Equation {
             });
         }
         let nodes = ratex_parser::parse(source).ok()?;
-        let options = LayoutOptions::default().with_style(if display {
-            MathStyle::Display
-        } else {
-            MathStyle::Text
-        });
+        let options = LayoutOptions::default()
+            .with_style(if display {
+                MathStyle::Display
+            } else {
+                MathStyle::Text
+            })
+            // RaTeX's color provenance is retained in the cached display list.
+            .with_color(INHERITED_INK);
         let math = layout(&nodes, &options);
         // RaTeX validates resource use before flattening untrusted user input into render items.
         validate_layout(&math).ok()?;
@@ -93,7 +101,7 @@ impl Equation {
                 | DisplayItem::Rect { color, .. }
                 | DisplayItem::Path { color, .. } => color,
             };
-            if *color == Color::BLACK {
+            if *color == INHERITED_INK {
                 *color = ink;
             } else {
                 color.a *= ink.a;
@@ -196,12 +204,12 @@ pub fn paragraph(source: &str, size: f32) -> MathParagraph {
             }
             if bytes[end] == b'$' && unescaped(bytes, end) {
                 let double = bytes.get(end + 1) == Some(&b'$');
-                if double == display {
+                // An inline expression closes at the first unescaped dollar.
+                // A second adjacent dollar may open the next expression; only
+                // display math requires both dollars in its closing delimiter.
+                if !display || double {
                     closing = Some(end);
                     break;
-                }
-                if double {
-                    end += 1;
                 }
             }
             end += 1;
@@ -274,5 +282,39 @@ mod tests {
         assert_eq!(paragraph(invalid, 20.).text, invalid);
         let escaped = r"Price \$5";
         assert_eq!(paragraph(escaped, 20.).text, escaped);
+    }
+}
+
+#[cfg(test)]
+mod stability_color_provenance_tests {
+    use super::*;
+
+    /// Explicit TeX black must remain black, unlike inherited paragraph ink.
+    #[test]
+    fn explicit_black_is_not_recolored_with_paragraph() {
+        let ink = [0., 1., 0., 0.5];
+        let plain = Equation::parse("x", false, 20.).unwrap().svg(ink);
+        let explicit = Equation::parse(r"\textcolor{black}{x}", false, 20.)
+            .unwrap()
+            .svg(ink);
+        let red = Equation::parse(r"\textcolor{red}{x}", false, 20.)
+            .unwrap()
+            .svg(ink);
+        assert!(plain.contains("rgba(0,255,0,0.5)"), "{plain}");
+        assert!(explicit.contains("rgba(0,0,0,0.5)"), "{explicit}");
+        assert!(red.contains("rgba(255,0,0,0.5)"), "{red}");
+    }
+}
+
+#[cfg(test)]
+mod stability_adjacent_formula_tests {
+    use super::*;
+    #[test]
+    fn consecutive_inline_equations_preserve_both_boxes() {
+        let p = paragraph("$x$$y$", 20.);
+        assert_eq!(p.equations.len(), 2);
+        assert_eq!(p.text, "\u{fffc}\u{fffc}");
+        let p = paragraph("$x$$$y$$", 20.);
+        assert_eq!(p.equations.len(), 2);
     }
 }

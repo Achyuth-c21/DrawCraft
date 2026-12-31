@@ -190,8 +190,8 @@ pub fn render_svg_elements(scene: &Scene, theme: [u8; 4]) -> Result<String, Stri
             ShapeKind::Text => {
                 if let Some(source) = scene.text(shape.id) {
                     let wrapped = scene.text_wraps(shape.id);
-                    let fit =
-                        !wrapped && style.text == TextFormat::default() && !source.contains('$');
+                    // Keep the same actual-equation/fitted-text policy as raster output.
+                    let fit = !text_render::uses_paragraph_layout(source, wrapped, style.text);
                     text(
                         &mut out,
                         source,

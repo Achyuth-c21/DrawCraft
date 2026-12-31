@@ -679,6 +679,13 @@ fn in_math(before: &str) -> bool {
             mode = 0;
         }
         if bytes[i] == b'$' && super::unescaped(bytes, i) {
+            // Match paragraph parsing: an inline close consumes one dollar,
+            // even if the next dollar begins a new inline/display expression.
+            if mode == 1 {
+                mode = 0;
+                i += 1;
+                continue;
+            }
             let count = if bytes.get(i + 1) == Some(&b'$') {
                 2
             } else {
