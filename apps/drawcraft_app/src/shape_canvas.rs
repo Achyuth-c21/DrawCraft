@@ -16,8 +16,6 @@ use eframe::egui::{self, Color32, Pos2, Rect, Vec2};
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct RasterKey {
     revision: u64,
-    // Live path drafts use a different revision domain; do not confuse them with ordinary cached selections.
-    live_draft: bool,
     size: [u32; 2],
     origin: [u64; 2],
     density: u32,
@@ -1189,8 +1187,7 @@ impl ShapeCanvas {
         }
         // Drop the interaction caches when leaving live object selection; ordinary rendering is unchanged.
         self.interaction_overlay.clear();
-        // Cache the committed scene while drawing any shape; its transient geometry is painted below.
-        let live_draft = self.engine.is_shape_drawing();
+        // The same committed key is valid before, during and after a transient draft.
         let dpi = ui.ctx().pixels_per_point();
         let region = match self.raster_region {
             Some(region) if region.covers(view, dpi) => region,
@@ -1200,13 +1197,9 @@ impl ShapeCanvas {
         let density = region.density;
         let size = region.size;
         let key = RasterKey {
-            // Drafts advance only the live revision, preserving the background texture.
-            revision: if live_draft {
-                self.engine.interaction_layer_revision()
-            } else {
-                self.engine.revision()
-            },
-            live_draft,
+            // Only committed ink changes the background revision; draft geometry
+            // is painted separately and cannot force a cache-key switch.
+            revision: self.engine.revision(),
             size,
             origin: [region.origin.x.to_bits(), region.origin.y.to_bits()],
             density: density.to_bits(),
@@ -2633,9 +2626,8 @@ mod tests {
             drawcraft_scene::ImageAsset::from_rgba(2, 2, vec![255; 16]).unwrap(),
             drawcraft_scene::Rect::new(20., 20., 300., 250.),
         );
-        canvas
-            .engine
-            .begin_shape(ShapeKind::Arrow, Point::new(100., 100.));
+        // Warm the ordinary committed mixed-scene texture before the draft starts.
+        canvas.engine.clear_selection();
         let draw = |canvas: &mut ShapeCanvas| {
             let mut output = ctx.run_ui(
                 egui::RawInput {
@@ -2649,6 +2641,14 @@ mod tests {
             uploads
         };
         assert!(draw(&mut canvas) > 0);
+        canvas
+            .engine
+            .begin_shape(ShapeKind::Arrow, Point::new(100., 100.));
+        assert_eq!(
+            draw(&mut canvas),
+            0,
+            "starting a draft changes no committed ink"
+        );
         for offset in 1..=100 {
             canvas
                 .engine
@@ -2659,7 +2659,27 @@ mod tests {
                 "draft path must not upload a new canvas texture"
             );
         }
+        // Cancel and an invalid tap are also pure overlay changes.
+        canvas.engine.cancel_shape();
+        assert_eq!(draw(&mut canvas), 0, "cancel changes no committed ink");
+        canvas
+            .engine
+            .begin_shape(ShapeKind::Line, Point::new(100., 100.));
+        assert_eq!(draw(&mut canvas), 0);
+        assert!(canvas.engine.finish_shape().is_none());
+        assert_eq!(
+            draw(&mut canvas),
+            0,
+            "a rejected tap changes no committed ink"
+        );
+        // A completed arrow must still invalidate the committed texture.
+        canvas
+            .engine
+            .begin_shape(ShapeKind::Arrow, Point::new(100., 100.));
+        canvas.engine.update_shape(Point::new(500., 350.));
         assert!(canvas.engine.finish_shape().is_some());
+        canvas.engine.clear_selection();
+        assert!(draw(&mut canvas) > 0, "committed ink must render");
     }
 
     /// Real pointer clicks on the contextual control never deselect the canvas or start a marquee.

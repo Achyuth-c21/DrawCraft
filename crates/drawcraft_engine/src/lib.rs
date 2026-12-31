@@ -121,8 +121,8 @@ impl Engine {
         self.revision = self.revision.wrapping_add(1);
         // A connected arrow belongs to a surrounding render layer, not just the selected object.
         // Invalidate that layer only when an attachment actually moved.
-        // A drawing draft has not changed any committed body or arrow.
-        if self.drag.is_some() || !self.scene.refresh_connectors() {
+        // Drafts no longer call this committed-transform path.
+        if !self.scene.refresh_connectors() {
             self.live_motion_revision = self.live_motion_revision.wrapping_add(1);
         }
     }
@@ -363,17 +363,14 @@ impl Engine {
         if point.is_finite() {
             // Cancel either kind of selection drag before starting a new shape.
             self.cancel_selection_drag();
-            // A drawing gesture clears both forms of selection.
-            let selection_changed = self.selected.take().is_some() | self.clear_multi_selection();
+            // Selection chrome and the transient draft are separate from committed ink.
+            self.selected = None;
+            self.clear_multi_selection();
             // Pen accumulates an entire path; other tools retain their existing single drag.
             self.cancel_shape();
             if kind == ShapeKind::Pen {
                 self.pen = Some(PenDraft::new(point));
-                // Only clearing an existing selection changes the cached scene here;
-                // the live pen is painted directly and does not invalidate the texture.
-                if selection_changed {
-                    self.revision = self.revision.wrapping_add(1);
-                }
+                // Freehand, like other drafts, is painted directly above the committed scene.
                 return;
             }
             self.drag = Some(ShapeDrag {
@@ -382,7 +379,6 @@ impl Engine {
                 start: point,
                 end: point,
             });
-            self.revision = self.revision.wrapping_add(1);
         }
     }
 
@@ -398,8 +394,7 @@ impl Engine {
             && drag.end != point
         {
             drag.end = point;
-            // Paint each draft directly above the stationary layers.
-            self.transform_changed();
+            // The preview reads this draft directly; no scene pixels or connectors change.
         }
     }
 
@@ -407,15 +402,15 @@ impl Engine {
     pub fn finish_shape(&mut self) -> Option<Shape> {
         // Pen commits the complete stroke; keep it deselected so uninterrupted writing stays clear.
         if let Some(pen) = self.pen.take() {
-            self.revision = self.revision.wrapping_add(1);
             let before = self.scene.clone();
             let shape = self.scene.add_pen(pen.finish())?;
+            // Invalidate committed ink only after the scene accepted the stroke.
+            self.revision = self.revision.wrapping_add(1);
             self.history.record(before, &self.scene);
             return Some(shape);
         }
         let drag = self.drag.take()?;
         let before = self.scene.clone();
-        self.revision = self.revision.wrapping_add(1);
         // Pass the recorded kind and existing normalized bounds to the shared scene constructor.
         let rectangle = if drag.kind.is_segment() {
             // Preserve endpoint order (including horizontal, vertical and reverse drags).
@@ -439,7 +434,9 @@ impl Engine {
         } else {
             self.scene.add_shape(drag.kind, drag.bounds())?
         };
-        // The new object is immediately selected when the app returns to Select.
+        // A rejected tap never reaches here, so only actual new ink invalidates
+        // the stationary texture. The new object is immediately selected.
+        self.revision = self.revision.wrapping_add(1);
         self.history.record(before, &self.scene);
         self.selected = Some(rectangle.id);
         Some(rectangle)
@@ -447,11 +444,9 @@ impl Engine {
 
     /// Escape, a tool change, or loss of focus discards only the draft gesture.
     pub fn cancel_shape(&mut self) {
-        // Clear the live overlay independently; only an ordinary raster draft invalidates the cache.
+        // Both drafts are transient overlays; discarding them leaves committed ink unchanged.
         self.pen = None;
-        if self.drag.take().is_some() {
-            self.revision = self.revision.wrapping_add(1);
-        }
+        self.drag = None;
     }
 }
 
