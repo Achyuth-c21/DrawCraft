@@ -704,3 +704,26 @@ mod stability_caret_hit_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod stability_short_completion_tests {
+    use super::*;
+
+    #[test]
+    fn tiny_viewport_does_not_open_header_only_completion() {
+        let ctx = egui::Context::default();
+        let screen = UiRect::from_min_size(Pos2::ZERO, Vec2::new(100., 50.));
+        let mut editor = TextEditor::new(Point::new(10., 10.));
+        editor.content = r"$\fr".into();
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                focused: true,
+                ..Default::default()
+            },
+            |ui| editor.paint(ui, screen, Color32::BLACK),
+        );
+        out.textures_delta.clear();
+        assert!(!editor.autocomplete.open);
+    }
+}

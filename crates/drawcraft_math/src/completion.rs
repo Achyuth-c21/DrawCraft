@@ -10,18 +10,6 @@ pub struct Completion {
 
 /// Common engineering equations and symbols. Each example is checked against RaTeX in tests.
 const ENTRIES: &[Completion] = &[
-    // Use two templates for the single DrawCraft command so either state is discoverable.
-    // The existing math-context completion and preview paths handle both without new UI.
-    Completion {
-        command: "cb",
-        label: "Unchecked checkbox",
-        example: r"\cb{0}",
-    },
-    Completion {
-        command: "cb",
-        label: "Checked checkbox",
-        example: r"\cb{1}",
-    },
     Completion {
         command: "int",
         label: "Definite integral",
@@ -597,6 +585,18 @@ const ENTRIES: &[Completion] = &[
         label: "Capital Omega",
         example: r"\Omega",
     },
+    // Keep the ordinary command order for bare/single-letter searches.
+    // Exact cb queries still rank both DrawCraft checkbox state templates first.
+    Completion {
+        command: "cb",
+        label: "Unchecked checkbox",
+        example: r"\cb{0}",
+    },
+    Completion {
+        command: "cb",
+        label: "Checked checkbox",
+        example: r"\cb{1}",
+    },
 ];
 
 /// Match only at an unfinished math command, retaining the text before the last backslash.
@@ -635,7 +635,10 @@ pub fn matches(text: &str, word: &str, start: usize, end: usize) -> Vec<(String,
         .iter()
         .copied()
         .filter(|entry| {
-            entry.command.starts_with(prefix) || entry.label.to_ascii_lowercase().contains(&lower)
+            // A first letter means command prefix, not an unrelated label
+            // containing that letter. Longer queries retain descriptive search.
+            entry.command.starts_with(prefix)
+                || (prefix.len() > 1 && entry.label.to_ascii_lowercase().contains(&lower))
         })
         .collect();
     // Exact command matches first, then prefixes, then descriptive searches, preserving template order.
@@ -780,5 +783,22 @@ mod stability_completion_tests {
             assert_eq!(insertion, &format!("\\{command}"));
         }
         assert_eq!(matches(r"$\fr", r"\fr", 1, 4)[0].0, r"\frac{a}{b}");
+    }
+}
+
+#[cfg(test)]
+mod stability_completion_order_tests {
+    use super::*;
+
+    #[test]
+    fn bare_and_single_letter_queries_follow_command_order() {
+        let bare = matches(r"$\", r"\", 1, 2);
+        assert_ne!(bare[0].1.command, "cb");
+        let c = matches(r"$\c", r"\c", 1, 3);
+        assert!(c.iter().all(|(_, entry)| entry.command.starts_with('c')));
+        assert_ne!(c[0].1.command, "cb");
+        let exact = matches(r"$\cb", r"\cb", 1, 4);
+        assert_eq!(exact[0].1.command, "cb");
+        assert_eq!(exact[1].1.command, "cb");
     }
 }

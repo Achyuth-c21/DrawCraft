@@ -163,6 +163,11 @@ impl Autocomplete {
         let height = desired_height
             .min(if place_below { below } else { above })
             .max(1.);
+        // A header without even one result is not a usable suggestion menu.
+        // Keep ordinary editor input available until the viewport can fit a row.
+        if height < HEADER + PAD + ROW {
+            return output;
+        }
         let x = caret
             .left()
             .clamp(screen.left(), (screen.right() - width).max(screen.left()));
