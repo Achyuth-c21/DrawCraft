@@ -256,9 +256,10 @@ impl Engine {
         // Changing dimensions moves the rotation center. Match the existing
         // table reflow policy by translating the new center so the visible
         // rotated top-left stays fixed, rather than shifting the paragraph.
-        let center = transform::rotate_point(bounds.center(), shape.bounds.center(), shape.angle);
-        self.scene
-            .set_shape_bounds(id, bounds + (center - bounds.center()));
+        self.scene.set_shape_bounds(
+            id,
+            transform::reflow_bounds(shape.bounds, bounds, shape.angle),
+        );
         self.history.record(before, &self.scene);
         self.revision = self.revision.wrapping_add(1);
         true
@@ -1601,6 +1602,38 @@ mod property_tests {
 #[cfg(test)]
 mod stability_rotated_text_tests {
     use super::*;
+
+    /// Editing the measured paragraph length must preserve its visible rotated origin.
+    #[test]
+    fn rotated_text_content_preserves_world_anchor() {
+        let mut e = Engine::default();
+        let text = e
+            .add_text("Text".into(), Rect::new(100., 100., 200., 140.))
+            .unwrap();
+        e.scene
+            .set_shape_angle(text.id, std::f64::consts::FRAC_PI_2);
+        let original = e.scene.shapes()[0];
+        let anchor = |shape: Shape| {
+            transform::rotate_point(shape.bounds.origin(), shape.bounds.center(), shape.angle)
+        };
+        let before = anchor(original);
+        assert!(e.edit_text(
+            text.id,
+            "A longer text".into(),
+            Rect::new(100., 100., 300., 140.)
+        ));
+        let edited = e.scene.shapes()[0];
+        assert!(
+            anchor(edited).distance(before) < 1e-8,
+            "{before:?} -> {:?}",
+            anchor(edited)
+        );
+        assert_eq!(edited.angle, original.angle);
+        assert!(e.undo());
+        assert_eq!(e.scene.shapes()[0], original);
+        assert!(e.redo());
+        assert_eq!(e.scene.shapes()[0], edited);
+    }
 
     /// Formatting a rotated paragraph must not move its displayed top-left anchor.
     #[test]

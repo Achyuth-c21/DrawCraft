@@ -340,6 +340,12 @@ impl Scene {
         if !bounds.is_finite() || bounds.width() <= 0. || bounds.height() <= 0. {
             return false;
         }
+        // Remeasurement changes the rotation center. Preserve the displayed
+        // origin using the same local-to-world adjustment as formatting.
+        let bounds = transform::reflow_bounds(shape.bounds, bounds, shape.angle);
+        if !bounds.is_finite() || bounds.width() <= 0. || bounds.height() <= 0. {
+            return false;
+        }
         if shape.bounds == bounds && self.texts.get(&id).map(String::as_str) == Some(text.as_str())
         {
             return false;

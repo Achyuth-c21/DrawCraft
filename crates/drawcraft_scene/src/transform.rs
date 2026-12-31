@@ -201,3 +201,13 @@ pub fn rotate_point(point: Point, center: Point, angle: f64) -> Point {
         center.y + v.x * sin + v.y * cos,
     )
 }
+
+/// Convert remeasured local bounds to the rotated object's new center.
+/// This preserves the visible origin when text reflows or its formatting changes.
+pub fn reflow_bounds(original: Rect, measured: Rect, angle: f64) -> Rect {
+    if angle == 0. || original == measured {
+        return measured;
+    }
+    let center = rotate_point(measured.center(), original.center(), angle);
+    measured + (center - measured.center())
+}
