@@ -543,10 +543,7 @@ impl Engine {
                     });
                     return;
                 }
-            } else if let Some(target) = self
-                .selection_metrics
-                .hit_resize_target(original.bounds, local)
-            {
+            } else if let Some(target) = self.shape_resize_target(original, local) {
                 let resize = ResizeDrag {
                     original,
                     target,
@@ -744,12 +741,28 @@ impl Engine {
                     if r.kind.is_segment() {
                         return None;
                     }
-                    self.selection_metrics.hit_resize_target(
-                        r.bounds,
+                    self.shape_resize_target(
+                        *r,
                         transform::rotate_point(point, r.bounds.center(), -r.angle),
                     )
                 })
         })
+    }
+
+    /// Use identical resize targets for the cursor and press: text reflows
+    /// horizontally, so its unsupported vertical edges must not start a drag.
+    fn shape_resize_target(&self, shape: Shape, local: Point) -> Option<transform::ResizeTarget> {
+        self.selection_metrics
+            .hit_resize_target(shape.bounds, local)
+            .filter(|target| {
+                shape.kind != ShapeKind::Text
+                    || !matches!(
+                        target,
+                        transform::ResizeTarget::Edge(
+                            transform::Edge::Top | transform::Edge::Bottom
+                        )
+                    )
+            })
     }
 
     /// Report whether an open path handle is hovered or a vertex is being dragged.
@@ -1766,5 +1779,40 @@ mod stability_short_path_tests {
             );
             assert_eq!(actual.id, shape.id);
         }
+    }
+}
+
+#[cfg(test)]
+mod stability_text_resize_tests {
+    use super::*;
+
+    /// Narrow legacy text must not become a 16-point wrapped box on a purely
+    /// vertical corner motion; unsupported vertical edges must not advertise resize.
+    #[test]
+    fn narrow_text_vertical_only_drag_is_noop() {
+        let mut e = Engine::default();
+        let text = e
+            .add_text(".".into(), Rect::new(100., 100., 106., 124.))
+            .unwrap();
+        let corner = transform::corner_handle(text.bounds, transform::Corner::BottomRight);
+        let measure = |_: &str, _: Option<f64>, _: drawcraft_scene::style::TextFormat| (16., 24.);
+        e.begin_selection(corner);
+        e.update_formatted_text_resize(corner + Point::new(0., 1.).to_vec2(), measure);
+        e.finish_selection_drag();
+        assert_eq!(e.scene().shapes()[0].bounds, text.bounds);
+        assert!(!e.scene().text_wraps(text.id));
+    }
+
+    #[test]
+    fn text_top_edge_does_not_offer_vertical_resize() {
+        let mut e = Engine::default();
+        let text = e
+            .add_text("text".into(), Rect::new(100., 100., 240., 124.))
+            .unwrap();
+        let outline = transform::selection_bounds(text.bounds);
+        let top = Point::new(outline.center().x, outline.y0);
+        assert!(e.resize_target_at(top).is_none());
+        e.begin_selection(top);
+        assert!(!e.is_text_resizing());
     }
 }

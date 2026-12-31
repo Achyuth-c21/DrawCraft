@@ -55,6 +55,11 @@ impl ResizeDrag {
             | ResizeTarget::Edge(Edge::Right) => false,
             ResizeTarget::Edge(Edge::Top | Edge::Bottom) => return None,
         };
+        // Vertical-only motion must preserve even legacy text narrower than the
+        // minimum wrap width. Clamping first would create an unintended edit.
+        if delta.x.abs() < 1e-6 {
+            return Some(original);
+        }
         let width = (original.width() + if left { -delta.x } else { delta.x }).max(16.);
         // A return to the original width restores the press-time geometry.
         if (width - original.width()).abs() < 1e-6 {
