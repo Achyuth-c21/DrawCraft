@@ -262,14 +262,40 @@ impl Scene {
     /// Reject dangling or unsupported anchor references before opening an untrusted document.
     pub(crate) fn connectors_valid(&self) -> bool {
         self.connectors.iter().all(|(&id, anchors)| {
-            self.shapes
+            let Some(shape) = self
+                .shapes
                 .iter()
-                .any(|s| s.id == id && s.kind == ShapeKind::Arrow)
-                && *anchors != [None, None]
-                && anchors
-                    .iter()
-                    .flatten()
-                    .all(|a| self.anchor_position(*a).is_some())
+                .find(|s| s.id == id && s.kind == ShapeKind::Arrow)
+            else {
+                return false;
+            };
+            if *anchors == [None, None] {
+                return false;
+            }
+            let points = self.segment_points(*shape);
+            // A bound endpoint has two representations: visible path geometry
+            // and target-local anchor. Reject disagreement on load rather than
+            // silently jumping to the target when the first edit refreshes it.
+            // Permit only negligible floating-point coordinate/rotation noise.
+            [points.first(), points.last()]
+                .into_iter()
+                .zip(anchors)
+                .all(|(point, anchor)| {
+                    anchor.is_none_or(|anchor| {
+                        point
+                            .zip(self.anchor_position(anchor))
+                            .is_some_and(|(point, expected)| {
+                                let scale = point
+                                    .x
+                                    .abs()
+                                    .max(point.y.abs())
+                                    .max(expected.x.abs())
+                                    .max(expected.y.abs());
+                                let tolerance = 1e-8_f64.max(scale * f64::EPSILON * 32.);
+                                point.distance(expected) <= tolerance
+                            })
+                    })
+                })
         })
     }
 }
@@ -323,5 +349,46 @@ mod tests {
         assert!(point.distance(rotated) < 1e-8);
         assert_eq!(rotated_a.unwrap().anchor, a.anchor);
         assert!((rotated_a.unwrap().offset - a.offset).abs() < 1e-8);
+    }
+}
+
+#[cfg(test)]
+mod stability_attachment_tests {
+    use super::*;
+    use crate::{Rect, segment::Segment};
+
+    /// A native document with endpoint geometry inconsistent with its binding
+    /// must not validate and then jump to a different location on the first edit.
+    #[test]
+    fn validation_rejects_stale_bound_endpoint() {
+        let mut scene = Scene::default();
+        let target = scene
+            .add_shape(ShapeKind::Rectangle, Rect::new(0., 0., 100., 100.))
+            .unwrap();
+        let arrow = scene
+            .add_segment(
+                ShapeKind::Arrow,
+                Segment {
+                    start: Point::new(100., 50.),
+                    end: Point::new(200., 50.),
+                },
+            )
+            .unwrap();
+        assert!(scene.set_attachments(
+            arrow.id,
+            [
+                Some(Attachment {
+                    target: target.id,
+                    anchor: 1,
+                    offset: 0.5
+                }),
+                None
+            ]
+        ));
+        assert!(scene.validate().is_ok());
+        assert!(scene.set_shape_bounds(target.id, target.bounds + Point::new(20., 30.).to_vec2()));
+        assert!(scene.validate().is_err());
+        assert!(scene.refresh_connectors());
+        assert!(scene.validate().is_ok());
     }
 }
