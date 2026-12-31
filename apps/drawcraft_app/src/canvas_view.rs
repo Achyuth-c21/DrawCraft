@@ -132,16 +132,25 @@ pub(super) struct RasterRegion {
     viewport_size: [u32; 2],
 }
 impl RasterRegion {
-    pub fn for_view(view: View, dpi: f32) -> Self {
-        let screen_size = [
+    /// Uniformly fit the viewport to the graphics backend's actual texture
+    /// limit. Keep full density whenever only the optional overscan is too big.
+    fn fit_scale(screen_size: [u32; 2], limit: u32) -> f32 {
+        (limit as f32 / screen_size[0].max(screen_size[1]).max(1) as f32).min(1.)
+    }
+
+    pub fn for_view(view: View, dpi: f32, limit: u32) -> Self {
+        let limit = limit.max(1);
+        let viewport_size = [
             (view.screen.width() * dpi).ceil() as u32,
             (view.screen.height() * dpi).ceil() as u32,
         ];
+        let scale = Self::fit_scale(viewport_size, limit);
+        let screen_size = viewport_size.map(|n| ((n as f32 * scale).ceil() as u32).clamp(1, limit));
         // During zoom-out a sharp texture can run out of coverage. Fill a broad
         // world region at quarter density so newly visible ink appears immediately
         // without paying for a full-resolution viewport on successive input frames.
         if view.live_zoom {
-            let density = view.density(dpi) * 0.25;
+            let density = view.density(dpi) * scale * 0.25;
             let size = [
                 screen_size[0].div_ceil(2).max(1),
                 screen_size[1].div_ceil(2).max(1),
@@ -154,12 +163,13 @@ impl RasterRegion {
                 ),
                 size,
                 density,
-                viewport_size: screen_size,
+                viewport_size,
             };
         }
-        // Limit the extra margin to protect memory on large monitors.
-        let margin = [(screen_size[0] / 4).min(512), (screen_size[1] / 4).min(512)];
-        let density = view.density(dpi);
+        // Overscan is optional. Shrink it first so a viewport that fits at
+        // native density stays sharp without overflowing the GPU texture.
+        let margin = screen_size.map(|n| (n / 4).min(512).min((limit - n) / 2));
+        let density = view.density(dpi) * scale;
         let origin = Point::new(
             view.camera.origin.x - f64::from(margin[0] as f32 / density),
             view.camera.origin.y - f64::from(margin[1] as f32 / density),
@@ -171,7 +181,7 @@ impl RasterRegion {
                 screen_size[1] + 2 * margin[1],
             ],
             density,
-            viewport_size: screen_size,
+            viewport_size,
         }
     }
     pub fn world_rect(self) -> WorldRect {
@@ -183,17 +193,19 @@ impl RasterRegion {
             ),
         )
     }
-    pub fn covers(self, view: View, dpi: f32) -> bool {
+    pub fn covers(self, view: View, dpi: f32, limit: u32) -> bool {
         let visible = view.world_rect();
         let r = self.world_rect();
+        let viewport_size = [
+            (view.screen.width() * dpi).ceil() as u32,
+            (view.screen.height() * dpi).ceil() as u32,
+        ];
+        let wanted_density = view.density(dpi) * Self::fit_scale(viewport_size, limit.max(1));
         // Reuse any covering texture during navigation, regardless of zoom ratio.
         // On the first idle frame require the exact density again for crisp ink.
-        (self.density == view.density(dpi) || view.live_zoom)
-            && self.viewport_size
-                == [
-                    (view.screen.width() * dpi).ceil() as u32,
-                    (view.screen.height() * dpi).ceil() as u32,
-                ]
+        (self.density == wanted_density || view.live_zoom)
+            && self.size.iter().all(|n| *n <= limit.max(1))
+            && self.viewport_size == viewport_size
             && visible.x0 >= r.x0 - 1e-4
             && visible.y0 >= r.y0 - 1e-4
             && visible.x1 <= r.x1 + 1e-4
@@ -358,15 +370,33 @@ mod tests {
                 < 0.001
         );
     }
+    /// A real limited backend must fit both an oversized margin and a
+    /// viewport larger than its hardware limit while covering the world view.
+    #[test]
+    fn raster_region_respects_backend_texture_limit() {
+        for (width, height) in [(1600., 900.), (3000., 1800.)] {
+            let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(width, height));
+            let view = Camera::default().view(screen);
+            let region = RasterRegion::for_view(view, 1., 2048);
+            assert!(region.size.iter().all(|n| *n <= 2048));
+            assert!(region.covers(view, 1., 2048), "{region:?}");
+            if width <= 2048. {
+                assert_eq!(region.density, 1.);
+            } else {
+                assert!(region.density < 1.);
+            }
+        }
+    }
+
     #[test]
     fn overscan_reuses_region_during_small_pan() {
         let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800., 600.));
         let mut c = Camera::default();
-        let region = RasterRegion::for_view(c.view(screen), 1.);
+        let region = RasterRegion::for_view(c.view(screen), 1., 2048);
         c.pan(Vec2::new(50., 50.));
-        assert!(region.covers(c.view(screen), 1.));
+        assert!(region.covers(c.view(screen), 1., 2048));
         c.pan(Vec2::new(500., 500.));
-        assert!(!region.covers(c.view(screen), 1.));
+        assert!(!region.covers(c.view(screen), 1., 2048));
     }
 }
 

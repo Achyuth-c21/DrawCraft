@@ -1,5 +1,5 @@
 //! Desktop adapter for shape gestures and CPU-rendered scene presentation.
-//! Renamed from rectangle_canvas because all three shapes share this adapter.
+//! All document object types share the engine and canvas interaction adapter.
 
 use super::canvas_view::{Camera, RasterRegion, View};
 use super::interaction_overlay::{
@@ -870,7 +870,7 @@ impl ShapeCanvas {
         let view = self.view(screen);
         // Keep arrow snapping in fixed screen points during the drawing gesture, even after zooming.
         self.engine.set_selection_zoom(f64::from(view.camera.zoom));
-        // Replace the rectangle-only enable flag with the chosen shape; non-shape tools cancel drafts.
+        // Non-shape tools cancel any transient shape draft.
         let Some(kind) = kind else {
             self.engine.cancel_shape();
             return false;
@@ -892,7 +892,7 @@ impl ShapeCanvas {
                         // Forward the chosen shape kind with the same starting canvas point.
                         self.engine.begin_shape(kind, view.unproject(*pos));
                     }
-                    // The same draft update handles all three shapes, retaining original drag behavior.
+                    // The same draft update handles every pointer-drawn shape.
                     egui::Event::PointerMoved(pos) => {
                         self.engine.update_shape(view.unproject(*pos))
                     }
@@ -1206,9 +1206,11 @@ impl ShapeCanvas {
         self.interaction_overlay.clear();
         // The same committed key is valid before, during and after a transient draft.
         let dpi = ui.ctx().pixels_per_point();
+        // Respect the texture capacity reported by this backend, including headless tests.
+        let limit = ui.input(|i| u32::try_from(i.max_texture_side).unwrap_or(u32::MAX));
         let region = match self.raster_region {
-            Some(region) if region.covers(view, dpi) => region,
-            _ => RasterRegion::for_view(view, dpi),
+            Some(region) if region.covers(view, dpi, limit) => region,
+            _ => RasterRegion::for_view(view, dpi, limit),
         };
         self.raster_region = Some(region);
         let density = region.density;
@@ -1228,7 +1230,7 @@ impl ShapeCanvas {
         // Re-render only if the scene revision (including selection), viewport size,
         // display density, or theme color changed; otherwise reuse the previous texture.
         if self.key != Some(key) {
-            // Render all three shape kinds through the existing cached drawing layer.
+            // Render the scene through the existing cached drawing layer.
             // Cache only committed ink; the vector overlays below
             // avoids clearing, rasterizing and uploading the whole canvas per pointer sample.
             self.texture =
@@ -2158,14 +2160,33 @@ mod tests {
         }
     }
 
-    /// Read the actual user-selected native file, install it in desktop canvas state and
-    /// render it via the same entry point as the preview; never modify the source file.
+    /// Open a real native file and render it through the desktop canvas. The optional
+    /// user-supplied path remains read-only; normal CI generates a disposable fixture
+    /// rather than silently reporting success without any assertions.
     #[test]
     fn native_open_smoke_test() {
-        let Ok(path) = std::env::var("DRAWCRAFT_TEST_OPEN") else {
-            return;
+        let scene = if let Ok(path) = std::env::var("DRAWCRAFT_TEST_OPEN") {
+            drawcraft_storage::load(std::path::Path::new(&path)).unwrap()
+        } else {
+            let mut original = drawcraft_scene::Scene::default();
+            original
+                .add_text(
+                    "Voltage $V=IR$".into(),
+                    drawcraft_scene::Rect::new(20., 20., 200., 60.),
+                )
+                .unwrap();
+            let folder =
+                std::env::temp_dir().join(format!("drawcraft-canvas-smoke-{}", std::process::id()));
+            std::fs::create_dir(&folder).unwrap();
+            let path = folder.join("fixture.drawcraft");
+            drawcraft_storage::save(&path, &original).unwrap();
+            let loaded = drawcraft_storage::load(&path);
+            std::fs::remove_file(&path).unwrap();
+            std::fs::remove_dir(&folder).unwrap();
+            let loaded = loaded.unwrap();
+            assert_eq!(loaded, original);
+            loaded
         };
-        let scene = drawcraft_storage::load(std::path::Path::new(&path)).unwrap();
         let count = scene.shapes().len();
         assert!(count > 0);
         let mut canvas = ShapeCanvas::default();

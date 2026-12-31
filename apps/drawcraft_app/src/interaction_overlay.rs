@@ -77,9 +77,11 @@ impl InteractionOverlay {
         let view = view.into();
         let screen = view.screen;
         let dpi = ui.ctx().pixels_per_point();
+        // Respect the texture capacity reported by this backend, including headless tests.
+        let limit = ui.input(|i| u32::try_from(i.max_texture_side).unwrap_or(u32::MAX));
         let region = match self.region {
-            Some(region) if region.covers(view, dpi) => region,
-            _ => RasterRegion::for_view(view, dpi),
+            Some(region) if region.covers(view, dpi, limit) => region,
+            _ => RasterRegion::for_view(view, dpi, limit),
         };
         self.region = Some(region);
         let size = region.size;

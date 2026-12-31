@@ -99,8 +99,10 @@ pub struct Scene {
 }
 
 impl Shape {
-    /// Test the actual interior in local coordinates; bounding-box corners outside a
-    /// triangle or circle must not intercept clicks on objects behind them.
+    /// Test primitive geometry in local coordinates; bounding-box corners outside
+    /// triangles and ellipses do not intercept clicks. A Shape has no scene-owned
+    /// bend or freehand payload: callers must use Scene::shape_at_with_metrics
+    /// for authoritative picking of complete objects, including bent paths.
     pub fn contains(self, point: Point) -> bool {
         let p = transform::rotate_point(point, self.bounds.center(), -self.angle);
         // Open shapes use stroke proximity; their two-point local height is not a hit box.
@@ -634,5 +636,33 @@ mod stability_empty_text_tests {
         assert!(scene.text(text.id).is_none());
         assert!(scene.group_of(shape.id).is_none());
         assert!(scene.validate().is_ok());
+    }
+}
+
+#[cfg(test)]
+mod stability_bent_hit_tests {
+    use super::*;
+
+    /// Scene-aware hit testing must use stored path vertices, never the phantom chord.
+    #[test]
+    fn bent_path_uses_scene_owned_geometry() {
+        let mut scene = Scene::default();
+        let points = [
+            Point::new(20., 20.),
+            Point::new(60., 20.),
+            Point::new(60., 80.),
+        ];
+        let shape = scene
+            .add_segment(
+                ShapeKind::Line,
+                Segment {
+                    start: points[0],
+                    end: points[2],
+                },
+            )
+            .unwrap();
+        assert!(scene.set_polyline(shape.id, &points));
+        assert!(scene.shape_at(Point::new(40., 50.)).is_none());
+        assert_eq!(scene.shape_at(Point::new(60., 50.)).unwrap().id, shape.id);
     }
 }

@@ -578,7 +578,7 @@ impl Engine {
                 }
                 return;
             }
-            // The previously inactive circle now starts a center-pivot rotation gesture.
+            // The rotation handle starts a center-pivot rotation gesture.
             // The rotation circle remains only for closed area shapes.
             if !original.kind.is_segment()
                 && self
