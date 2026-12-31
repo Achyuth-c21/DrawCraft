@@ -862,6 +862,18 @@ impl ShapeCanvas {
             self.engine.cancel_shape();
             return true;
         }
+        // Area shapes need an intentional desktop drag, not sub-two-point
+        // pointer jitter. Measure it in logical screen units so zoom does not
+        // change the threshold; exact headless/CLI geometry remains unaffected.
+        if matches!(
+            kind,
+            ShapeKind::Rectangle | ShapeKind::Triangle | ShapeKind::Circle
+        ) && self.engine.preview().is_some_and(|(_, bounds, _)| {
+            bounds.width().hypot(bounds.height()) * f64::from(self.camera.zoom) < 2.
+        }) {
+            self.engine.cancel_shape();
+            return false;
+        }
         // Keep Pen active after a genuine stroke, and preserve the existing one-shot shape tools.
         self.engine.finish_shape().is_some() && kind != ShapeKind::Pen
     }
@@ -2877,5 +2889,52 @@ mod stability_collective_paint_tests {
             "collective warmup {warmup:?}, five move samples {samples:?}, release {final_frame:?}"
         );
         assert_eq!(samples.iter().map(|s| s.1).sum::<usize>(), 0);
+    }
+}
+
+#[cfg(test)]
+mod stability_pointer_threshold_tests {
+    use super::*;
+
+    /// The desktop's accidental pointer jitter is measured in logical screen
+    /// points, regardless of zoom. CLI geometry is not constrained by UI slop.
+    #[test]
+    fn area_click_jitter_does_not_create_specks() {
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800., 600.));
+        for zoom in [0.5, 1., 2.] {
+            let ctx = egui::Context::default();
+            let mut canvas = ShapeCanvas::default();
+            canvas.camera.zoom_at(screen, screen.min, zoom);
+            let start = Pos2::new(100., 100.);
+            let press = |pos, pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            for kind in [ShapeKind::Rectangle, ShapeKind::Triangle, ShapeKind::Circle] {
+                let mut frame = |events| {
+                    let mut out = ctx.run_ui(
+                        egui::RawInput {
+                            screen_rect: Some(screen),
+                            focused: true,
+                            events,
+                            ..Default::default()
+                        },
+                        |ui| {
+                            canvas.interact(ui, screen, &[], Some(kind));
+                        },
+                    );
+                    out.textures_delta.clear();
+                };
+                frame(vec![
+                    press(start, true),
+                    egui::Event::PointerMoved(start + Vec2::new(0.5, 0.5)),
+                ]);
+                frame(vec![press(start + Vec2::new(0.5, 0.5), false)]);
+            }
+            assert!(canvas.engine.scene().shapes().is_empty(), "zoom {zoom}");
+            assert!(!canvas.engine.can_undo());
+        }
     }
 }
