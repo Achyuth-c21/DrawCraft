@@ -530,6 +530,39 @@ mod tests {
     use crate::{Preview, render_scene};
     use drawcraft_scene::{Rect, Scene};
 
+    /// Verify both states actually paint through the shared scene renderer,
+    /// with equal paragraph dimensions and a larger filled area for the checked icon.
+    #[test]
+    fn checkbox_states_render_with_identical_layout() {
+        let unchecked = r"$\cb{0}$";
+        let checked = r"$\cb{1}$";
+        let (w, h) = measure_styled_text(unchecked, None, TextFormat::default());
+        assert_eq!(
+            (w, h),
+            measure_styled_text(checked, None, TextFormat::default())
+        );
+        let colored_pixels = |source: &str| {
+            let mut scene = Scene::default();
+            scene
+                .add_text(source.into(), Rect::new(10., 10., 10. + w, 10. + h))
+                .unwrap();
+            let rendered =
+                render_scene(&scene, None, None, 80, 80, 1., [85, 127, 186, 255]).unwrap();
+            // RGBA pixels are fixed four-byte slices; count actual colored ink.
+            rendered
+                .data()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|pixel| pixel[3] > 127 && pixel[2] > pixel[0])
+                .count()
+        };
+        let empty = colored_pixels(unchecked);
+        let filled = colored_pixels(checked);
+        assert!(empty > 0);
+        assert!(filled > empty);
+    }
+
     /// Rebreaking cached shaped text exactly matches independently shaped reference layouts.
     #[test]
     fn cached_reflow_matches_reference() {
