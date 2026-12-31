@@ -651,3 +651,56 @@ mod stability_undo_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod stability_caret_hit_tests {
+    use super::super::canvas_view::Camera;
+    use super::*;
+
+    /// Low-zoom editor corner hit targets may overlap the glyph area, but a
+    /// text-body click must remain a caret action rather than a resize.
+    #[test]
+    fn tiny_text_body_click_keeps_editing() {
+        let screen = UiRect::from_min_size(Pos2::ZERO, Vec2::new(800., 600.));
+        for (zoom, text) in [(0.25, "Hi"), (0.1, ".")] {
+            let ctx = egui::Context::default();
+            let view = Camera {
+                origin: Point::ZERO,
+                zoom,
+            }
+            .view(screen);
+            let mut editor = TextEditor::new(Point::new(100., 100.));
+            editor.content = text.into();
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    focused: true,
+                    ..Default::default()
+                },
+                |ui| editor.paint(ui, view, Color32::BLACK),
+            );
+            out.textures_delta.clear();
+            let pos = view.project(editor.selection_bounds.unwrap().center());
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    focused: true,
+                    events: vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed: true,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ui| {
+                    assert!(matches!(editor.action(ui, view), EditAction::Continue));
+                },
+            );
+            out.textures_delta.clear();
+        }
+    }
+}

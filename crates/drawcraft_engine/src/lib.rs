@@ -1719,3 +1719,36 @@ mod stability_stroke_hit_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod stability_short_path_tests {
+    use super::*;
+
+    /// Closely spaced visible vertices/midpoints must leave a body-drag region.
+    #[test]
+    fn short_selected_path_can_move_between_handles() {
+        for (length, zoom) in [(12., 1.), (100., 0.1)] {
+            let mut e = Engine::default();
+            e.begin_shape(ShapeKind::Line, Point::new(100., 100.));
+            e.update_shape(Point::new(100. + length, 100.));
+            let shape = e.finish_shape().unwrap();
+            e.set_selection_zoom(zoom);
+            let start = Point::new(100. + length / 4., 100.);
+            let delta = Point::new(40., 30.);
+            e.begin_selection(start);
+            e.update_selection_drag(start + delta.to_vec2());
+            e.finish_selection_drag();
+            let actual = e.scene().shapes()[0];
+            let points = e.scene().segment_points(actual);
+            assert!(
+                points[0].distance(Point::new(140., 130.)) < 1e-8,
+                "{points:?}"
+            );
+            assert!(
+                points[1].distance(Point::new(140. + length, 130.)) < 1e-8,
+                "{points:?}"
+            );
+            assert_eq!(actual.id, shape.id);
+        }
+    }
+}

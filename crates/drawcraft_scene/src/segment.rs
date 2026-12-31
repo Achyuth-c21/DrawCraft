@@ -23,33 +23,40 @@ pub fn hit_handle(points: &[Point], point: Point) -> Option<PathHandle> {
 
 /// Hit-test path handles with a world radius derived from the current viewport zoom.
 pub fn hit_handle_at_radius(points: &[Point], point: Point, radius: f64) -> Option<PathHandle> {
-    // Search borrowed vertices/midpoints directly, keeping vertex priority at all zoom levels.
-    fn nearest(
-        centers: impl Iterator<Item = (usize, Point)>,
-        point: Point,
-        radius: f64,
-    ) -> Option<usize> {
+    // Search vertices and midpoints without allocation. For short segments the
+    // usual fixed screen hit radius overlaps every other target and consumes
+    // the entire stroke. Cap only the hit area by local spacing, leaving a
+    // body-drag gap between vertex and midpoint; visual handles stay unchanged.
+    fn nearest(centers: impl Iterator<Item = (usize, Point, f64)>, point: Point) -> Option<usize> {
         centers
-            .filter_map(|(i, p)| {
+            .filter_map(|(i, p, limit)| {
                 let distance = p.distance(point);
-                (distance <= radius).then_some((i, distance))
+                (distance <= limit).then_some((i, distance))
             })
             .min_by(|a, b| a.1.total_cmp(&b.1))
             .map(|(i, _)| i)
     }
-    nearest(points.iter().copied().enumerate(), point, radius)
-        .map(PathHandle::Vertex)
-        .or_else(|| {
-            nearest(
-                points
-                    .windows(2)
-                    .enumerate()
-                    .map(|(i, p)| (i, p[0].midpoint(p[1]))),
-                point,
-                radius,
-            )
-            .map(PathHandle::Midpoint)
-        })
+    nearest(
+        points.iter().copied().enumerate().map(|(i, p)| {
+            let previous = i
+                .checked_sub(1)
+                .map_or(f64::INFINITY, |j| p.distance(points[j]));
+            let next = points.get(i + 1).map_or(f64::INFINITY, |q| p.distance(*q));
+            (i, p, radius.min(previous.min(next) / 6.))
+        }),
+        point,
+    )
+    .map(PathHandle::Vertex)
+    .or_else(|| {
+        nearest(
+            points
+                .windows(2)
+                .enumerate()
+                .map(|(i, p)| (i, p[0].midpoint(p[1]), radius.min(p[0].distance(p[1]) / 6.))),
+            point,
+        )
+        .map(PathHandle::Midpoint)
+    })
 }
 
 impl Segment {
@@ -160,5 +167,25 @@ mod tests {
                 .is_none()
         );
         assert_eq!(scene.shapes().len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod stability_midpoint_hit_tests {
+    use super::*;
+
+    /// At low zoom the vertex radius has to respect local path spacing so the
+    /// actual midpoint remains selectable instead of matching an endpoint.
+    #[test]
+    fn closely_spaced_midpoint_remains_its_own_target() {
+        let points = [Point::new(0., 0.), Point::new(100., 0.)];
+        assert_eq!(
+            hit_handle_at_radius(&points, Point::new(50., 0.), 70.),
+            Some(PathHandle::Midpoint(0))
+        );
+        assert_eq!(
+            hit_handle_at_radius(&points, Point::new(25., 0.), 70.),
+            None
+        );
     }
 }
