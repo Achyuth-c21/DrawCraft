@@ -498,7 +498,7 @@ impl Engine {
                     .hit_resize_handle(original.bounds, local)
                     .is_none()
                 && let Some(table) = self.scene.table(original.id)
-                && let Some(divider) = table.divider_at(original, point)
+                && let Some(divider) = table.divider_at(original, point, self.selection_metrics)
             {
                 self.table_drag = Some(TableDrag::new(
                     original,
@@ -840,7 +840,11 @@ impl Engine {
             {
                 return None;
             }
-            if let Some(divider) = self.scene.table(shape.id)?.divider_at(shape, point) {
+            if let Some(divider) =
+                self.scene
+                    .table(shape.id)?
+                    .divider_at(shape, point, self.selection_metrics)
+            {
                 return Some((shape, divider));
             }
         }
@@ -848,7 +852,12 @@ impl Engine {
             if shape.kind != ShapeKind::Table || self.scene.group_of(shape.id).is_some() {
                 return None;
             }
-            return Some((shape, self.scene.table(shape.id)?.divider_at(shape, point)?));
+            return Some((
+                shape,
+                self.scene
+                    .table(shape.id)?
+                    .divider_at(shape, point, self.selection_metrics)?,
+            ));
         }
         // If no object covers the point, allow the border's small outside grab area.
         self.scene
@@ -859,7 +868,7 @@ impl Engine {
             .find_map(|shape| {
                 self.scene
                     .table(shape.id)?
-                    .divider_at(*shape, point)
+                    .divider_at(*shape, point, self.selection_metrics)
                     .map(|d| (*shape, d))
             })
     }
@@ -1558,5 +1567,35 @@ mod stability_rotated_text_tests {
         assert!(before.distance(after) < 1e-8, "{before:?} -> {after:?}");
         assert!(e.undo());
         assert_eq!(e.scene.shapes()[0], original);
+    }
+}
+
+#[cfg(test)]
+mod stability_divider_tests {
+    use super::*;
+
+    /// Divider hit distance is a fixed screen tolerance: at 500% a pointer
+    /// twenty logical points from the table border cannot grab that divider.
+    #[test]
+    fn table_divider_hit_respects_zoom() {
+        let mut e = Engine::default();
+        let table = e
+            .add_table(2, 2, Rect::new(100., 100., 300., 230.))
+            .unwrap();
+        let y = table.bounds.y0 + table.bounds.height() * 0.25;
+        e.set_selection_zoom(5.);
+        assert!(
+            e.table_divider_at(Point::new(table.bounds.x0 - 4., y))
+                .is_none()
+        );
+        assert!(
+            e.table_divider_at(Point::new(table.bounds.x0 + 4., y))
+                .is_none()
+        );
+        e.set_selection_zoom(1.);
+        assert_eq!(
+            e.table_divider_at(Point::new(table.bounds.x0 + 3., y)),
+            Some(Divider::Left)
+        );
     }
 }

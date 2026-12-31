@@ -423,15 +423,22 @@ impl Table {
     }
 
     /// Hit both inner and outer grid lines; the thin outside margin also covers the selection outline.
-    pub fn divider_at(&self, shape: Shape, point: Point) -> Option<Divider> {
+    pub fn divider_at(
+        &self,
+        shape: Shape,
+        point: Point,
+        metrics: transform::SelectionMetrics,
+    ) -> Option<Divider> {
         let b = shape.bounds;
         let p = transform::rotate_point(point, b.center(), -shape.angle);
-        // Restrict hits to the table and its selection padding, not arbitrary blank canvas.
-        if !b.inflate(5., 5.).contains(p) {
+        // Convert both padding and divider radius from logical screen points.
+        // A fixed world radius swallowed cell/blank-space clicks at high zoom.
+        let padding = metrics.world_size(5.);
+        if !b.inflate(padding, padding).contains(p) {
             return None;
         }
         let mut nearest = None;
-        let mut tolerance = Self::DIVIDER_HIT_RADIUS;
+        let mut tolerance = metrics.world_size(Self::DIVIDER_HIT_RADIUS);
         let mut consider = |d: Divider, distance: f64| {
             if distance < tolerance {
                 tolerance = distance;
