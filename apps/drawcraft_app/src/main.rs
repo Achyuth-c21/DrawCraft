@@ -57,7 +57,8 @@ const TITLE_WIDTH: f32 = 252.0;
 const MENU_WIDTH: f32 = 48.0 + 2.0 * PAD;
 const UTILITY_WIDTH: f32 = 2.0 * PAD + 4.0 * BUTTON_W + 3.0 * GAP;
 // Hide the title only when there is too little room for a useful text fragment.
-const MIN_TITLE_WITH_TEXT: f32 = 104.0;
+// Leave enough room for a meaningful name fragment beside the menu icon.
+const MIN_TITLE_WITH_TEXT: f32 = 132.0;
 // Compact only the horizontal width of the 16 top tool and utility buttons.
 // Keep their normal height and the approved gaps; compact icons only below this threshold.
 const MIN_BUTTON_W: f32 = 44.0;
@@ -353,6 +354,10 @@ fn title_label(
         while !label.is_empty() && !fits(&format!("{label}…")) {
             label.pop();
         }
+        // An ellipsis with no filename characters communicates nothing.
+        if label.is_empty() {
+            return;
+        }
         label.push('…');
     }
     if fits(&label) {
@@ -411,6 +416,14 @@ fn toolbar_layout(screen: Rect) -> [Rect; 3] {
 
 /// Bottom controls occupy exactly their visible rectangles; leave the gap as canvas.
 fn bottom_panel_rects(screen: Rect) -> [Rect; 2] {
+    // The native minimum normally prevents this. If a compositor forces an
+    // impossibly small viewport, hide bottom controls rather than drawing
+    // clipped buttons over the top toolbar. Keyboard actions still work.
+    if screen.width() < 2. * MARGIN + 194. + 12. + 129.
+        || screen.height() < 2. * MARGIN + 120. + GAP
+    {
+        return [Rect::NOTHING; 2];
+    }
     let zoom = Rect::from_min_size(
         Pos2::new(screen.left() + MARGIN, screen.bottom() - MARGIN - 60.),
         Vec2::new(194., 60.),
@@ -442,6 +455,11 @@ fn tool_dividers(panel: Rect, button_width: f32, scale: f32) -> impl Iterator<It
 
 // eframe provides the window and UI frame; the engine owns editing logic.
 impl eframe::App for DrawCraft {
+    /// Keep the window clear pass consistent with DrawCraft's selected canvas theme.
+    fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
+        Palette::new(self.dark).canvas.to_normalized_gamma_f32()
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let colors = Palette::new(self.dark);
         let screen = ui.max_rect();
@@ -807,7 +825,9 @@ impl eframe::App for DrawCraft {
         }
         self.paint_tools_panel(ui, tools_rect, colors, button_width, scale);
         self.paint_utility_panel(ui, utility_rect, colors, button_width, scale);
-        self.paint_bottom_panels(ui, screen, colors, zoom_rect, history_rect);
+        if zoom_rect.is_positive() {
+            self.paint_bottom_panels(ui, screen, colors, zoom_rect, history_rect);
+        }
         // Paint the approved Library on top of the canvas and dispatch insertion through the engine.
         if !self.export.open()
             && let Some(fragment) = self.library.paint(ui, screen, utility_rect, colors)
@@ -1095,7 +1115,7 @@ impl DrawCraft {
             (Icon::Library, "Library", self.library.open),
             (
                 if self.dark { Icon::Sun } else { Icon::Moon },
-                "Dark mode",
+                if self.dark { "Light mode" } else { "Dark mode" },
                 self.dark,
             ),
             (Icon::Export, "Export", self.export.open()),
@@ -1125,7 +1145,16 @@ impl DrawCraft {
                         }
                     }
 
-                    Icon::Sun | Icon::Moon => self.dark = !self.dark,
+                    Icon::Sun | Icon::Moon => {
+                        self.dark = !self.dark;
+                        // Native popups, tooltips and editors follow the app's
+                        // chosen theme instead of an unrelated system default.
+                        ui.ctx().set_theme(if self.dark {
+                            egui::Theme::Dark
+                        } else {
+                            egui::Theme::Light
+                        });
+                    }
                     _ => {}
                 }
             }
@@ -1206,6 +1235,13 @@ impl DrawCraft {
 /// Load the approved Inter faces before the first frame is presented.
 fn configure_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
+    // The named Inter faces need the same fallback chain as native proportional
+    // text, so unsupported characters do not become missing glyphs in labels.
+    let fallback = fonts
+        .families
+        .get(&egui::FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_default();
     for (name, bytes) in [
         (
             "Inter Regular",
@@ -1224,9 +1260,11 @@ fn configure_fonts(ctx: &egui::Context) {
             name.to_owned(),
             Arc::new(egui::FontData::from_static(bytes)),
         );
+        let mut family = vec![name.to_owned()];
+        family.extend(fallback.iter().cloned());
         fonts
             .families
-            .insert(egui::FontFamily::Name(name.into()), vec![name.to_owned()]);
+            .insert(egui::FontFamily::Name(name.into()), family);
     }
     // Put Inter first while keeping egui's fallback fonts for unsupported glyphs.
     fonts
@@ -1267,6 +1305,8 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(|cc| {
             configure_fonts(&cc.egui_ctx);
+            // DrawCraft starts in its approved light theme, including native widgets.
+            cc.egui_ctx.set_theme(egui::Theme::Light);
             // Ctrl+plus/minus/zero belongs to the canvas, never the floating interface.
             cc.egui_ctx
                 .options_mut(|options| options.zoom_with_keyboard = false);
@@ -1552,5 +1592,62 @@ mod stability_bottom_gap_tests {
         assert_eq!(panels[1].left() - panels[0].right(), 12.);
         assert!(!panels.iter().any(|r| r.contains(point)));
         assert!(panels[0].union(panels[1]).contains(point));
+    }
+}
+
+#[cfg(test)]
+mod stability_ui_consistency_tests {
+    use super::*;
+
+    #[test]
+    fn named_inter_families_retain_glyph_fallbacks() {
+        let ctx = egui::Context::default();
+        configure_fonts(&ctx);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.fonts(|f| {
+                for name in ["Inter Regular", "Inter Medium", "Inter SemiBold"] {
+                    let family = f
+                        .definitions()
+                        .families
+                        .get(&egui::FontFamily::Name(name.into()))
+                        .unwrap();
+                    assert_eq!(family.first().unwrap(), name);
+                    assert!(family.len() > 1, "{name} has no fallback");
+                }
+            });
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn forced_tiny_bottom_panels_do_not_overlap_or_clip() {
+        for (w, h) in [(340., 360.), (928., 150.)] {
+            let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h));
+            let panels = bottom_panel_rects(screen);
+            let top = toolbar_layout(screen);
+            assert!(panels.iter().all(|p| !p.is_positive()
+                || (screen.contains_rect(*p) && top.iter().all(|t| !p.intersects(*t)))));
+        }
+    }
+
+    #[test]
+    fn title_never_paints_a_bare_ellipsis() {
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            title_label(
+                ui.painter(),
+                Pos2::new(100., 100.),
+                "Untitled",
+                FontId::proportional(16.),
+                Color32::BLACK,
+                20.,
+            );
+        });
+        out.textures_delta.clear();
+        assert!(
+            !out.shapes
+                .iter()
+                .any(|s| matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()=="…"))
+        );
     }
 }
