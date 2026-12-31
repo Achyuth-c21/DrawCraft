@@ -10,6 +10,18 @@ pub struct Completion {
 
 /// Common engineering equations and symbols. Each example is checked against RaTeX in tests.
 const ENTRIES: &[Completion] = &[
+    // Use two templates for the single DrawCraft command so either state is discoverable.
+    // The existing math-context completion and preview paths handle both without new UI.
+    Completion {
+        command: "cb",
+        label: "Unchecked checkbox",
+        example: r"\cb{0}",
+    },
+    Completion {
+        command: "cb",
+        label: "Checked checkbox",
+        example: r"\cb{1}",
+    },
     Completion {
         command: "int",
         label: "Definite integral",
@@ -688,6 +700,19 @@ mod tests {
                 entry.example
             );
         }
+    }
+
+    /// Both checkbox templates appear for the exact command and preserve math context.
+    #[test]
+    fn checkbox_completion_offers_both_states() {
+        let suggestions = matches(r"$\cb", r"\cb", 1, 4);
+        let states = suggestions
+            .iter()
+            .filter(|(_, e)| e.command == "cb")
+            .map(|(insertion, _)| insertion.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(states, [r"\cb{0}", r"\cb{1}"]);
+        assert!(matches(r"\cb", r"\cb", 0, 3).is_empty());
     }
 
     /// Only math commands are completed, including Unicode and descriptive search.

@@ -10,14 +10,28 @@ use ratex_types::{
 /// The sized equation owns a reusable vector display list, not a screenshot of the formula.
 #[derive(Debug, Clone)]
 pub struct Equation {
-    list: DisplayList,
+    content: EquationContent,
     size: f32,
 }
+/// A checkbox is DrawCraft inline content, not a new RaTeX macro or font glyph.
+#[derive(Debug, Clone)]
+enum EquationContent {
+    Math(DisplayList),
+    Checkbox(bool),
+}
+
 impl Equation {
     /// Invalid or incomplete formulas return None so the original source remains visible/editable.
     pub fn parse(source: &str, display: bool, size: f32) -> Option<Self> {
         if source.trim().is_empty() || !size.is_finite() || size <= 0. {
             return None;
+        }
+        // Recognize only the exact two chosen commands; ordinary math remains RaTeX's job.
+        if let Some(checked) = checkbox_state(source) {
+            return Some(Self {
+                content: EquationContent::Checkbox(checked),
+                size,
+            });
         }
         let nodes = ratex_parser::parse(source).ok()?;
         let options = LayoutOptions::default().with_style(if display {
@@ -37,23 +51,40 @@ impl Equation {
         {
             return None;
         }
-        Some(Self { list, size })
+        Some(Self {
+            content: EquationContent::Math(list),
+            size,
+        })
     }
     /// Pixel metrics use ordinary text's font size as the em, including both ascent and descent.
     pub fn width(&self) -> f32 {
-        (self.list.width * f64::from(self.size)) as f32
+        match &self.content {
+            EquationContent::Math(list) => (list.width * f64::from(self.size)) as f32,
+            // Both states have identical metrics so toggling never reflows a paragraph.
+            EquationContent::Checkbox(_) => self.size,
+        }
     }
     pub fn height(&self) -> f32 {
-        (self.list.total_height() * f64::from(self.size)) as f32
+        match &self.content {
+            EquationContent::Math(list) => (list.total_height() * f64::from(self.size)) as f32,
+            EquationContent::Checkbox(_) => self.size,
+        }
     }
     pub fn baseline(&self) -> f32 {
-        (self.list.height * f64::from(self.size)) as f32
+        match &self.content {
+            EquationContent::Math(list) => (list.height * f64::from(self.size)) as f32,
+            EquationContent::Checkbox(_) => self.size * 0.8,
+        }
     }
 
     /// Generate self-contained vector glyphs using the embedded KaTeX font outlines.
     /// Use the surrounding text ink for default-color glyphs and preserve explicit TeX colors.
     pub fn svg(&self, rgba: [f32; 4]) -> String {
-        let mut list = self.list.clone();
+        let mut list = match &self.content {
+            EquationContent::Math(list) => list.clone(),
+            // Draw the chosen FigCraft filled design, using the surrounding ink as its fill.
+            EquationContent::Checkbox(checked) => return checkbox_svg(*checked, rgba),
+        };
         let ink = Color::new(rgba[0], rgba[1], rgba[2], rgba[3]);
         for item in &mut list.items {
             let color = match item {
@@ -78,6 +109,39 @@ impl Equation {
             },
         )
     }
+}
+
+/// Only exact commands are interactive; malformed or ordinary TeX stays untouched.
+fn checkbox_state(source: &str) -> Option<bool> {
+    match source {
+        r"\cb{0}" => Some(false),
+        r"\cb{1}" => Some(true),
+        _ => None,
+    }
+}
+
+/// Render the C/D design with a rounded outline or solid fill and a contrasting tick.
+/// The fixed vector view box keeps small and large text equally sharp.
+fn checkbox_svg(checked: bool, rgba: [f32; 4]) -> String {
+    let [r, g, b, alpha] = rgba;
+    let rgb = [r, g, b].map(|v| (v.clamp(0., 1.) * 255.).round() as u8);
+    let ink = format!("#{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2]);
+    let tick = if 0.299 * r + 0.587 * g + 0.114 * b > 0.55 {
+        "#202124"
+    } else {
+        "#ffffff"
+    };
+    let fill = if checked { ink.as_str() } else { "none" };
+    let mark = if checked {
+        format!(
+            r#"<path d="M 7 16 L 13 22 L 25 10" fill="none" stroke="{tick}" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>"#
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32"><g opacity="{alpha}"><rect x="1.5" y="1.5" width="29" height="29" rx="5" fill="{fill}" stroke="{ink}" stroke-width="2"/>{mark}</g></svg>"#
+    )
 }
 
 /// A private layout-only string with one object replacement character per valid equation.
@@ -169,6 +233,24 @@ pub fn paragraph(source: &str, size: f32) -> MathParagraph {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Checkboxes share identical metrics and coexist with ordinary math and prose.
+    /// The user changes the source digit; no separate interactive state is stored.
+    #[test]
+    fn checkbox_commands_preserve_layout() {
+        let source = r"α $\cb{0}$ math $x^2$ $\cb{1}$";
+        let p = paragraph(source, 20.);
+        assert_eq!(p.equations.len(), 3);
+        let a = &p.equations[0].equation;
+        let b = &p.equations[2].equation;
+        assert_eq!(
+            (a.width(), a.height(), a.baseline()),
+            (b.width(), b.height(), b.baseline())
+        );
+        assert!(!a.svg([0., 0., 0., 1.]).contains("<path"));
+        assert!(b.svg([0., 0., 0., 1.]).contains("<path"));
+        assert_eq!(paragraph(r"$\cb{2}$", 20.).text, r"$\cb{2}$");
+        assert_eq!(paragraph(r"\cb{0}", 20.).text, r"\cb{0}");
+    }
     #[test]
     fn prose_inline_display_and_invalid_source() {
         let p = paragraph(
