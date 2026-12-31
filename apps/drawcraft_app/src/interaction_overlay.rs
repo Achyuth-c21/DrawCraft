@@ -332,7 +332,15 @@ impl NavigationOverlay {
             if visible.intersect(extent).area() <= 0. {
                 continue;
             }
-            let style = scene.style(shape.id);
+            let mut style = scene.style(shape.id);
+            // The raster eraser fades marked objects to 30% until release. Resolve
+            // the same stroke and fill alpha exactly once in this temporary style
+            // so live geometry can fade without touching scene data or undo history.
+            if engine.erase_marks().contains(&shape.id) {
+                style.stroke = Some(style.ink(color.to_srgba_unmultiplied(), 0.3));
+                style.fill = style.background(0.3);
+                style.opacity = 100;
+            }
             match shape.kind {
                 ShapeKind::Pen => {
                     paint_pen_styled(&painter, view, scene.pen_points(shape), color, style)

@@ -86,3 +86,25 @@ Reproduced against the adapted CBOR implementation at commit `00839f1` using dis
 - [x] **Medium — exclusive creation and export could overwrite existing directory entries.** New and export reject symbolic-link destinations, including dangling links. The no-clobber writer publishes the complete sibling temporary file atomically, refusing any already-existing destination at publication. On a filesystem without hard links it returns an explicit error rather than risking replacement. Tested existing-file preservation and link rejection. No new dependencies.
 
 All 145 workspace tests, strict lint and the desktop/CLI development build passed on Fedora. These fixes are CLI-scoped; ordinary desktop replacement and Library behavior are unchanged.
+
+## Branch 30 — measured responsiveness pass (2026-12-31)
+
+The discarded Settings draft is backed up separately. The active performance branch is based on the integrated branch 29 checkpoint plus the checkbox work. No new settings features are included.
+
+First measured fix: in `shape_canvas.rs`, simple geometry scenes now reuse the existing navigation vector painter during drawing, selection and pan/zoom instead of rebuilding whole viewport textures. Draft previews continue to use the same geometry. Mixed content retains its existing raster and local-content routes; the pan gesture now uses the existing live navigation interval. This is a targeted rendering change, not a new cache.
+
+Headless debug-build test on Fedora, 1280×800 viewport, 30 rectangles, same fixture, including egui tessellation but excluding native input delivery, GPU submission, and compositor/display latency. Command: `cargo test -p drawcraft_app --offline -j2 measure_interaction_frames -- --ignored --nocapture`.
+
+| Scenario | Before mean CPU frame | After mean CPU frame | Before uploaded pixels | After uploaded pixels |
+|---|---:|---:|---:|---:|
+| 36 selection/deselection frames | 108.02 ms | 0.23 ms | 122,112,000 | 0 |
+| 8 first draft frames | 67.51 ms | 0.21 ms | 18,432,000 | 0 |
+| 12 pan frames crossing cache bounds | 64.49 ms | 0.07 ms | 27,648,000 | 0 |
+
+Do not equate these CPU times to displayed FPS. Pending: visual acceptance of existing styles, hover and selection; reproduce mixed text/table/image scene interactions and property edits, multi-selection and group/ungroup with actual user drawings. No existing issues are closed solely on the synthetic result.
+
+### Eraser preview (user report, same branch)
+
+- User reports that erasing is not smooth. On the same 1280×800 headless debug viewport with 30 rectangles, ten newly marked objects in a sweep previously triggered whole-canvas uploads after each new mark (mean paint 71.12 ms, 23,040,000 uploaded pixels). Root cause: marked eraser targets forced simple geometry out of the vector-only path into the full raster preview.
+- Fix: keep vector-only scenes in the existing vector painter and resolve the same 30% fade into a temporary object style, without mutating the document. Mixed image/text/table erasing still follows the existing raster path.
+- Same fixture after: mean paint 0.46 ms; zero uploaded pixels. Bench also verified ten objects remain in the document until release, only those ten are removed, and a single undo restores the original scene. CPU paint/tessellation only; not on-screen FPS or input hit-test time. Run `cargo test -p drawcraft_app --offline -j2 measure_eraser_frames -- --ignored --nocapture`. Pending manual and mixed-content verification.

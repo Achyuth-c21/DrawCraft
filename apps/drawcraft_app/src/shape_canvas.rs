@@ -331,6 +331,11 @@ impl ShapeCanvas {
         {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
         }
+        // Camera movement also includes hand and scroll panning. Keep the existing
+        // navigation painter active through the gesture and settle once movement stops.
+        if self.camera != previous && self.camera.zoom == previous.zoom {
+            self.begin_zoom_preview(now);
+        }
         if self.live_zoom {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_secs_f64(
@@ -1008,15 +1013,35 @@ impl ShapeCanvas {
     /// Paint the transparent drawing layer between the background and floating panels.
     pub(super) fn paint(&mut self, ui: &egui::Ui, screen: Rect, color: Color32) {
         let view = self.view(screen);
-        // During zoom, bypass the scene raster entirely so contours never become
-        // blurry. Native edit widgets and eraser previews keep their established paths.
-        if (view.live_zoom || self.navigation_overlay.can_keep(&self.engine, color))
+        // Simple geometry is already supported by the existing vector painter. Previously
+        // cold selection, deselection and first draft rebuilt viewport-sized CPU textures
+        // despite the document ink being unchanged. Keep these scenes vector-only through
+        // editing and navigation; mixed content retains its established rendering paths.
+        let vector_only = self.engine.scene().shapes().iter().all(|shape| {
+            matches!(
+                shape.kind,
+                ShapeKind::Rectangle
+                    | ShapeKind::Triangle
+                    | ShapeKind::Circle
+                    | ShapeKind::Line
+                    | ShapeKind::Arrow
+                    | ShapeKind::Pen
+            )
+        });
+        let navigation = view.live_zoom
+            || self.pan_drag.is_some()
+            || self.navigation_overlay.can_keep(&self.engine, color);
+        if (vector_only || (navigation && !self.engine.is_shape_drawing()))
             && self.text_editor.is_none()
             && self.table_editor.is_none()
-            && self.engine.erase_marks().is_empty()
-            && !self.engine.is_shape_drawing()
+            // The vector painter can fade marked geometry directly. Mixed content
+            // still follows the existing raster eraser path for exact composition.
+            && (vector_only || self.engine.erase_marks().is_empty())
         {
+            self.interaction_overlay.clear();
             self.navigation_overlay.paint(ui, view, color, &self.engine);
+            // Draft and pen ink stay above the committed scene via the same existing preview.
+            self.paint_draft(ui, view, color);
             return;
         }
         self.navigation_overlay.clear();
@@ -1149,6 +1174,12 @@ impl ShapeCanvas {
                 paint_handles(&painter, shape, view, color);
             }
         }
+        self.paint_draft(ui, view, color);
+    }
+
+    /// Share the exact existing live draft between raster and vector canvas paths.
+    fn paint_draft(&self, ui: &egui::Ui, view: View, color: Color32) {
+        let screen = view.screen;
         // Direct vector preview for every draft leaves the committed canvas texture untouched.
         if let Some((kind, bounds, angle)) = self.engine.preview() {
             let shape = drawcraft_scene::Shape {
@@ -1204,6 +1235,166 @@ fn resize_cursor(target: drawcraft_scene::transform::ResizeTarget, angle: f64) -
 mod tests {
     use super::*;
     use drawcraft_scene::transform::{Edge, ResizeTarget};
+    /// Reproducible headless CPU-frame benchmark; excludes display compositor/GPU latency.
+    #[test]
+    #[ignore = "explicit performance measurement"]
+    fn measure_interaction_frames() {
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280., 800.));
+        let ctx = egui::Context::default();
+        let mut canvas = ShapeCanvas::default();
+        for i in 0..30 {
+            let start = Point::new(60. + f64::from(i % 6) * 170., 70. + f64::from(i / 6) * 130.);
+            canvas.engine.begin_shape(ShapeKind::Rectangle, start);
+            canvas
+                .engine
+                .update_shape(Point::new(start.x + 105., start.y + 75.));
+            canvas.engine.finish_shape().unwrap();
+        }
+        canvas.engine.clear_selection();
+        let frame = |canvas: &mut ShapeCanvas| {
+            let start = std::time::Instant::now();
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    focused: true,
+                    ..Default::default()
+                },
+                |ui| canvas.paint(ui, screen, Color32::BLACK),
+            );
+            let pixels = output
+                .textures_delta
+                .set
+                .values()
+                .flat_map(|deltas| deltas.iter())
+                .map(|delta| {
+                    let [w, h] = delta.image.resolution();
+                    w * h
+                })
+                .sum::<usize>();
+            // The headless test counts uploads; no GPU device receives them.
+            output.textures_delta.clear();
+            let _ = ctx.tessellate(output.shapes, output.pixels_per_point);
+            (start.elapsed().as_secs_f64() * 1000., pixels)
+        };
+        let _ = frame(&mut canvas);
+        // Rotate through different objects to reproduce cold selection and canvas deselection.
+        let mut selection = Vec::new();
+        for i in 0..18 {
+            let p = Point::new(
+                110. + f64::from(i % 6) * 170.,
+                100. + f64::from(i / 6) * 130.,
+            );
+            canvas.engine.begin_selection(p);
+            canvas.engine.finish_selection_drag();
+            selection.push(frame(&mut canvas));
+            canvas.engine.clear_selection();
+            selection.push(frame(&mut canvas));
+        }
+        // Capture first-preview cost separately from subsequent live mouse samples.
+        let mut drawing = Vec::new();
+        for i in 0..8 {
+            canvas
+                .engine
+                .begin_shape(ShapeKind::Line, Point::new(10., 20.));
+            canvas
+                .engine
+                .update_shape(Point::new(30. + f64::from(i), 60.));
+            drawing.push(frame(&mut canvas));
+            canvas.engine.cancel_shape();
+            let _ = frame(&mut canvas);
+        }
+        // Pan far enough to cross cached raster boundaries on each sample.
+        let mut pan = Vec::new();
+        for _ in 0..12 {
+            canvas.camera.pan(Vec2::new(400., 0.));
+            pan.push(frame(&mut canvas));
+        }
+        for (name, samples) in [
+            ("selection", selection),
+            ("first draft", drawing),
+            ("pan", pan),
+        ] {
+            let mean = samples.iter().map(|s| s.0).sum::<f64>() / samples.len() as f64;
+            let max = samples.iter().map(|s| s.0).fold(0., f64::max);
+            let pixels = samples.iter().map(|s| s.1).sum::<usize>();
+            println!(
+                "{name}: mean {mean:.2} ms, max {max:.2} ms, uploaded {pixels} pixels over {} frames",
+                samples.len()
+            );
+        }
+    }
+
+    /// Compare eraser paint CPU time on identical whole-object sweeps.
+    #[test]
+    #[ignore = "explicit performance measurement"]
+    fn measure_eraser_frames() {
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280., 800.));
+        let ctx = egui::Context::default();
+        let mut canvas = ShapeCanvas::default();
+        for i in 0..30 {
+            let start = Point::new(
+                20. + f64::from(i % 10) * 100.,
+                80. + f64::from(i / 10) * 150.,
+            );
+            canvas.engine.begin_shape(ShapeKind::Rectangle, start);
+            canvas
+                .engine
+                .update_shape(Point::new(start.x + 65., start.y + 70.));
+            canvas.engine.finish_shape().unwrap();
+        }
+        canvas.engine.clear_selection();
+        let original = canvas.engine.scene().clone();
+        let frame = |canvas: &mut ShapeCanvas| {
+            let start = std::time::Instant::now();
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    focused: true,
+                    ..Default::default()
+                },
+                |ui| canvas.paint(ui, screen, Color32::BLACK),
+            );
+            let pixels = output
+                .textures_delta
+                .set
+                .values()
+                .flat_map(|deltas| deltas.iter())
+                .map(|delta| {
+                    let [w, h] = delta.image.resolution();
+                    w * h
+                })
+                .sum::<usize>();
+            output.textures_delta.clear();
+            let _ = ctx.tessellate(output.shapes, output.pixels_per_point);
+            (start.elapsed().as_secs_f64() * 1000., pixels)
+        };
+        let _ = frame(&mut canvas);
+        canvas.engine.begin_erase(Point::new(40., 100.));
+        let mut samples = vec![frame(&mut canvas)];
+        for i in 1..10 {
+            canvas
+                .engine
+                .erase_to(Point::new(40. + f64::from(i) * 100., 100.));
+            samples.push(frame(&mut canvas));
+        }
+        assert_eq!(canvas.engine.erase_marks().len(), 10);
+        assert_eq!(
+            canvas.engine.scene(),
+            &original,
+            "preview must not remove objects"
+        );
+        let mean = samples.iter().map(|s| s.0).sum::<f64>() / samples.len() as f64;
+        let pixels = samples.iter().map(|s| s.1).sum::<usize>();
+        println!(
+            "eraser paint: mean {mean:.2} ms, {pixels} uploaded pixels over {} frames",
+            samples.len()
+        );
+        canvas.engine.finish_erase();
+        assert_eq!(canvas.engine.scene().shapes().len(), 20);
+        assert!(canvas.engine.undo());
+        assert_eq!(canvas.engine.scene(), &original);
+    }
+
     /// Exercise the native canvas pointer path: only the arrow tip moves as
     /// it crosses the fixed screen-point snap threshold, at every zoom.
     #[test]
@@ -1581,6 +1772,11 @@ mod tests {
             .begin_shape(ShapeKind::Rectangle, Point::new(20., 20.));
         canvas.engine.update_shape(Point::new(100., 100.));
         canvas.engine.finish_shape().unwrap();
+        // Mixed content still uses the existing overscanned raster outside live navigation.
+        canvas.add_image(
+            drawcraft_scene::ImageAsset::from_rgba(2, 2, vec![255; 16]).unwrap(),
+            drawcraft_scene::Rect::new(130., 130., 180., 180.),
+        );
         canvas.engine.clear_selection();
         let paint = |canvas: &mut ShapeCanvas| {
             let mut out = ctx.run_ui(
@@ -1627,11 +1823,21 @@ mod tests {
                 },
                 |ui| canvas.paint(ui, screen, Color32::BLACK),
             );
-            let uploads = out.textures_delta.set.len();
+            // Egui always initializes its font/white-pixel atlas (Managed(0)). Count document textures only.
+            let uploads = out
+                .textures_delta
+                .set
+                .iter()
+                .filter(|(id, _)| **id != egui::TextureId::Managed(0))
+                .count();
             out.textures_delta.clear();
             uploads
         };
-        assert!(paint(&mut canvas) > 0);
+        assert_eq!(paint(&mut canvas), 0);
+        assert!(
+            canvas.texture.is_none(),
+            "vector-only drawings must never allocate a canvas texture"
+        );
         let initial = canvas.key;
         canvas.begin_zoom_preview(0.);
         // A substantial zoom-in paints vector paths instead of scaling the canvas texture.
@@ -1656,14 +1862,18 @@ mod tests {
         canvas.live_zoom = false;
         assert_eq!(paint(&mut canvas), 0);
         assert!(canvas.key == initial);
-        // The normal editing renderer can resume when actual document content changes.
+        // Adding geometry still uses vectors; no first-edit raster rebuild.
         canvas
             .engine
             .begin_shape(ShapeKind::Rectangle, Point::new(30., 20.));
         canvas.engine.update_shape(Point::new(90., 100.));
         canvas.engine.finish_shape().unwrap();
         canvas.engine.clear_selection();
-        assert!(paint(&mut canvas) > 0);
+        assert_eq!(paint(&mut canvas), 0);
+        assert!(
+            canvas.texture.is_none(),
+            "vector-only drawings must never allocate a canvas texture"
+        );
     }
 
     /// Verify the live zoom painter emits real line geometry rather than a scaled
