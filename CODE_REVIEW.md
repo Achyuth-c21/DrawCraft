@@ -1035,3 +1035,4 @@ The historical branch columns remain evidence, not a release certification. Fixe
 | IDs | Branch 31 status | Evidence |
 |---|---|---|
 | B12-01, B23-02, B28-01, B28-02 | PARTIAL | Shared native loader and CLI lock path reject existing named pipes before opening. Regression tests exercise actual CLI inspect/export/edit and Library/native load, including preservation of drawing. 18 scoped tests and strict Clippy pass. A hostile concurrent replacement between metadata and open can still race; no new dependency introduced. |
+| B11-01 | FIXED (text path reproduced) | Document history buttons match keyboard scope and cannot commit or discard a live editor; a press on the disabled panel does not become an outside-click commit. New real egui text regression preserves draft and redo. Table guard shares the same policy; additional table-specific regression pending. |

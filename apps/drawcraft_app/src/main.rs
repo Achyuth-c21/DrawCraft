@@ -539,6 +539,11 @@ impl eframe::App for DrawCraft {
             Pos2::new(screen.left() + MARGIN, screen.bottom() - MARGIN - 60.),
             Vec2::new(194. + 12. + 129., 60.),
         );
+        // Use the exact history panel for editor input protection and painting.
+        let history_rect = Rect::from_min_max(
+            Pos2::new(bottom_controls.right() - 129., bottom_controls.top()),
+            bottom_controls.max,
+        );
         // Replace the inline panel array with one shared list so drawing and selection
         // both exclude the exact same control areas from gesture starts.
         // A visible hover popup must also block canvas presses, so choosing a shape never
@@ -698,9 +703,10 @@ impl eframe::App for DrawCraft {
             .paint_eraser_cursor(ui, screen, colors.text);
         self.shape_canvas.paint_laser(ui, screen);
         // Overlay native text editing on the canvas before painting the unchanged floating panels.
-        self.shape_canvas.paint_text_editor(ui, screen, colors.text);
         self.shape_canvas
-            .paint_table_editor(ui, screen, colors.text);
+            .paint_text_editor(ui, screen, colors.text, history_rect);
+        self.shape_canvas
+            .paint_table_editor(ui, screen, colors.text, history_rect);
 
         // Disable control activation while a native document dialog owns the input.
         if self.export.open()
@@ -734,7 +740,7 @@ impl eframe::App for DrawCraft {
         }
         self.paint_tools_panel(ui, tools_rect, colors, button_width, scale);
         self.paint_utility_panel(ui, utility_rect, colors, button_width, scale);
-        self.paint_bottom_panels(ui, screen, colors);
+        self.paint_bottom_panels(ui, screen, colors, history_rect);
         // Paint the approved Library on top of the canvas and dispatch insertion through the engine.
         if !self.export.open()
             && let Some(fragment) = self.library.paint(ui, screen, utility_rect, colors)
@@ -1024,7 +1030,13 @@ impl DrawCraft {
     }
 
     /// Paint the zoom and live history controls along the bottom-left edge.
-    fn paint_bottom_panels(&mut self, ui: &mut egui::Ui, screen: Rect, colors: Palette) {
+    fn paint_bottom_panels(
+        &mut self,
+        ui: &mut egui::Ui,
+        screen: Rect,
+        colors: Palette,
+        history_rect: Rect,
+    ) {
         let p = ui.painter().clone();
         // Bottom-left panels stay aligned with the outer canvas margin.
         let bottom = screen.bottom() - MARGIN - 60.;
@@ -1073,10 +1085,6 @@ impl DrawCraft {
             ui.ctx().request_repaint();
         }
         // History buttons retain the approved design, enabled only when available.
-        let history_rect = Rect::from_min_size(
-            Pos2::new(zoom_rect.right() + 12., bottom),
-            Vec2::new(129., 60.),
-        );
         panel(&p, history_rect, colors, 1.0);
         for (i, (icon, name)) in [(Icon::Undo, "Undo"), (Icon::Redo, "Redo")]
             .into_iter()

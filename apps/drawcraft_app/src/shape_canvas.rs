@@ -437,8 +437,12 @@ impl ShapeCanvas {
         }
     }
 
-    /// Existing bottom-panel buttons use the shared document history.
+    /// Document history is unavailable during editing, as with the keyboard shortcuts.
     pub(super) fn can_history(&self, redo: bool) -> bool {
+        // Committing a draft before checking redo destroyed the existing redo stack.
+        if self.text_editor.is_some() || self.table_editor.is_some() {
+            return false;
+        }
         if redo {
             self.engine.can_redo()
         } else {
@@ -446,13 +450,12 @@ impl ShapeCanvas {
         }
     }
 
-    /// Finish an active editor before a toolbar history action.
+    /// Apply document history only when no text/cell editor owns the transaction.
     pub(super) fn history_action(&mut self, redo: bool) {
-        if let Some(editor) = self.table_editor.take() {
-            editor.close(&mut self.engine, true);
-        }
-        if let Some(editor) = self.text_editor.take() {
-            editor.commit(&mut self.engine);
+        // The keyboard and toolbar now share the same scope; neither commits an
+        // editor just to execute an unavailable history action.
+        if !self.can_history(redo) {
+            return;
         }
         if redo {
             self.engine.redo();
@@ -518,13 +521,30 @@ impl ShapeCanvas {
     }
 
     /// Finish or draw the single-cell input overlay.
-    pub(super) fn paint_table_editor(&mut self, ui: &mut egui::Ui, screen: Rect, color: Color32) {
+    pub(super) fn paint_table_editor(
+        &mut self,
+        ui: &mut egui::Ui,
+        screen: Rect,
+        color: Color32,
+        history_rect: Rect,
+    ) {
         let view = self.view(screen);
         // Match the engine's grab radius to the camera before routing any handle input.
         self.engine.set_selection_zoom(f64::from(view.camera.zoom));
         let Some(editor) = &mut self.table_editor else {
             return;
         };
+        // A disabled history button must not be interpreted as an outside click
+        // (or a divider behind it), which would commit the live cell edit.
+        if ui.input(|i| {
+            i.pointer.any_pressed()
+                && i.pointer
+                    .interact_pos()
+                    .is_some_and(|p| history_rect.contains(p))
+        }) {
+            editor.paint(&mut self.engine, ui, color, view);
+            return;
+        }
         // The widened divider target must also win over the text editor when it overlaps the cell interior.
         let divider_press = ui
             .input(|i| {
@@ -609,13 +629,30 @@ impl ShapeCanvas {
     }
 
     /// Paint or finish the text editor. Outside clicks never create a second drawing beneath it.
-    pub(super) fn paint_text_editor(&mut self, ui: &mut egui::Ui, screen: Rect, color: Color32) {
+    pub(super) fn paint_text_editor(
+        &mut self,
+        ui: &mut egui::Ui,
+        screen: Rect,
+        color: Color32,
+        history_rect: Rect,
+    ) {
         let view = self.view(screen);
         // Match the engine's grab radius to the camera before routing any handle input.
         self.engine.set_selection_zoom(f64::from(view.camera.zoom));
         let Some(editor) = &mut self.text_editor else {
             return;
         };
+        // Keep the edit alive when pressing disabled document-history controls.
+        // Otherwise the outside-click commit would erase redo before button release.
+        if ui.input(|i| {
+            i.pointer.any_pressed()
+                && i.pointer
+                    .interact_pos()
+                    .is_some_and(|p| history_rect.contains(p))
+        }) {
+            editor.paint(ui, view, color);
+            return;
+        }
         match editor.action(ui, view) {
             EditAction::Continue => editor.paint(ui, view, color),
             action => {
@@ -2064,7 +2101,7 @@ mod tests {
                         }
                     }
                     canvas.paint(ui, screen, Color32::BLACK);
-                    canvas.paint_table_editor(ui, screen, Color32::BLACK);
+                    canvas.paint_table_editor(ui, screen, Color32::BLACK, Rect::NOTHING);
                 },
             );
             output.textures_delta.clear();
@@ -2366,7 +2403,7 @@ mod tests {
                         canvas.interact_selection(ui, screen, &[], !text_enabled);
                     }
                     canvas.paint(ui, screen, Color32::BLACK);
-                    canvas.paint_text_editor(ui, screen, Color32::BLACK);
+                    canvas.paint_text_editor(ui, screen, Color32::BLACK, Rect::NOTHING);
                 },
             );
             // A headless test has no GPU surface; explicitly discard texture updates.
@@ -2602,5 +2639,82 @@ mod tests {
         run(&mut canvas, vec![button(p, false)]);
         assert!(!canvas.engine.selection_is_group());
         assert_eq!(canvas.engine.multi_selected(), &[a.id, b.id]);
+    }
+}
+
+#[cfg(test)]
+mod stability_history_tests {
+    use super::*;
+
+    /// Reproduce the dirty editor with redo available, including an actual outside
+    /// pointer press on the disabled panel; the draft and previous redo must survive.
+    #[test]
+    fn disabled_history_does_not_commit_text_or_lose_redo() {
+        let mut scene = drawcraft_scene::Scene::default();
+        let text = scene
+            .add_text(
+                "original".into(),
+                drawcraft_scene::Rect::new(60., 60., 200., 100.),
+            )
+            .unwrap();
+        let mut canvas = ShapeCanvas::default();
+        canvas.open_document(scene).unwrap();
+        canvas
+            .engine
+            .begin_shape(ShapeKind::Rectangle, Point::new(300., 300.));
+        canvas.engine.update_shape(Point::new(350., 350.));
+        let rect = canvas.engine.finish_shape().unwrap();
+        assert!(canvas.engine.undo());
+        assert!(canvas.can_history(true));
+        canvas.text_editor = Some(super::TextEditor::existing(text, "edited", false));
+        assert!(!canvas.can_history(true));
+        assert!(!canvas.can_history(false));
+        // A direct history action cannot bypass the disabled toolbar state.
+        canvas.history_action(true);
+        canvas.history_action(false);
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800., 600.));
+        let history = Rect::from_min_size(Pos2::new(230., 510.), Vec2::new(129., 60.));
+        let pos = history.center();
+        let mut frame = |events| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    focused: true,
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    canvas.paint_text_editor(ui, screen, Color32::BLACK, history);
+                },
+            );
+            output.textures_delta.clear();
+        };
+        frame(vec![]);
+        for pressed in [true, false] {
+            frame(vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]);
+        }
+        assert!(canvas.text_editor.is_some());
+        assert_eq!(canvas.engine.scene().text(text.id), Some("original"));
+        assert!(canvas.engine.can_redo());
+        // Explicitly discarding the draft restores the normal document-history scope.
+        canvas.text_editor = None;
+        canvas.history_action(true);
+        assert!(
+            canvas
+                .engine
+                .scene()
+                .shapes()
+                .iter()
+                .any(|s| s.id == rect.id)
+        );
     }
 }
