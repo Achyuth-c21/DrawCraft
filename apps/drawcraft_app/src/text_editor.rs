@@ -226,7 +226,19 @@ impl TextEditor {
         // Ordinary text shares its measured commit bounds. While editing LaTeX, the literal
         // source can be much wider than its rendered equation: follow the actual input widget
         // so the source stays inside the outline, then measure mathematical layout on commit.
-        let bounds = if self.content.is_empty() || self.content.contains('$') {
+        let bounds = if self.content.is_empty() {
+            // The input widget has extra native padding; use a measured empty line
+            // instead for the visible outline so the first character cannot shrink it.
+            let (_, line_height) =
+                drawcraft_render::measure_styled_text(" ", self.fixed_width, self.format.text);
+            Rect::from_origin_size(
+                self.origin,
+                (
+                    view.unproject(response.rect.max).x - view.unproject(response.rect.min).x,
+                    line_height,
+                ),
+            )
+        } else if self.content.contains('$') {
             Rect::from_points(
                 view.unproject(response.rect.min),
                 view.unproject(response.rect.max),
@@ -309,6 +321,35 @@ pub(super) enum EditAction {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Typing the first character must not move the lower selection border upward.
+    #[test]
+    fn first_character_keeps_editor_line_height() {
+        let ctx = egui::Context::default();
+        let screen = UiRect::from_min_size(Pos2::ZERO, Vec2::new(800., 600.));
+        let mut editor = TextEditor::new(Point::new(100., 100.));
+        let mut frame = |events| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    focused: true,
+                    ..Default::default()
+                },
+                |ui| {
+                    editor.paint(ui, screen, Color32::BLACK);
+                },
+            );
+            out.textures_delta.clear();
+            editor.selection_bounds.unwrap().height()
+        };
+        let empty = frame(vec![]);
+        let typed = frame(vec![egui::Event::Text("a".into())]);
+        assert!(
+            (empty - typed).abs() < 0.01,
+            "empty {empty}, first character {typed}"
+        );
+    }
 
     /// Exercise the actual native input widget, not only the catalog's string matching.
     #[test]
