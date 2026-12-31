@@ -353,12 +353,18 @@ fn toolbar_button_width(width: f32) -> f32 {
 
 /// Compute a single top row; the middle and right buttons narrow together only when needed.
 fn toolbar_layout(screen: Rect) -> [Rect; 3] {
-    let top = screen.top() + MARGIN;
+    // A fixed outer margin consumed all available width at 48 points or less,
+    // producing zero/negative font and panel scales. Shrink the margin with the
+    // viewport, retaining the original 24pt at normal window sizes.
+    let margin = MARGIN
+        .min(screen.width() * 0.25)
+        .min(screen.height() * 0.25);
+    let top = screen.top() + margin;
     let button_width = toolbar_button_width(screen.width());
     let tools_width = 2.0 * PAD + 12.0 * button_width + 11.0 * GAP + 12.0;
     let utility_width = 2.0 * PAD + 4.0 * button_width + 3.0 * GAP;
     // Retain the title's one-row budget so it never expands as the window shrinks.
-    let available_title = screen.width() - 2.0 * MARGIN - TOOLS_WIDTH - UTILITY_WIDTH - 2.0 * GAP;
+    let available_title = screen.width() - 2.0 * margin - TOOLS_WIDTH - UTILITY_WIDTH - 2.0 * GAP;
     let title_width = if available_title >= MIN_TITLE_WITH_TEXT {
         available_title.min(TITLE_WIDTH)
     } else {
@@ -366,14 +372,16 @@ fn toolbar_layout(screen: Rect) -> [Rect; 3] {
     };
     // A compositor may force less than the native minimum; keep that fallback safe.
     let needed = title_width + tools_width + utility_width + 2.0 * GAP;
-    let scale = ((screen.width() - 2.0 * MARGIN) / needed).min(1.0);
+    let scale = ((screen.width() - 2.0 * margin) / needed)
+        .min((screen.height() - margin) / 60.0)
+        .min(1.0);
     let height = 60.0 * scale;
     let title = Rect::from_min_size(
-        Pos2::new(screen.left() + MARGIN, top),
+        Pos2::new(screen.left() + margin, top),
         Vec2::new(title_width * scale, height),
     );
     let utility = Rect::from_min_size(
-        Pos2::new(screen.right() - MARGIN - utility_width * scale, top),
+        Pos2::new(screen.right() - margin - utility_width * scale, top),
         Vec2::new(utility_width * scale, height),
     );
     // Stay centered whenever possible; slide toward the collapsed menu only as the right gap closes.
@@ -530,6 +538,11 @@ impl eframe::App for DrawCraft {
             }
         }
 
+        // A minimized/temporarily zero-size surface has no drawable or interactive
+        // area. File polling above still completes; never pass invalid geometry to egui.
+        if !screen.is_finite() || !screen.is_positive() {
+            return;
+        }
         // Compute panel placement together so resizing cannot make them overlap.
         let [title_rect, tools_rect, utility_rect] = toolbar_layout(screen);
         let scale = title_rect.height() / 60.0;
@@ -1240,5 +1253,24 @@ mod tests {
         assert_eq!(toolbar_button_width(960.0), 46.0);
         assert_eq!(toolbar_button_width(COMPACT_THRESHOLD), BUTTON_W);
         assert_eq!(toolbar_button_width(MIN_WINDOW_WIDTH), MIN_BUTTON_W);
+    }
+}
+
+#[cfg(test)]
+mod stability_layout_tests {
+    use super::*;
+
+    /// Even compositor-forced tiny positive viewports must produce valid contained panels.
+    #[test]
+    fn tiny_toolbar_layout_uses_positive_scale() {
+        for width in [1., 16., 32., 48., 49., 80.] {
+            let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 200.));
+            for panel in toolbar_layout(screen) {
+                assert!(
+                    panel.is_positive() && screen.contains_rect(panel),
+                    "width {width}: {panel:?}"
+                );
+            }
+        }
     }
 }
