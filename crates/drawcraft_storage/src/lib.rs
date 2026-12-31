@@ -172,6 +172,11 @@ fn write_native(mut writer: impl Write, value: &impl Serialize) -> Result<(), St
 
 /// Stream exactly one native document; reject legacy text, truncation and trailing data.
 fn read_native<T: DeserializeOwned>(path: &Path) -> Result<T, String> {
+    // A named pipe blocks in File::open before a descriptor can be inspected.
+    // Reject special paths first, then validate the actual opened descriptor as well.
+    if !fs::metadata(path).map_err(|e| e.to_string())?.is_file() {
+        return Err("Not a regular DrawCraft file".into());
+    }
     let file = File::open(path).map_err(|e| e.to_string())?;
     let info = file.metadata().map_err(|e| e.to_string())?;
     if !info.is_file() {
@@ -208,6 +213,40 @@ pub fn load(path: &Path) -> Result<Scene, String> {
 mod tests {
     use super::*;
     use drawcraft_scene::{ImageAsset, Point, Rect, ShapeKind, segment::Segment, table::Table};
+
+    /// Linux named pipes must be rejected without waiting for another process to open them.
+    #[cfg(unix)]
+    #[test]
+    fn special_paths_fail_before_opening() {
+        let dir = TestDir::new();
+        let path = dir.0.join("pipe.drawcraft");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        for library in [false, true] {
+            let path = path.clone();
+            let (send, receive) = std::sync::mpsc::channel();
+            // A bounded wait detects the original blocked-open bug rather than hanging the test.
+            std::thread::spawn(move || {
+                let result = if library {
+                    super::library::load(&path).map(|_| ())
+                } else {
+                    load(&path).map(|_| ())
+                };
+                let _ = send.send(result);
+            });
+            let error = receive
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .expect("special file open blocked")
+                .unwrap_err();
+            assert!(error.contains("Not a regular DrawCraft file"), "{error}");
+        }
+        assert!(load(&dir.0).is_err());
+    }
 
     /// Each test owns a separate directory and removes only its own temporary files.
     struct TestDir(PathBuf);

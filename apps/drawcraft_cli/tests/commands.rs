@@ -440,3 +440,51 @@ fn connector_roundtrip_and_export() {
     w.ok(&["export", file, "connected.png", "--all"]);
     assert!(w.file("connected.svg").is_file() && w.file("connected.png").is_file());
 }
+
+/// The actual CLI must fail promptly for special input and lock files, not hang.
+#[cfg(unix)]
+#[test]
+fn special_file_paths_fail_promptly() {
+    let w = Workspace::new();
+    let pipe = w.file("pipe.drawcraft");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&pipe)
+            .status()
+            .unwrap()
+            .success()
+    );
+    // A timeout distinguishes a failure reported by DrawCraft from an indefinitely blocked open.
+    let run = |args: &[&str]| {
+        let result = Command::new("timeout")
+            .arg("2")
+            .arg(env!("CARGO_BIN_EXE_drawcraft-cli"))
+            .current_dir(&w.0)
+            .args(args)
+            .output()
+            .unwrap();
+        assert_ne!(result.status.code(), Some(124), "{args:?} blocked");
+        assert!(!result.status.success(), "{args:?} unexpectedly succeeded");
+    };
+    run(&["inspect", "pipe.drawcraft"]);
+    run(&["export", "pipe.drawcraft", "output.png"]);
+    w.ok(&["new", "sample"]);
+    let locks = w.file(".drawcraft-locks");
+    fs::create_dir_all(&locks).unwrap();
+    let lock = locks.join("sample.drawcraft");
+    // The new command already created the persistent regular lock; replace only
+    // this test fixture after its writer has exited.
+    fs::remove_file(&lock).unwrap();
+    assert!(Command::new("mkfifo").arg(lock).status().unwrap().success());
+    run(&[
+        "edit",
+        "sample.drawcraft",
+        "shape",
+        "rectangle",
+        "0",
+        "0",
+        "10",
+        "10",
+    ]);
+    assert_eq!(w.ok(&["inspect", "sample.drawcraft"]), "objects=0\n");
+}
