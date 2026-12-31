@@ -63,14 +63,24 @@ pub(super) fn floating_bounds(
     desired_width: f32,
     desired_height: f32,
 ) -> Rect {
+    // Reserve the actual bottom controls when they exist. Extending the
+    // rectangle below that boundary manufactured room by overlapping other UI.
+    let [zoom, history] = super::bottom_panel_rects(screen);
+    let bottom = if zoom.is_positive() {
+        zoom.top().min(history.top()) - 12.
+    } else {
+        screen.bottom() - 12.
+    };
     let safe = Rect::from_min_max(
         Pos2::new(screen.left() + 12., title.bottom() + 12.),
-        Pos2::new(
-            screen.right() - 12.,
-            (screen.bottom() - 84.).max(title.bottom() + 92.),
-        ),
+        Pos2::new(screen.right() - 12., bottom),
     );
-    let width = desired_width.min(safe.width());
+    // Both contextual panels have fixed-width controls. Properties can
+    // scroll its body, but it still needs its title and at least one row.
+    if safe.width() < desired_width || safe.height() < desired_height.min(92.) {
+        return Rect::NOTHING;
+    }
+    let width = desired_width;
     let height = desired_height.min(safe.height());
     let size = Vec2::new(width, height);
     let a = anchor;
@@ -773,6 +783,29 @@ fn step(
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Fixed controls must fit or remain hidden; no overlap with bottom toolbar.
+    #[test]
+    fn contextual_panels_fit_forced_viewports() {
+        for (width, height) in [(16., 16.), (800., 220.), (960., 600.), (500., 300.)] {
+            let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(width, height));
+            let title = super::super::toolbar_layout(screen)[0];
+            let anchor = Rect::from_center_size(screen.center(), Vec2::splat(20.));
+            for (w, h) in [(252., 444.), (124., 60.)] {
+                let r = floating_bounds(title, screen, anchor, w, h);
+                if r == Rect::NOTHING {
+                    continue;
+                }
+                assert!(
+                    r.is_positive() && screen.contains_rect(r),
+                    "{width}×{height}: {r:?}"
+                );
+                for bottom in super::super::bottom_panel_rects(screen) {
+                    assert!(!r.intersects(bottom), "{r:?} overlaps {bottom:?}");
+                }
+            }
+        }
+    }
+
     /// The custom picker is not an egui Popup; verify its own keyboard gate too.
     #[test]
     fn custom_picker_blocks_document_shortcut() {

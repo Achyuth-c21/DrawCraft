@@ -777,9 +777,14 @@ impl eframe::App for DrawCraft {
         // Draw and dispatch property edits after the scene, never directly mutating UI-owned geometry.
         if let Some(selected) = self.shape_canvas.selected_properties(screen) {
             let r = properties::bounds(title_rect, screen, selected);
-            if let Some(action) = self.properties.paint(ui, r, colors, selected) {
-                self.shape_canvas.apply_property(selected.id, action);
-                ui.ctx().request_repaint();
+            // A compositor-forced tiny viewport may have no feasible panel.
+            if r.is_positive() {
+                if let Some(action) = self.properties.paint(ui, r, colors, selected) {
+                    self.shape_canvas.apply_property(selected.id, action);
+                    ui.ctx().request_repaint();
+                }
+            } else {
+                self.properties.close_picker();
             }
         } else {
             // Never retain the picker after a document change or deselection.
@@ -790,7 +795,11 @@ impl eframe::App for DrawCraft {
             && let Some((anchor, grouped)) = self.shape_canvas.grouping_selection(screen)
         {
             let r = grouping::bounds(title_rect, screen, anchor);
-            if grouping::paint(ui, r, colors, grouped) && self.shape_canvas.toggle_group() {
+            // Use the same feasible rectangle as input exclusion.
+            if r.is_positive()
+                && grouping::paint(ui, r, colors, grouped)
+                && self.shape_canvas.toggle_group()
+            {
                 ui.ctx().request_repaint();
             }
         }
