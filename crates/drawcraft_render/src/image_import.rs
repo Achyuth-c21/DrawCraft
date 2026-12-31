@@ -118,6 +118,35 @@ fn decode_svg(bytes: &[u8]) -> Result<ImportedImage, String> {
     })
 }
 
+/// Rasterize a display-only copy of an image to fit a graphics backend.
+/// The original scene asset and its logical drawing bounds are never changed.
+pub fn image_preview(asset: &ImageAsset, max_side: u32) -> Option<Pixmap> {
+    let source = PixmapRef::from_bytes(asset.pixels(), asset.width(), asset.height())?;
+    let max_side = max_side.max(1);
+    let scale = (f64::from(max_side) / f64::from(asset.width().max(asset.height()))).min(1.);
+    let w = ((f64::from(asset.width()) * scale).floor() as u32).clamp(1, max_side);
+    let h = ((f64::from(asset.height()) * scale).floor() as u32).clamp(1, max_side);
+    let mut preview = Pixmap::new(w, h)?;
+    // Match the existing premultiplied bilinear composition; the preview
+    // will be projected onto the original image's exact world-space bounds.
+    let paint = PixmapPaint {
+        quality: FilterQuality::Bilinear,
+        ..Default::default()
+    };
+    preview.draw_pixmap(
+        0,
+        0,
+        source,
+        &paint,
+        Transform::from_scale(
+            w as f32 / asset.width() as f32,
+            h as f32 / asset.height() as f32,
+        ),
+        None,
+    );
+    Some(preview)
+}
+
 /// Composite image pixels using the exact shared bounds, rotation and DPI; transparency survives.
 pub(super) fn paint(
     pixmap: &mut Pixmap,

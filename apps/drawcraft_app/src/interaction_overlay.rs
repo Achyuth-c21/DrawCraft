@@ -36,6 +36,8 @@ struct ContentKey {
     revision: u64,
     density: u32,
     color: Color32,
+    // Local raster resolution must also respect the active backend.
+    limit: u32,
 }
 
 /// A selected text or table texture and the layout used to produce it.
@@ -44,6 +46,26 @@ struct LocalContent {
     table: Option<Table>,
     extent: (f64, f64),
     texture: egui::TextureHandle,
+}
+
+/// Convert only the display copy when an image exceeds the hardware texture
+/// limit. Both selection and navigation use the same original asset pixels.
+fn image_texture_pixels(
+    asset: &drawcraft_scene::ImageAsset,
+    limit: u32,
+) -> Option<egui::ColorImage> {
+    if asset.width() <= limit && asset.height() <= limit {
+        return Some(egui::ColorImage::from_rgba_premultiplied(
+            [asset.width() as usize, asset.height() as usize],
+            asset.pixels(),
+        ));
+    }
+    drawcraft_render::image_preview(asset, limit).map(|pixmap| {
+        egui::ColorImage::from_rgba_premultiplied(
+            [pixmap.width() as usize, pixmap.height() as usize],
+            pixmap.data(),
+        )
+    })
 }
 
 /// Reuse stationary layers for a selected object; an image additionally retains its pixel texture.
@@ -94,23 +116,24 @@ impl InteractionOverlay {
             density: density.to_bits(),
             color,
         };
-        // Keep the selected image's pixels at their decoded resolution; never upload on geometry changes.
+        // Retain decoded-resolution pixels when the backend supports them;
+        // use a smaller display copy only when required, never on geometry changes.
         if shape.kind == ShapeKind::Image
-            && !self.image.as_ref().is_some_and(|(id, _)| *id == shape.id)
+            && !self.image.as_ref().is_some_and(|(id, texture)| {
+                *id == shape.id && texture.resolution().iter().all(|n| *n <= limit as usize)
+            })
             && let Some(asset) = engine.scene().image(shape.id)
         {
-            let image = egui::ColorImage::from_rgba_premultiplied(
-                [asset.width() as usize, asset.height() as usize],
-                asset.pixels(),
-            );
-            self.image = Some((
-                shape.id,
-                ui.ctx().load_texture(
-                    "drawcraft.selected-image",
-                    image,
-                    egui::TextureOptions::LINEAR,
-                ),
-            ));
+            self.image = image_texture_pixels(asset, limit).map(|image| {
+                (
+                    shape.id,
+                    ui.ctx().load_texture(
+                        "drawcraft.selected-image",
+                        image,
+                        egui::TextureOptions::LINEAR,
+                    ),
+                )
+            });
         }
         if self.key != Some(key) {
             // Split by scene order so overlap with existing shapes remains identical during dragging.
@@ -227,6 +250,7 @@ impl InteractionOverlay {
         shape: Shape,
     ) {
         let current_density = view.density(ui.ctx().pixels_per_point());
+        let limit = ui.input(|i| u32::try_from(i.max_texture_side).unwrap_or(u32::MAX));
         // During a zoom gesture, move the existing local texture; redraw at native density on settle.
         let density = if view.live_zoom {
             self.content
@@ -244,6 +268,7 @@ impl InteractionOverlay {
             revision: engine.interaction_layer_revision(),
             density: density.to_bits(),
             color,
+            limit,
         };
         let table = engine.scene().table(shape.id);
         if !self
@@ -256,6 +281,7 @@ impl InteractionOverlay {
                 shape,
                 density,
                 color.to_array(),
+                limit,
             )
             .map(|(pixmap, extent)| {
                 let image = egui::ColorImage::from_rgba_premultiplied(
@@ -295,7 +321,7 @@ impl InteractionOverlay {
 pub(super) struct NavigationOverlay {
     // Rigid collective moves share their press-time local content. The boolean
     // distinguishes this gesture from ordinary navigation at the same revision.
-    key: Option<(u64, Color32, bool)>,
+    key: Option<(u64, Color32, bool, u32)>,
     textures: std::collections::HashMap<u64, (egui::TextureHandle, (f64, f64))>,
 }
 
@@ -308,8 +334,8 @@ impl NavigationOverlay {
 
     /// Vector/image-only navigation is already final-quality, so do not fall back
     /// to an expensive full-canvas repaint just because the user's fingers stopped.
-    pub(super) fn can_keep(&self, engine: &Engine, color: Color32) -> bool {
-        self.key == Some((engine.revision(), color, false))
+    pub(super) fn can_keep(&self, engine: &Engine, color: Color32, limit: u32) -> bool {
+        self.key == Some((engine.revision(), color, false, limit))
             && engine
                 .scene()
                 .shapes()
@@ -323,10 +349,13 @@ impl NavigationOverlay {
         // Moving a group only translates text/table/image content, while vector
         // paths (including refreshed connectors) use current geometry every frame.
         let collective = engine.collective_move_revision();
+        // A backend limit change invalidates temporary object textures only.
+        let limit = ui.input(|i| u32::try_from(i.max_texture_side).unwrap_or(u32::MAX));
         let key = (
             collective.unwrap_or_else(|| engine.revision()),
             color,
             collective.is_some(),
+            limit,
         );
         if self.key != Some(key) {
             self.clear();
@@ -375,13 +404,10 @@ impl NavigationOverlay {
                         self.textures.entry(shape.id)
                     {
                         let content = if shape.kind == ShapeKind::Image {
-                            scene.image(shape.id).map(|asset| {
-                                let image = egui::ColorImage::from_rgba_premultiplied(
-                                    [asset.width() as usize, asset.height() as usize],
-                                    asset.pixels(),
-                                );
-                                (image, (b.width(), b.height()))
-                            })
+                            scene
+                                .image(shape.id)
+                                .and_then(|asset| image_texture_pixels(asset, limit))
+                                .map(|image| (image, (b.width(), b.height())))
                         } else {
                             // Modest supersampling keeps nearby content readable during the gesture.
                             let density = (view.density(ui.ctx().pixels_per_point()) * 1.5).max(1.);
@@ -390,6 +416,7 @@ impl NavigationOverlay {
                                 shape,
                                 density,
                                 color.to_array(),
+                                limit,
                             )
                             .map(|(pixmap, extent)| {
                                 let image = egui::ColorImage::from_rgba_premultiplied(
@@ -1156,6 +1183,101 @@ mod tests {
         }
         eprintln!("60 long text resize/paint frames: {:?}", start.elapsed());
         engine.finish_selection_drag();
+    }
+
+    /// Selecting a valid high-resolution image on a small texture backend must
+    /// downsample only the preview and retain source pixels.
+    #[test]
+    fn large_image_preview_fits_backend() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(800., 600.));
+        let mut engine = Engine::default();
+        let asset =
+            drawcraft_scene::ImageAsset::from_rgba(3000, 2, vec![255; 3000 * 2 * 4]).unwrap();
+        let shape = engine
+            .add_image(asset.clone(), CanvasRect::new(10., 10., 610., 110.))
+            .unwrap();
+        let mut overlay = InteractionOverlay::default();
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                max_texture_side: Some(2048),
+                ..Default::default()
+            },
+            |ui| {
+                overlay.paint(ui, screen, Color32::BLACK, &engine, shape);
+            },
+        );
+        out.textures_delta.clear();
+        assert!(overlay.image.as_ref().unwrap().1.resolution()[0] <= 2048);
+        // Navigation uses the same bounded preview path, without touching source data.
+        let mut navigation = NavigationOverlay::default();
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                max_texture_side: Some(2048),
+                ..Default::default()
+            },
+            |ui| navigation.paint(ui, screen.into(), Color32::BLACK, &engine),
+        );
+        out.textures_delta.clear();
+        assert!(
+            navigation
+                .textures
+                .get(&shape.id)
+                .unwrap()
+                .0
+                .resolution()
+                .iter()
+                .all(|n| *n <= 2048)
+        );
+        assert_eq!(engine.scene().image(shape.id), Some(&asset));
+    }
+
+    /// The text/table raster must use the reported backend limit as well.
+    #[test]
+    fn large_text_preview_fits_backend() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(800., 600.));
+        let mut engine = Engine::default();
+        let shape = engine
+            .add_text("Wide text".into(), CanvasRect::new(10., 10., 3010., 110.))
+            .unwrap();
+        let mut overlay = InteractionOverlay::default();
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                max_texture_side: Some(2048),
+                ..Default::default()
+            },
+            |ui| {
+                overlay.paint(ui, screen, Color32::BLACK, &engine, shape);
+            },
+        );
+        out.textures_delta.clear();
+        assert!(overlay.content.as_ref().unwrap().texture.resolution()[0] <= 2048);
+        // Navigation uses the same bounded preview path, without touching source data.
+        let mut navigation = NavigationOverlay::default();
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                max_texture_side: Some(2048),
+                ..Default::default()
+            },
+            |ui| navigation.paint(ui, screen.into(), Color32::BLACK, &engine),
+        );
+        out.textures_delta.clear();
+        assert!(
+            navigation
+                .textures
+                .get(&shape.id)
+                .unwrap()
+                .0
+                .resolution()
+                .iter()
+                .all(|n| *n <= 2048)
+        );
+        assert_eq!(engine.scene().shapes()[0], shape);
     }
 
     /// Mesh corner positions and original texture coordinates match the shared rotation geometry.

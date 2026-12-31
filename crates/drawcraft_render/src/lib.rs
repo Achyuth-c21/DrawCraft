@@ -5,7 +5,9 @@ use drawcraft_scene::{Point, Rect, Scene, Shape, ShapeKind, transform};
 mod pen_render;
 // Shared raster/SVG decoding and image composition also serve future headless workflows.
 mod image_import;
-pub use image_import::{ImportedImage, SUPPORTED_EXTENSIONS, decode_image, load_image};
+pub use image_import::{
+    ImportedImage, SUPPORTED_EXTENSIONS, decode_image, image_preview, load_image,
+};
 // Shape Unicode text with Parley and fill its glyph outlines with Skrifa.
 mod text_render;
 // Grid and cell ink share the saved table geometry.
@@ -444,6 +446,7 @@ pub fn render_local_content(
     mut shape: Shape,
     density: f32,
     color: [u8; 4],
+    max_side: u32,
 ) -> Option<(Pixmap, (f64, f64))> {
     let w = shape.bounds.width();
     let h = shape.bounds.height();
@@ -456,10 +459,20 @@ pub fn render_local_content(
     {
         return None;
     }
-    // Bound the texture even when the user enlarges an object far beyond the viewport.
-    let density = density.min((4096. / (w + 4.).max(h + 4.)) as f32);
-    let width = ((w + 4.) * f64::from(density)).ceil() as u32;
-    let height = ((h + 4.) * f64::from(density)).ceil() as u32;
+    // Retain the existing local allocation budget, but never exceed the
+    // actual backend limit. Round density down if f32 conversion would
+    // otherwise produce an extra pixel beyond the limit.
+    let max_side = max_side.clamp(1, 4096);
+    let wanted = f64::from(density).min(f64::from(max_side) / (w + 4.).max(h + 4.));
+    let mut density = wanted as f32;
+    if f64::from(density) > wanted {
+        density = density.next_down();
+    }
+    if density <= 0. {
+        return None;
+    }
+    let width = (((w + 4.) * f64::from(density)).ceil() as u32).clamp(1, max_side);
+    let height = (((h + 4.) * f64::from(density)).ceil() as u32).clamp(1, max_side);
     let extent = (
         f64::from(width) / f64::from(density),
         f64::from(height) / f64::from(density),

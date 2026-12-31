@@ -1170,7 +1170,11 @@ impl ShapeCanvas {
         let navigation = view.live_zoom
             || self.pan_drag.is_some()
             || self.engine.collective_move_revision().is_some()
-            || self.navigation_overlay.can_keep(&self.engine, color);
+            || self.navigation_overlay.can_keep(
+                &self.engine,
+                color,
+                ui.input(|i| u32::try_from(i.max_texture_side).unwrap_or(u32::MAX)),
+            );
         if (vector_only || (navigation && !self.engine.is_shape_drawing()))
             && self.text_editor.is_none()
             && self.table_editor.is_none()
