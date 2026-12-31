@@ -185,6 +185,8 @@ struct DrawCraft {
     desktop_open: desktop_open::OpenRequests,
     file_menu_open: bool,
     allow_close: bool,
+    // Remember an OS close intent while another modal/worker owns document input.
+    pending_close: bool,
     file_notice: Option<String>,
     // In-app unsaved-changes decision; a successful Save resumes the pending action.
     confirm_file_action: Option<FileAction>,
@@ -213,6 +215,7 @@ impl Default for DrawCraft {
             desktop_open: desktop_open::OpenRequests::default(),
             file_menu_open: false,
             allow_close: false,
+            pending_close: false,
             file_notice: None,
             confirm_file_action: None,
             after_save: None,
@@ -482,11 +485,7 @@ impl eframe::App for DrawCraft {
             }
         }
         // Guard unsaved changes on ordinary operating-system window close.
-        if ui.input(|i| i.viewport().close_requested()) && !self.allow_close {
-            ui.ctx()
-                .send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.start_file_action(FileAction::Close, ui.ctx());
-        }
+        self.handle_window_close(ui.input(|i| i.viewport().close_requested()), ui.ctx());
         if !self.export.open()
             && !self.files.busy()
             && self.file_notice.is_none()
@@ -828,14 +827,39 @@ impl DrawCraft {
         }
     }
 
+    /// Retain a close request until the existing document coordinator can accept it.
+    fn handle_window_close(&mut self, requested: bool, ctx: &egui::Context) {
+        if requested && !self.allow_close {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            // A repeated OS request during its own save/confirmation does not
+            // create a second close intent after the user cancels that decision.
+            if !matches!(self.confirm_file_action, Some(FileAction::Close))
+                && !matches!(self.after_save, Some(FileAction::Close))
+            {
+                self.pending_close = true;
+            }
+        }
+        // The old handler canceled the OS event and then discarded Close if
+        // a worker or dialog was busy. Clear only after the action is accepted.
+        if self.pending_close
+            && !self.allow_close
+            && !self.export.open()
+            && !self.library.naming()
+            && self.start_file_action(FileAction::Close, ctx)
+        {
+            self.pending_close = false;
+        }
+    }
+
     /// Capture completed edits and start one native document operation.
-    fn start_file_action(&mut self, action: FileAction, ctx: &egui::Context) {
+    /// Return whether the coordinator accepted the request.
+    fn start_file_action(&mut self, action: FileAction, ctx: &egui::Context) -> bool {
         if self.files.busy()
             || self.image_import.busy()
             || self.confirm_file_action.is_some()
             || self.file_notice.is_some()
         {
-            return;
+            return false;
         }
         self.file_menu_open = false;
         let scene = self.shape_canvas.document_snapshot();
@@ -849,6 +873,7 @@ impl DrawCraft {
         } else {
             self.files.start(action, scene, ctx);
         }
+        true
     }
 
     /// Paint the menu and available filename/folder text within the title panel.
@@ -1271,6 +1296,39 @@ mod stability_layout_tests {
                     "width {width}: {panel:?}"
                 );
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod stability_close_tests {
+    use super::*;
+
+    /// A close blocked by an error notice must survive until it can start;
+    /// it must not bypass the existing document-close coordinator.
+    #[test]
+    fn close_request_survives_busy_modal() {
+        let ctx = egui::Context::default();
+        let mut app = DrawCraft {
+            file_notice: Some("test notice".into()),
+            ..Default::default()
+        };
+        app.handle_window_close(true, &ctx);
+        assert!(app.pending_close);
+        assert!(!app.files.busy());
+        app.file_notice = None;
+        app.handle_window_close(false, &ctx);
+        assert!(!app.pending_close);
+        assert!(app.files.busy());
+        // Poll only the test's no-op Close worker; never close a real window.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            if let Some(result) = app.files.poll() {
+                assert!(matches!(result, Ok(Some(FileResult::Close))));
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
         }
     }
 }
