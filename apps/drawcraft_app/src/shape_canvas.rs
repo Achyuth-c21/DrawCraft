@@ -925,7 +925,9 @@ impl ShapeCanvas {
             return;
         }
         if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-            self.engine.clear_selection();
+            // Cancel the current drag without losing the selected handles.
+            // A second Escape while idle performs ordinary deselection.
+            self.engine.escape_selection();
             return;
         }
         ui.input(|input| {
@@ -3024,5 +3026,82 @@ mod stability_covered_divider_tests {
             drawcraft_render::measure_text,
         );
         assert_eq!(canvas.engine.scene(), &scene);
+    }
+}
+
+#[cfg(test)]
+mod stability_escape_selection_tests {
+    use super::*;
+
+    /// Escape during a real selected-object drag restores geometry while keeping
+    /// selection; an idle second Escape then dismisses the handles.
+    #[test]
+    fn escape_cancels_drag_before_deselecting() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800., 600.));
+        let mut scene = drawcraft_scene::Scene::default();
+        let shape = scene
+            .add_shape(
+                ShapeKind::Rectangle,
+                drawcraft_scene::Rect::new(100., 100., 200., 180.),
+            )
+            .unwrap();
+        let mut canvas = ShapeCanvas::default();
+        canvas.open_document(scene.clone()).unwrap();
+        let pos = Pos2::new(150., 140.);
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let escape = egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let frame = |canvas: &mut ShapeCanvas, events| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    focused: true,
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    canvas.interact_selection(ui, screen, &[], true);
+                },
+            );
+            out.textures_delta.clear();
+        };
+        frame(
+            &mut canvas,
+            vec![egui::Event::PointerMoved(pos), button(true)],
+        );
+        frame(
+            &mut canvas,
+            vec![egui::Event::PointerMoved(pos + Vec2::new(50., 30.))],
+        );
+        assert_ne!(canvas.engine.scene(), &scene);
+        frame(&mut canvas, vec![escape.clone()]);
+        assert_eq!(canvas.engine.scene(), &scene);
+        assert_eq!(canvas.engine.selected(), Some(shape.id));
+        frame(
+            &mut canvas,
+            vec![
+                button(false),
+                egui::Event::Key {
+                    key: egui::Key::Escape,
+                    physical_key: None,
+                    pressed: false,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        frame(&mut canvas, vec![escape]);
+        assert_eq!(canvas.engine.selected(), None);
     }
 }

@@ -706,6 +706,16 @@ impl Engine {
         }
     }
 
+    /// Escape first cancels an unfinished selection gesture; a later idle
+    /// Escape dismisses the selection. Explicit deselection remains separate.
+    pub fn escape_selection(&mut self) {
+        if self.history.selection_start.is_some() {
+            self.cancel_selection_drag();
+        } else {
+            self.clear_selection();
+        }
+    }
+
     /// Deselect without changing any committed geometry.
     pub fn clear_selection(&mut self) {
         // Escape cancels whichever selection gesture is active before deselecting.
