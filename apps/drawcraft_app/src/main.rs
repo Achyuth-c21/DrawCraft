@@ -537,42 +537,7 @@ impl eframe::App for DrawCraft {
         }
         // Guard unsaved changes on ordinary operating-system window close.
         self.handle_window_close(ui.input(|i| i.viewport().close_requested()), ui.ctx());
-        if !self.export.open()
-            && !self.files.busy()
-            && self.file_notice.is_none()
-            && self.confirm_file_action.is_none()
-        {
-            // Consume the more specific Save As shortcut before the ordinary Save shortcut.
-            let action = ui.input_mut(|i| {
-                if i.consume_key(
-                    egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
-                    egui::Key::S,
-                ) {
-                    Some(FileAction::SaveAs)
-                } else if i.consume_key(egui::Modifiers::COMMAND, egui::Key::S) {
-                    Some(FileAction::Save)
-                } else if i.consume_key(egui::Modifiers::COMMAND, egui::Key::O) {
-                    Some(FileAction::Open)
-                } else if i.consume_key(egui::Modifiers::COMMAND, egui::Key::N) {
-                    Some(FileAction::New)
-                } else {
-                    None
-                }
-            });
-            if let Some(action) = action {
-                self.start_file_action(action, ui.ctx());
-            }
-            // While the custom picker is open, keep undo shortcuts inside its HEX text
-            // field; the drawing history must not consume those editor keystrokes.
-            if !self.files.busy()
-                && !self.file_menu_open
-                && self.confirm_file_action.is_none()
-                && !self.properties.picker_open()
-                && !self.library.editing(ui.ctx())
-            {
-                self.shape_canvas.history_shortcuts(ui);
-            }
-        }
+        self.document_shortcuts(ui);
         // Consume the decoded asset once and place it centered in the unchanged canvas.
         if !self.files.busy()
             && let Some(result) = self.image_import.poll(screen)
@@ -935,6 +900,49 @@ impl DrawCraft {
             && self.start_file_action(FileAction::Close, ctx)
         {
             self.pending_close = false;
+        }
+    }
+
+    /// Route document-level keyboard actions independently from platform window events.
+    fn document_shortcuts(&mut self, ui: &egui::Ui) {
+        // Both native combo popups and the custom picker own their keyboard
+        // input. File/history actions must not appear behind either surface.
+        if !self.export.open()
+            && !self.files.busy()
+            && self.file_notice.is_none()
+            && self.confirm_file_action.is_none()
+            && !self.properties.picker_open()
+            && !egui::Popup::is_any_open(ui.ctx())
+        {
+            // Consume the more specific Save As shortcut before the ordinary Save shortcut.
+            let action = ui.input_mut(|i| {
+                if i.consume_key(
+                    egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                    egui::Key::S,
+                ) {
+                    Some(FileAction::SaveAs)
+                } else if i.consume_key(egui::Modifiers::COMMAND, egui::Key::S) {
+                    Some(FileAction::Save)
+                } else if i.consume_key(egui::Modifiers::COMMAND, egui::Key::O) {
+                    Some(FileAction::Open)
+                } else if i.consume_key(egui::Modifiers::COMMAND, egui::Key::N) {
+                    Some(FileAction::New)
+                } else {
+                    None
+                }
+            });
+            if let Some(action) = action {
+                self.start_file_action(action, ui.ctx());
+            }
+            // File actions can start a dialog in this frame; don't forward undo
+            // after opening one, or while the Library's own text input is active.
+            if !self.files.busy()
+                && !self.file_menu_open
+                && self.confirm_file_action.is_none()
+                && !self.library.editing(ui.ctx())
+            {
+                self.shape_canvas.history_shortcuts(ui);
+            }
         }
     }
 
@@ -1404,6 +1412,62 @@ mod stability_layout_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod stability_shortcut_tests {
+    use super::*;
+
+    /// An open native popup owns keyboard input. A dirty drawing must not
+    /// start New until the popup is dismissed and a fresh shortcut is pressed.
+    #[test]
+    fn file_shortcuts_wait_for_popup_dismissal() {
+        let ctx = egui::Context::default();
+        let mut app = DrawCraft::default();
+        let mut scene = drawcraft_scene::Scene::default();
+        scene
+            .add_shape(
+                drawcraft_scene::ShapeKind::Rectangle,
+                drawcraft_scene::Rect::new(100., 100., 200., 200.),
+            )
+            .unwrap();
+        app.shape_canvas.open_document(scene).unwrap();
+        assert!(app.files.dirty(app.shape_canvas.document_scene()));
+        let id = egui::Id::unique("test-property-popup");
+        let key = |pressed| egui::Event::Key {
+            key: egui::Key::N,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers {
+                command: true,
+                ctrl: true,
+                ..Default::default()
+            },
+        };
+        let mut frame = |events| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    focused: true,
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    app.document_shortcuts(ui);
+                },
+            );
+            out.textures_delta.clear();
+            app.confirm_file_action.is_some()
+        };
+        egui::Popup::open_id(&ctx, id);
+        assert!(
+            !frame(vec![key(true)]),
+            "popup must not start a file action"
+        );
+        egui::Popup::close_id(&ctx, id);
+        frame(vec![key(false)]);
+        assert!(frame(vec![key(true)]), "ordinary shortcuts must still work");
     }
 }
 

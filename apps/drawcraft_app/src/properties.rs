@@ -773,6 +773,46 @@ fn step(
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// The custom picker is not an egui Popup; verify its own keyboard gate too.
+    #[test]
+    fn custom_picker_blocks_document_shortcut() {
+        use super::super::DrawCraft;
+        let ctx = egui::Context::default();
+        let mut app = DrawCraft::default();
+        let mut scene = drawcraft_scene::Scene::default();
+        scene
+            .add_shape(
+                ShapeKind::Rectangle,
+                drawcraft_scene::Rect::new(100., 100., 200., 200.),
+            )
+            .unwrap();
+        app.shape_canvas.open_document(scene).unwrap();
+        app.properties.picker = Some(ColorPicker::new(false, Rect::ZERO, [0, 0, 0, 255]));
+        let event = egui::Event::Key {
+            key: egui::Key::N,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers {
+                command: true,
+                ctrl: true,
+                ..Default::default()
+            },
+        };
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                focused: true,
+                events: vec![event],
+                ..Default::default()
+            },
+            |ui| app.document_shortcuts(ui),
+        );
+        out.textures_delta.clear();
+        assert!(app.confirm_file_action.is_none());
+        assert!(!app.files.busy());
+        assert!(app.properties.picker_open());
+    }
+
     #[test]
     fn native_color_and_opacity_widgets_fit_their_control_slots() {
         let ctx = egui::Context::default();
