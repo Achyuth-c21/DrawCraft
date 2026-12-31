@@ -318,12 +318,10 @@ impl Scene {
         else {
             return false;
         };
-        // An empty edit removes the text object rather than leaving an invisible hit area.
+        // An empty edit removes the whole object through the existing deletion
+        // path, including its style, group membership and any other payloads.
         if text.trim().is_empty() {
-            self.shapes.retain(|s| s.id != id);
-            self.texts.remove(&id);
-            self.wrapped_text.remove(&id);
-            return true;
+            return self.remove_shape(id);
         }
         if !bounds.is_finite() || bounds.width() <= 0. || bounds.height() <= 0. {
             return false;
@@ -586,5 +584,35 @@ mod added_shape_tests {
             assert_ne!(scene.shape_at(outside).map(|s| s.id), Some(front.id));
             assert_eq!(scene.shape_at(bounds.center()).unwrap().id, front.id);
         }
+    }
+}
+
+#[cfg(test)]
+mod stability_empty_text_tests {
+    use super::*;
+
+    /// Erasing all content must remove the entire object, not strand style or
+    /// persistent group records that would make native validation fail.
+    #[test]
+    fn empty_text_removes_style_and_group_membership() {
+        let mut scene = Scene::default();
+        let text = scene
+            .add_text("temporary".into(), Rect::new(0., 0., 100., 40.))
+            .unwrap();
+        let shape = scene
+            .add_shape(ShapeKind::Rectangle, Rect::new(130., 0., 180., 50.))
+            .unwrap();
+        assert!(scene.set_style(
+            text.id,
+            ObjectStyle {
+                opacity: 50,
+                ..Default::default()
+            }
+        ));
+        assert!(scene.group_shapes(&[text.id, shape.id]));
+        assert!(scene.set_text(text.id, String::new(), text.bounds));
+        assert!(scene.text(text.id).is_none());
+        assert!(scene.group_of(shape.id).is_none());
+        assert!(scene.validate().is_ok());
     }
 }

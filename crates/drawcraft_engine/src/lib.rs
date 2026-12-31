@@ -337,6 +337,12 @@ impl Engine {
         self.cancel_selection_drag();
         let before = self.scene.clone();
         if !self.scene.set_text(id, text, bounds) {
+            // An unchanged edit is still a completed selection gesture; restore
+            // the existing object's handles without recording a fake mutation.
+            if self.scene.text(id).is_some() {
+                self.clear_multi_selection();
+                self.selected = Some(id);
+            }
             return false;
         }
         self.history.record(before, &self.scene);
@@ -1597,5 +1603,28 @@ mod stability_divider_tests {
             e.table_divider_at(Point::new(table.bounds.x0 + 3., y)),
             Some(Divider::Left)
         );
+    }
+}
+
+#[cfg(test)]
+mod stability_text_selection_tests {
+    use super::*;
+
+    /// Finishing an unchanged text edit should restore its selection, not create
+    /// an undo step or leave the visible object's resize handles unusable.
+    #[test]
+    fn unchanged_text_edit_restores_selection_without_history() {
+        let mut e = Engine::default();
+        let text = e
+            .add_text("same".into(), Rect::new(100., 100., 240., 140.))
+            .unwrap();
+        e.clear_selection();
+        assert_eq!(e.selected(), None);
+        let revision = e.revision();
+        assert!(!e.edit_text(text.id, "same".into(), text.bounds));
+        assert_eq!(e.selected(), Some(text.id));
+        assert_eq!(e.revision(), revision);
+        assert!(e.undo());
+        assert!(e.scene().shapes().is_empty());
     }
 }
