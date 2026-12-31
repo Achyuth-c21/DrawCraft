@@ -11,7 +11,7 @@ use std::{
     },
     thread::JoinHandle,
 };
-use wayland_backend::client::Backend;
+use wayland_backend::client::{Backend, WaylandError};
 use wayland_client::{
     Connection, Dispatch, Proxy, QueueHandle, WEnum,
     globals::{GlobalListContents, registry_queue_init},
@@ -54,6 +54,32 @@ struct State {
     ctx: egui::Context,
 }
 
+impl State {
+    /// Release guest gesture objects on capability removal as well as shutdown.
+    /// Reset the scale so a new pointer starts a fresh, independent gesture.
+    fn release_pointer(&mut self) {
+        self.scale.end();
+        if let Some(pinch) = self.pinch.take() {
+            pinch.destroy();
+        }
+        if let Some(pointer) = self.pointer.take()
+            && pointer.version() >= 3
+        {
+            pointer.release();
+        }
+    }
+}
+
+/// A shared display can be read by winit first, or temporarily interrupted.
+/// Those are retryable; a broken connection or protocol error is terminal.
+fn transient_display_error(error: &WaylandError) -> bool {
+    matches!(error, WaylandError::Io(io)
+        if matches!(io.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted))
+}
+
+/// Never treat a hung-up or invalid descriptor as fresh readable gesture input.
+const TERMINAL_POLL: PollFlags = PollFlags::HUP.union(PollFlags::ERR).union(PollFlags::NVAL);
+
 impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
     fn event(
         _: &mut Self,
@@ -80,12 +106,17 @@ impl Dispatch<wl_seat::WlSeat, ()> for State {
         if let wl_seat::Event::Capabilities {
             capabilities: WEnum::Value(caps),
         } = event
-            && caps.contains(wl_seat::Capability::Pointer)
-            && state.pointer.is_none()
         {
-            let pointer = seat.get_pointer(qh, ());
-            state.pinch = Some(state.gestures.get_pinch_gesture(&pointer, qh, ()));
-            state.pointer = Some(pointer);
+            if caps.contains(wl_seat::Capability::Pointer) {
+                if state.pointer.is_none() {
+                    let pointer = seat.get_pointer(qh, ());
+                    state.pinch = Some(state.gestures.get_pinch_gesture(&pointer, qh, ()));
+                    state.pointer = Some(pointer);
+                }
+            } else {
+                // A removed pointer must not prevent binding its replacement.
+                state.release_pointer();
+            }
         }
     }
 }
@@ -166,7 +197,11 @@ impl LinuxPinch {
                 if queue.dispatch_pending(&mut state).is_err() {
                     break;
                 }
-                let _ = queue.flush();
+                if let Err(error) = queue.flush()
+                    && !transient_display_error(&error)
+                {
+                    break;
+                }
                 // Winit may read the shared display before our worker can poll it;
                 // those guest events are already queued and won't wake the display fd.
                 // Poll more frequently only during pinch, avoiding 20ms input batches.
@@ -183,21 +218,22 @@ impl LinuxPinch {
                 };
                 let mut fds = [PollFd::new(&queue, PollFlags::IN)];
                 match poll(&mut fds, Some(&timeout)) {
-                    Ok(n) if n > 0 => {
-                        let _ = guard.read();
+                    // A dead socket reports readiness repeatedly. Break before
+                    // calling read, and let the pending-read guard drop.
+                    Ok(_) if fds[0].revents().intersects(TERMINAL_POLL) => break,
+                    Ok(n) if n > 0 && fds[0].revents().contains(PollFlags::IN) => {
+                        if let Err(error) = guard.read()
+                            && !transient_display_error(&error)
+                        {
+                            break;
+                        }
                     }
-                    _ => drop(guard),
+                    Ok(_) | Err(rustix::io::Errno::INTR) => drop(guard),
+                    Err(_) => break,
                 }
             }
             // Release only our own protocol objects; winit still owns the shared display.
-            if let Some(pinch) = state.pinch.take() {
-                pinch.destroy();
-            }
-            if let Some(pointer) = state.pointer.take()
-                && pointer.version() >= 3
-            {
-                pointer.release();
-            }
+            state.release_pointer();
             if seat.version() >= 5 {
                 seat.release();
             }
@@ -232,6 +268,36 @@ impl Drop for LinuxPinch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A closed peer keeps reporting readiness/hangup even when nothing can
+    /// be read; treating every positive poll as readable can spin indefinitely.
+    #[test]
+    fn closed_display_socket_reports_repeated_hangup() {
+        use std::os::unix::net::UnixStream;
+        let (socket, peer) = UnixStream::pair().unwrap();
+        drop(peer);
+        let timeout = Timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        for _ in 0..3 {
+            let mut fds = [PollFd::new(&socket, PollFlags::IN)];
+            assert_eq!(poll(&mut fds, Some(&timeout)).unwrap(), 1);
+            assert!(fds[0].revents().contains(PollFlags::HUP));
+            assert!(fds[0].revents().intersects(TERMINAL_POLL));
+        }
+        assert!(!PollFlags::IN.intersects(TERMINAL_POLL));
+        // Winit may win the shared read race; do not terminate for that alone.
+        for kind in [
+            std::io::ErrorKind::WouldBlock,
+            std::io::ErrorKind::Interrupted,
+        ] {
+            assert!(transient_display_error(&WaylandError::Io(kind.into())));
+        }
+        assert!(!transient_display_error(&WaylandError::Io(
+            std::io::ErrorKind::BrokenPipe.into()
+        )));
+    }
     #[test]
     fn cumulative_scale_is_converted_to_deltas() {
         let mut scale = PinchScale::default();
