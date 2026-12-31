@@ -261,13 +261,23 @@ fn button(
     // Register the hit area independently of the icon painting. Disabled controls only hover.
     let r = ui.interact(
         rect,
-        ui.scope_id().with(name),
+        // The shared shape slot does not change identity when its label/icon changes.
+        ui.scope_id().with(if shape_picker::is_shape(icon) {
+            "shape-slot"
+        } else {
+            name
+        }),
         if enabled {
             Sense::click()
         } else {
             Sense::hover()
         },
     );
+    // A painted icon is not an accessible button unless the response supplies
+    // its real label, enabled and selected state independently of hover text.
+    r.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::Button, enabled && ui.is_enabled(), active, name)
+    });
     // Use the selected and hover theme tokens consistently across the toolbar.
     let fill = if active || (enabled && r.hovered()) {
         colors.active
@@ -278,8 +288,9 @@ fn button(
         rect,
         CornerRadius::same((8.0 * scale).round() as u8),
         fill,
-        if active {
-            Stroke::new(scale, colors.active_border)
+        // Keyboard focus must be visible without the pointer hovering.
+        if active || (enabled && r.has_focus()) {
+            Stroke::new(scale.max(1.), colors.active_border)
         } else {
             Stroke::NONE
         },
@@ -1465,5 +1476,45 @@ mod stability_cancel_file_tests {
         app.confirm_file_action = None;
         assert!(app.shape_canvas.has_pending_text());
         assert!(!app.files.busy());
+    }
+}
+
+#[cfg(test)]
+mod stability_toolbar_focus_tests {
+    use super::*;
+
+    /// The shared shape slot has one identity even when its displayed icon changes.
+    /// A keyboard-focused toolbar button must visibly expose that focus.
+    #[test]
+    fn shape_slot_keeps_keyboard_focus_and_draws_outline() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800., 600.));
+        let rect = Rect::from_min_size(Pos2::new(100., 100.), Vec2::new(BUTTON_W, BUTTON_H));
+        let colors = Palette::new(false);
+        let slot = std::cell::Cell::new(None);
+        let frame = |icon, name, request| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    focused: true,
+                    ..Default::default()
+                },
+                |ui| {
+                    let id = ui.scope_id().with("shape-slot");
+                    slot.set(Some(id));
+                    if request {
+                        ui.memory_mut(|m| m.request_focus(id));
+                    }
+                    button(ui, rect, icon, "", name, (false, true), colors);
+                },
+            );
+            output.textures_delta.clear();
+            output
+        };
+        frame(Icon::Rectangle, "Rectangle", false);
+        frame(Icon::Rectangle, "Rectangle", true);
+        let output = frame(Icon::Triangle, "Triangle", false);
+        assert!(ctx.memory(|m| m.has_focus(slot.get().unwrap())));
+        assert!(output.shapes.iter().any(|s| matches!(&s.shape,egui::Shape::Rect(r) if r.rect==rect && r.stroke.width>0. && r.stroke.color==colors.active_border)));
     }
 }

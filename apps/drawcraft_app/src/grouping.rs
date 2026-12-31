@@ -22,6 +22,8 @@ pub(super) fn paint(ui: &mut egui::Ui, rect: Rect, colors: Palette, grouped: boo
         ui.scope_id().with("grouping-action"),
         Sense::click(),
     );
+    // Group/Ungroup is a real labeled action, with visible keyboard focus.
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label));
     ui.painter().rect(
         button,
         CornerRadius::same(8),
@@ -30,7 +32,11 @@ pub(super) fn paint(ui: &mut egui::Ui, rect: Rect, colors: Palette, grouped: boo
         } else {
             colors.button
         },
-        Stroke::NONE,
+        if response.has_focus() {
+            Stroke::new(1., colors.active_border)
+        } else {
+            Stroke::NONE
+        },
         StrokeKind::Inside,
     );
     let font = FontId::proportional(13.);

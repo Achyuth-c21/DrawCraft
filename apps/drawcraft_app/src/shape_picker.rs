@@ -113,6 +113,10 @@ impl ShapePicker {
                 ui.scope_id().with(("shape-picker", icon)),
                 Sense::click(),
             );
+            // The row's painted label is also its accessible control name.
+            response.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label)
+            });
             let fill = if response.hovered() {
                 colors.active
             } else {
@@ -122,7 +126,11 @@ impl ShapePicker {
                 row,
                 CornerRadius::same(8),
                 fill,
-                egui::Stroke::NONE,
+                if response.has_focus() {
+                    egui::Stroke::new(1., colors.active_border)
+                } else {
+                    egui::Stroke::NONE
+                },
                 StrokeKind::Inside,
             );
             paint_icon(
