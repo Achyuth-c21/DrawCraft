@@ -13,7 +13,6 @@ pub(super) struct ColorPicker {
     hsv: [f32; 3],
     alpha: u8,
     hex: String,
-    applied: [u8; 4],
 }
 
 impl ColorPicker {
@@ -25,7 +24,6 @@ impl ColorPicker {
             hsv: rgb_to_hsv([rgba[0], rgba[1], rgba[2]]),
             alpha: rgba[3],
             hex: format_hex(rgba),
-            applied: rgba,
         }
     }
 
@@ -224,12 +222,14 @@ impl ColorPicker {
         });
         keep &= !outside && !ui.input(|i| i.key_pressed(egui::Key::Escape));
         // One completed drag or valid HEX edit uses the same engine style/history command.
-        if commit && self.rgba() != self.applied {
-            self.applied = self.rgba();
+        if commit {
+            // A white preview is not an applied white fill: None and Some(white)
+            // differ. Apply the completed choice; the shared style equality check
+            // in properties/history already rejects actual no-op edits.
             if self.fill {
-                style.fill = Some(self.applied);
+                style.fill = Some(self.rgba());
             } else {
-                style.stroke = Some(self.applied);
+                style.stroke = Some(self.rgba());
             }
         }
         keep
@@ -545,5 +545,51 @@ mod tests {
                 assert_eq!(panel.left() - r.right(), 16.);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod stability_color_tests {
+    use super::*;
+
+    /// The initial white preview for an absent fill is not an applied white fill.
+    #[test]
+    fn explicit_white_on_unfilled_shape_commits() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1100., 600.));
+        let panel = Rect::from_min_size(Pos2::new(40., 80.), Vec2::new(252., 420.));
+        let anchor = Rect::from_min_size(panel.min + Vec2::new(210., 52.), Vec2::new(30., 26.));
+        let bounds = picker_bounds(panel, anchor, screen);
+        let mut picker = ColorPicker::new(true, anchor, [255, 255, 255, 255]);
+        let mut style = ObjectStyle::default();
+        // Use the white corner of the saturation/value control.
+        let pos = bounds.min + Vec2::new(14.01, 101.01);
+        let mut frame = |events| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    picker.paint(ui, panel, Palette::new(false), &mut style);
+                },
+            );
+            output.textures_delta.clear();
+        };
+        frame(vec![]);
+        frame(vec![]);
+        for pressed in [true, false] {
+            frame(vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]);
+        }
+        assert_eq!(style.fill, Some([255, 255, 255, 255]));
     }
 }

@@ -474,10 +474,9 @@ impl Engine {
             self.start_collective_move(point);
             return;
         }
-        // Outside the shared box, ordinary single-object selection or marquee starts afresh.
-        if self.clear_multi_selection() {
-            self.revision = self.revision.wrapping_add(1);
-        }
+        // Selection chrome lives above cached ink, not inside it. Replacing the
+        // selected IDs must not invalidate a texture containing unchanged geometry.
+        self.clear_multi_selection();
         if let Some(original) = self
             .scene
             .shapes()
@@ -573,7 +572,7 @@ impl Engine {
         {
             self.multi_selected = group.to_vec();
             self.selected = None;
-            self.revision = self.revision.wrapping_add(1);
+            // Persistent group selection affects only overlay chrome.
             self.start_collective_move(point);
             return;
         }
@@ -581,10 +580,8 @@ impl Engine {
         if let Some((original, divider)) = self.table_divider_hit(point)
             && let Some(table) = self.scene.table(original.id)
         {
-            if self.selected != Some(original.id) {
-                self.selected = Some(original.id);
-                self.revision = self.revision.wrapping_add(1);
-            }
+            // The interaction-layer key already identifies the selected object.
+            self.selected = Some(original.id);
             self.table_drag = Some(TableDrag::new(
                 original,
                 table.clone(),
@@ -596,10 +593,7 @@ impl Engine {
         // Use the scene's shape-aware hit test; stacking order is still last drawn wins.
         let hit = self.scene.shape_at(point);
         let selected = hit.map(|rectangle| rectangle.id);
-        if self.selected != selected {
-            self.selected = selected;
-            self.revision = self.revision.wrapping_add(1);
-        }
+        self.selected = selected;
         // A normal object hit uses the same move variant as a multi-selection;
         // a press on empty canvas starts a marquee without creating scene content.
         self.movement = Some(match hit {
@@ -697,10 +691,10 @@ impl Engine {
     pub fn clear_selection(&mut self) {
         // Escape cancels whichever selection gesture is active before deselecting.
         self.cancel_selection_drag();
-        // Clear the entire selection set, not only the single selected ID.
-        if self.selected.take().is_some() | self.clear_multi_selection() {
-            self.revision = self.revision.wrapping_add(1);
-        }
+        // Clearing chrome cannot change the committed ink. Cancellation above
+        // still invalidates real geometry changes if a drag was active.
+        self.selected = None;
+        self.clear_multi_selection();
     }
 }
 

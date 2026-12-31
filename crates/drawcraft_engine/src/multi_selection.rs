@@ -120,7 +120,8 @@ impl Engine {
         if self.multi_selected.len() == 1 {
             self.selected = self.multi_selected.pop();
         }
-        self.revision = self.revision.wrapping_add(1);
+        // Marquee completion changes only the selected IDs; the overlay redraws
+        // without re-rasterizing the saved content.
     }
 }
 

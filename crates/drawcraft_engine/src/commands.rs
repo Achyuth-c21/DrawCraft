@@ -106,7 +106,8 @@ impl Engine {
         if !self.scene.group_shapes(ids) {
             return false;
         }
-        self.finish_direct_edit(before);
+        // Group metadata is undoable but leaves every rendered shape unchanged.
+        self.history.record(before, &self.scene);
         true
     }
 
@@ -117,7 +118,8 @@ impl Engine {
         if !self.scene.ungroup(id) {
             return false;
         }
-        self.finish_direct_edit(before);
+        // Group metadata is undoable but leaves every rendered shape unchanged.
+        self.history.record(before, &self.scene);
         true
     }
 

@@ -2718,3 +2718,65 @@ mod stability_history_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod stability_metadata_paint_tests {
+    use super::*;
+
+    /// Mixed drawings use the raster cache. Selection and group metadata change
+    /// only overlay lines, not the saved ink, and must not upload canvas pixels.
+    #[test]
+    fn mixed_marquee_group_and_deselect_keep_committed_texture() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280., 800.));
+        let mut scene = drawcraft_scene::Scene::default();
+        scene
+            .add_shape(
+                ShapeKind::Rectangle,
+                drawcraft_scene::Rect::new(100., 100., 250., 200.),
+            )
+            .unwrap();
+        scene
+            .add_text(
+                "Math $V=IR$".into(),
+                drawcraft_scene::Rect::new(300., 100., 500., 150.),
+            )
+            .unwrap();
+        let mut canvas = ShapeCanvas::default();
+        canvas.open_document(scene).unwrap();
+        let frame = |canvas: &mut ShapeCanvas| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| canvas.paint(ui, screen, Color32::BLACK),
+            );
+            let uploads = out
+                .textures_delta
+                .set
+                .values()
+                .flat_map(|d| d.iter())
+                .map(|d| {
+                    let [w, h] = d.image.resolution();
+                    w * h
+                })
+                .sum::<usize>();
+            out.textures_delta.clear();
+            uploads
+        };
+        assert!(frame(&mut canvas) > 0);
+        canvas.engine.begin_selection(Point::new(60., 60.));
+        canvas.engine.update_selection_drag(Point::new(550., 250.));
+        canvas.engine.finish_selection_drag();
+        assert_eq!(canvas.engine.multi_selected().len(), 2);
+        let selection = frame(&mut canvas);
+        assert!(canvas.toggle_group());
+        let group = frame(&mut canvas);
+        assert!(canvas.toggle_group());
+        let ungroup = frame(&mut canvas);
+        canvas.engine.clear_selection();
+        let deselect = frame(&mut canvas);
+        assert_eq!([selection, group, ungroup, deselect], [0; 4]);
+    }
+}
