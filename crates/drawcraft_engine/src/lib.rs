@@ -600,6 +600,7 @@ impl Engine {
             Some(original) => SelectionDrag::Move {
                 anchor: point,
                 originals: vec![original],
+                start_revision: self.revision,
             },
             None => SelectionDrag::Marquee {
                 anchor: point,
@@ -618,7 +619,9 @@ impl Engine {
                 // Only the transient outline changes; the drawing stays untouched.
                 *pointer = point;
             }
-            Some(SelectionDrag::Move { anchor, originals }) => {
+            Some(SelectionDrag::Move {
+                anchor, originals, ..
+            }) => {
                 let delta = point - *anchor;
                 let mut changed = false;
                 for shape in originals.iter() {

@@ -9,6 +9,9 @@ pub(super) enum SelectionDrag {
     Move {
         anchor: Point,
         originals: Vec<Shape>,
+        // Rigid translation cannot change local content; retain the press-time
+        // revision for the existing live renderer until this gesture ends.
+        start_revision: u64,
     },
     Marquee {
         anchor: Point,
@@ -64,7 +67,21 @@ impl Engine {
         self.movement = Some(SelectionDrag::Move {
             anchor: point,
             originals,
+            start_revision: self.revision,
         });
+    }
+
+    /// A collective translation can reuse local object pixels at the press-time revision.
+    /// The normal scene revision still changes for every geometry edit and history restore.
+    pub fn collective_move_revision(&self) -> Option<u64> {
+        match &self.movement {
+            Some(SelectionDrag::Move {
+                originals,
+                start_revision,
+                ..
+            }) if originals.len() > 1 => Some(*start_revision),
+            _ => None,
+        }
     }
 
     /// Current selection rectangle while the pointer is held on empty canvas.

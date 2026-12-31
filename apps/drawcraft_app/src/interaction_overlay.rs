@@ -291,8 +291,9 @@ impl InteractionOverlay {
 /// content that already needs pixels. The scene's stacking order is unchanged.
 #[derive(Default)]
 pub(super) struct NavigationOverlay {
-    // Scene revisions invalidate content, but camera changes never do.
-    key: Option<(u64, Color32)>,
+    // Rigid collective moves share their press-time local content. The boolean
+    // distinguishes this gesture from ordinary navigation at the same revision.
+    key: Option<(u64, Color32, bool)>,
     textures: std::collections::HashMap<u64, (egui::TextureHandle, (f64, f64))>,
 }
 
@@ -306,7 +307,7 @@ impl NavigationOverlay {
     /// Vector/image-only navigation is already final-quality, so do not fall back
     /// to an expensive full-canvas repaint just because the user's fingers stopped.
     pub(super) fn can_keep(&self, engine: &Engine, color: Color32) -> bool {
-        self.key == Some((engine.revision(), color))
+        self.key == Some((engine.revision(), color, false))
             && engine
                 .scene()
                 .shapes()
@@ -317,7 +318,14 @@ impl NavigationOverlay {
     /// Render current geometry directly instead of enlarging an old canvas bitmap.
     pub(super) fn paint(&mut self, ui: &egui::Ui, view: View, color: Color32, engine: &Engine) {
         let scene = engine.scene();
-        let key = (engine.revision(), color);
+        // Moving a group only translates text/table/image content, while vector
+        // paths (including refreshed connectors) use current geometry every frame.
+        let collective = engine.collective_move_revision();
+        let key = (
+            collective.unwrap_or_else(|| engine.revision()),
+            color,
+            collective.is_some(),
+        );
         if self.key != Some(key) {
             self.clear();
             self.key = Some(key);

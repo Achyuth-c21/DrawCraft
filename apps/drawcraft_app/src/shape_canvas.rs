@@ -1065,8 +1065,11 @@ impl ShapeCanvas {
                     | ShapeKind::Pen
             )
         });
+        // A collective translation uses the same ordered navigation painter:
+        // its local content pixels are unchanged while positions move.
         let navigation = view.live_zoom
             || self.pan_drag.is_some()
+            || self.engine.collective_move_revision().is_some()
             || self.navigation_overlay.can_keep(&self.engine, color);
         if (vector_only || (navigation && !self.engine.is_shape_drawing()))
             && self.text_editor.is_none()
@@ -2778,5 +2781,101 @@ mod stability_metadata_paint_tests {
         canvas.engine.clear_selection();
         let deselect = frame(&mut canvas);
         assert_eq!([selection, group, ungroup, deselect], [0; 4]);
+    }
+}
+
+#[cfg(test)]
+mod stability_collective_paint_tests {
+    use super::*;
+    use drawcraft_scene::{ImageAsset, Rect as WorldRect, Scene, table::Table};
+
+    /// A rigid collective move cannot change individual text/table/image content dimensions.
+    /// The existing per-object textures should upload once when the live painter starts,
+    /// not on each move sample. Record CPU time separately from display FPS.
+    #[test]
+    fn mixed_collective_motion_reuses_content() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280., 800.));
+        let mut scene = Scene::default();
+        for i in 0..15 {
+            let x = 60. + f64::from(i % 5) * 170.;
+            let y = 70. + f64::from(i / 5) * 130.;
+            scene
+                .add_shape(
+                    ShapeKind::Rectangle,
+                    WorldRect::new(x, y, x + 105., y + 75.),
+                )
+                .unwrap();
+        }
+        scene
+            .add_text(
+                "Ohm's law $V=IR$ and $\\frac{a}{b}$".into(),
+                WorldRect::new(60., 460., 360., 510.),
+            )
+            .unwrap();
+        let table = scene
+            .add_table(
+                Table::new(3, 3).unwrap(),
+                WorldRect::new(450., 460., 650., 580.),
+            )
+            .unwrap();
+        scene.set_cell(table.id, 0, 0, "note $x^2$".into());
+        scene
+            .add_image(
+                ImageAsset::from_rgba(16, 16, vec![255; 1024]).unwrap(),
+                WorldRect::new(750., 460., 850., 560.),
+            )
+            .unwrap();
+        let original = scene.clone();
+        let mut canvas = ShapeCanvas::default();
+        canvas.open_document(scene).unwrap();
+        let frame = |canvas: &mut ShapeCanvas| {
+            let start = std::time::Instant::now();
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    focused: true,
+                    ..Default::default()
+                },
+                |ui| canvas.paint(ui, screen, Color32::BLACK),
+            );
+            let px = out
+                .textures_delta
+                .set
+                .values()
+                .flat_map(|d| d.iter())
+                .map(|d| {
+                    let [w, h] = d.image.resolution();
+                    w * h
+                })
+                .sum::<usize>();
+            out.textures_delta.clear();
+            let _ = ctx.tessellate(out.shapes, out.pixels_per_point);
+            (start.elapsed().as_secs_f64() * 1000., px)
+        };
+        let _ = frame(&mut canvas);
+        canvas.engine.begin_selection(Point::new(10., 20.));
+        canvas.engine.update_selection_drag(Point::new(1000., 700.));
+        canvas.engine.finish_selection_drag();
+        assert_eq!(canvas.engine.multi_selected().len(), 18);
+        let _ = frame(&mut canvas);
+        canvas.engine.begin_selection(Point::new(80., 100.));
+        let warmup = frame(&mut canvas);
+        let mut samples = vec![];
+        for i in 1..=5 {
+            canvas
+                .engine
+                .update_selection_drag(Point::new(80. + f64::from(i) * 2., 100.));
+            samples.push(frame(&mut canvas));
+        }
+        canvas.engine.finish_selection_drag();
+        let final_frame = frame(&mut canvas);
+        assert_ne!(canvas.engine.scene(), &original);
+        assert!(canvas.engine.undo());
+        assert_eq!(canvas.engine.scene(), &original);
+        println!(
+            "collective warmup {warmup:?}, five move samples {samples:?}, release {final_frame:?}"
+        );
+        assert_eq!(samples.iter().map(|s| s.1).sum::<usize>(), 0);
     }
 }
