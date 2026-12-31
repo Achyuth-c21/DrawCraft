@@ -20,6 +20,14 @@ impl History {
     /// Ignore no-op gestures, and discard the redo branch only after a genuine change.
     pub(super) fn record(&mut self, before: Scene, after: &Scene) {
         if before != *after {
+            // Live cell keystrokes do not call record. An independent recorded
+            // mutation must end their pending transaction at its own before-state,
+            // otherwise the cell undo snapshot absorbs the unrelated edit.
+            if let Some(cell_before) = self.cell_start.take()
+                && cell_before != before
+            {
+                self.push_undo(cell_before);
+            }
             self.push_undo(before);
             self.redo.clear();
         }
@@ -50,6 +58,8 @@ impl Engine {
         self.cancel_selection_drag();
         // Individual cell editing replaces any collective selection.
         self.clear_multi_selection();
+        // A second session must not silently overwrite the first session snapshot.
+        self.finish_table_edit();
         self.history.cell_start = Some(self.scene.clone());
     }
 
@@ -245,5 +255,35 @@ mod tests {
             assert!(e.redo());
         }
         assert_eq!(e.scene.shapes().len(), HISTORY_LIMIT + 2);
+    }
+}
+
+#[cfg(test)]
+mod stability_transaction_tests {
+    use super::*;
+    use drawcraft_scene::Rect;
+
+    /// A direct unrelated mutation must split the cell history transaction,
+    /// rather than creating an undo entry that removes multiple unrelated edits.
+    #[test]
+    fn cell_session_cannot_absorb_unrelated_edits() {
+        let mut e = Engine::default();
+        let table = e.add_table(2, 2, Rect::new(20., 20., 180., 90.)).unwrap();
+        let measure = |text: &str, _: Option<f64>| (text.len() as f64 * 12., 20.);
+        e.begin_table_edit();
+        assert!(e.edit_table_cell(table.id, 0, 0, "Step1".into(), measure));
+        let note = e
+            .add_text("Note".into(), Rect::new(300., 50., 400., 90.))
+            .unwrap();
+        assert!(e.edit_table_cell(table.id, 0, 0, "Step2".into(), measure));
+        e.finish_table_edit();
+        assert!(e.undo());
+        assert_eq!(e.scene.table(table.id).unwrap().cell(0, 0), Some("Step1"));
+        assert_eq!(e.scene.text(note.id), Some("Note"));
+        assert!(e.undo());
+        assert!(e.scene.text(note.id).is_none());
+        assert_eq!(e.scene.table(table.id).unwrap().cell(0, 0), Some("Step1"));
+        assert!(e.undo());
+        assert_eq!(e.scene.table(table.id).unwrap().cell(0, 0), Some(""));
     }
 }

@@ -303,8 +303,12 @@ impl Engine {
 
     /// Cancel a live table edit by restoring its full press-time geometry and sizing policy.
     pub fn restore_table_edit(&mut self, shape: Shape, table: drawcraft_scene::table::Table) {
-        // Escape cancels the entire session without clearing redo history.
-        self.history.cell_start = None;
+        // Escape cancels only a still-active session. An unrelated recorded mutation
+        // may have already closed it; restoring an obsolete cell snapshot would then
+        // undo completed work outside the transaction.
+        if self.history.cell_start.take().is_none() {
+            return;
+        }
         if self.scene.restore_table(shape, table) {
             self.revision = self.revision.wrapping_add(1);
         }

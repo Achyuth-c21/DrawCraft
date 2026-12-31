@@ -13,6 +13,8 @@ pub(super) struct TableEditor {
     // Escape restores both the original content and manual sizing choices.
     original: (Shape, Table),
     rect: Rect,
+    // A reopened or ID-reused cell must start with its own local undo state.
+    first_paint: bool,
 }
 
 impl TableEditor {
@@ -28,6 +30,7 @@ impl TableEditor {
             original: (shape, table.clone()),
             text,
             rect,
+            first_paint: true,
         })
     }
 
@@ -83,6 +86,12 @@ impl TableEditor {
         let id = ui
             .scope_id()
             .with(("table-cell", self.id, self.row, self.col));
+        // Scene IDs can be reused after undo/open. Do not inherit a prior edit's
+        // native widget undo history, while preserving it throughout this session.
+        if self.first_paint {
+            egui::widgets::text_edit::TextEditState::default().store(ui.ctx(), id);
+            self.first_paint = false;
+        }
         if !ui.memory(|memory| memory.has_focus(id)) {
             ui.memory_mut(|memory| memory.request_focus(id));
         }

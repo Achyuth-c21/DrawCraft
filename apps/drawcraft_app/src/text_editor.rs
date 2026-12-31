@@ -175,6 +175,11 @@ impl TextEditor {
         let rect = UiRect::from_min_size(Pos2::new(origin.x, origin.y), Vec2::new(width, height));
         // Stable widget ID preserves the cursor and selection across frames.
         let id = ui.scope_id().with("canvas-text-edit");
+        // The widget ID is reused across sessions, but its undo history belongs to
+        // the active draft only. Reset once on first paint, not on every frame.
+        if self.rect.is_none() {
+            egui::widgets::text_edit::TextEditState::default().store(ui.ctx(), id);
+        }
         // The opening canvas click can clear egui focus at the end of that frame.
         // While editing is active, restore focus before processing the next keyboard event.
         if !ui.memory(|memory| memory.has_focus(id)) {
@@ -583,5 +588,57 @@ Second line"
         let rendered = engine.scene().shapes()[0];
         assert!(rendered.bounds.width() < bounds.width());
         assert_eq!(engine.scene().text(rendered.id), Some(source));
+    }
+}
+
+#[cfg(test)]
+mod stability_undo_tests {
+    use super::*;
+
+    /// A new edit session must not inherit the undo state of a previously edited object.
+    #[test]
+    fn fresh_editor_undo_does_not_import_previous_text() {
+        let ctx = egui::Context::default();
+        let screen = UiRect::from_min_size(Pos2::ZERO, Vec2::new(800., 600.));
+        let mut scene = drawcraft_scene::Scene::default();
+        let shape = scene
+            .add_text("SecretFirst".into(), Rect::new(100., 100., 300., 140.))
+            .unwrap();
+        let frame = |editor: &mut TextEditor, time, events: Vec<egui::Event>| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(time),
+                    focused: true,
+                    events,
+                    ..Default::default()
+                },
+                |ui| editor.paint(ui, screen, Color32::BLACK),
+            );
+            output.textures_delta.clear();
+        };
+        let mut first = TextEditor::existing(shape, "SecretFirst", false);
+        frame(&mut first, 0., vec![]);
+        frame(&mut first, 1., vec![egui::Event::Text(" changed".into())]);
+        frame(&mut first, 2., vec![]);
+        assert!(first.content.contains("SecretFirst"));
+        let mut second = TextEditor::new(Point::new(400., 100.));
+        frame(&mut second, 3., vec![]);
+        frame(
+            &mut second,
+            4.,
+            vec![egui::Event::Key {
+                key: egui::Key::Z,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::COMMAND,
+            }],
+        );
+        assert!(
+            second.content.is_empty(),
+            "previous object's text leaked: {:?}",
+            second.content
+        );
     }
 }
