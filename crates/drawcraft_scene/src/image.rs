@@ -11,14 +11,18 @@ pub struct ImageAsset {
 }
 
 impl ImageAsset {
-    /// Verify the serialized payload agrees exactly with its declared dimensions.
+    /// Apply the existing per-image resource/length invariant before conversion
+    /// or scene insertion, not just on document validation.
+    fn dimensions_match(width: u32, height: u32, len: usize) -> bool {
+        (1..=8192).contains(&width)
+            && (1..=8192).contains(&height)
+            && u64::from(width) * u64::from(height) <= 32 * 1024 * 1024
+            && u64::from(width) * u64::from(height) * 4 == len as u64
+    }
+
+    /// Verify serialized dimensions and actual premultiplied channel invariants.
     pub(super) fn valid(&self) -> bool {
-        self.width > 0
-            && self.height > 0
-            && self.width <= 8192
-            && self.height <= 8192
-            && u64::from(self.width) * u64::from(self.height) <= 32 * 1024 * 1024
-            && u64::from(self.width) * u64::from(self.height) * 4 == self.pixels.len() as u64
+        Self::dimensions_match(self.width, self.height, self.pixels.len())
             && self
                 .pixels
                 .as_chunks::<4>()
@@ -29,29 +33,35 @@ impl ImageAsset {
 
     /// Accept a decoded premultiplied image only when dimensions and storage agree.
     pub fn from_premultiplied(width: u32, height: u32, pixels: Vec<u8>) -> Option<Self> {
-        let count = (width as usize)
-            .checked_mul(height as usize)?
-            .checked_mul(4)?;
-        if width == 0 || height == 0 || pixels.len() != count {
-            return None;
-        }
-        Some(Self {
+        // Public decoded input must obey the same rules as a loaded scene.
+        // Invalid premultiplied pixels could otherwise reach the renderer.
+        let asset = Self {
             width,
             height,
             pixels: std::sync::Arc::new(pixels),
-        })
+        };
+        asset.valid().then_some(asset)
     }
 
     /// Convert straight-alpha decoded raster pixels once, not on every render or transform.
     pub fn from_rgba(width: u32, height: u32, mut pixels: Vec<u8>) -> Option<Self> {
-        // Each four-byte channel array is one pixel; length validation occurs in the constructor.
+        // Reject impossible image sizes and lengths before scanning pixels.
+        if !Self::dimensions_match(width, height, pixels.len()) {
+            return None;
+        }
         for pixel in pixels.as_chunks_mut::<4>().0 {
             let a = u16::from(pixel[3]);
             for channel in &mut pixel[..3] {
                 *channel = ((u16::from(*channel) * a + 127) / 255) as u8;
             }
         }
-        Self::from_premultiplied(width, height, pixels)
+        // Conversion guarantees every color channel is at most alpha, so
+        // no redundant full image scan through the premultiplied constructor.
+        Some(Self {
+            width,
+            height,
+            pixels: std::sync::Arc::new(pixels),
+        })
     }
 
     /// Pixel dimensions are independent of the shape's transformable canvas bounds.
@@ -81,6 +91,28 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod stability_image_validation_tests {
+    use super::*;
+
+    /// Premultiplied channels must never exceed alpha; direct constructors
+    /// enforce the same image-specific size and pixel invariants as scene validation.
+    #[test]
+    fn image_constructors_reject_invalid_payloads() {
+        assert!(ImageAsset::from_premultiplied(1, 1, vec![255, 0, 0, 1]).is_none());
+        assert!(ImageAsset::from_premultiplied(8193, 1, vec![255; 8193 * 4]).is_none());
+        assert!(ImageAsset::from_rgba(8193, 1, vec![255; 8193 * 4]).is_none());
+        assert!(ImageAsset::from_rgba(1, 1, vec![200, 100, 50, 128]).is_some());
+    }
+
+    #[test]
+    fn image_hex_accepts_uppercase_without_changing_bytes() {
+        use serde::de::value::{Error, StrDeserializer};
+        let decoded = hex_pixels::deserialize(StrDeserializer::<Error>::new("FF0000Ff")).unwrap();
+        assert_eq!(decoded.as_slice(), &[255, 0, 0, 255]);
+    }
+}
+
 /// Lossless packed hex is more compact than a JSON array of decimal byte values.
 /// Keep the existing lossless pixel representation independent of the native document codec.
 mod hex_pixels {
@@ -106,6 +138,8 @@ mod hex_pixels {
         let nibble = |b: u8| match b {
             b'0'..=b'9' => Some(b - b'0'),
             b'a'..=b'f' => Some(b - b'a' + 10),
+            // Hexadecimal case does not change the stored byte value.
+            b'A'..=b'F' => Some(b - b'A' + 10),
             _ => None,
         };
         let mut pixels = Vec::with_capacity(text.len() / 2);
