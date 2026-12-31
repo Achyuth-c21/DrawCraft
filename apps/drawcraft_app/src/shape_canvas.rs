@@ -390,6 +390,19 @@ impl ShapeCanvas {
         self.engine.cancel_erase();
     }
 
+    /// Read the current document without ending an editor or pointer gesture.
+    pub(super) fn document_scene(&self) -> &drawcraft_scene::Scene {
+        self.engine.scene()
+    }
+
+    /// The live table editor already changes the scene; standalone text is a
+    /// separate draft, so unsaved-change checks must include it explicitly.
+    pub(super) fn has_pending_text(&self) -> bool {
+        self.text_editor
+            .as_ref()
+            .is_some_and(|editor| editor.has_changes(self.engine.scene()))
+    }
+
     /// Save the full document, unlike export which uses only the current selection.
     pub(super) fn document_snapshot(&mut self) -> drawcraft_scene::Scene {
         self.finish_document_input();
@@ -526,7 +539,7 @@ impl ShapeCanvas {
         ui: &mut egui::Ui,
         screen: Rect,
         color: Color32,
-        history_rect: Rect,
+        protected_controls: &[Rect],
         occupied: &[Rect],
     ) {
         let view = self.view(screen);
@@ -535,13 +548,19 @@ impl ShapeCanvas {
         let Some(editor) = &mut self.table_editor else {
             return;
         };
-        // A disabled history button must not be interpreted as an outside click
-        // (or a divider behind it), which would commit the live cell edit.
+        // Draw the disabled editor but do not route a modal's pointer/keyboard
+        // events through the native cell transaction.
+        if !ui.is_enabled() {
+            editor.paint(&mut self.engine, ui, color, view);
+            return;
+        }
+        // History is disabled during editing; the title/menu may lead to a
+        // canceled file action. Neither press should commit the cell or grab a divider.
         if ui.input(|i| {
             i.pointer.any_pressed()
                 && i.pointer
                     .interact_pos()
-                    .is_some_and(|p| history_rect.contains(p))
+                    .is_some_and(|p| protected_controls.iter().any(|r| r.contains(p)))
         }) {
             editor.paint(&mut self.engine, ui, color, view);
             return;
@@ -639,7 +658,7 @@ impl ShapeCanvas {
         ui: &mut egui::Ui,
         screen: Rect,
         color: Color32,
-        history_rect: Rect,
+        protected_controls: &[Rect],
     ) {
         let view = self.view(screen);
         // Match the engine's grab radius to the camera before routing any handle input.
@@ -647,13 +666,19 @@ impl ShapeCanvas {
         let Some(editor) = &mut self.text_editor else {
             return;
         };
-        // Keep the edit alive when pressing disabled document-history controls.
-        // Otherwise the outside-click commit would erase redo before button release.
+        // A modal owns input; do not let its outside click commit the draft.
+        if !ui.is_enabled() {
+            editor.paint(ui, view, color);
+            return;
+        }
+        // Keep the edit alive for history and title/menu presses. Neither is
+        // a blank-canvas click: committing here destroys redo or the active
+        // draft before the user can cancel a file action.
         if ui.input(|i| {
             i.pointer.any_pressed()
                 && i.pointer
                     .interact_pos()
-                    .is_some_and(|p| history_rect.contains(p))
+                    .is_some_and(|p| protected_controls.iter().any(|r| r.contains(p)))
         }) {
             editor.paint(ui, view, color);
             return;
@@ -2121,7 +2146,7 @@ mod tests {
                         }
                     }
                     canvas.paint(ui, screen, Color32::BLACK);
-                    canvas.paint_table_editor(ui, screen, Color32::BLACK, Rect::NOTHING, &[]);
+                    canvas.paint_table_editor(ui, screen, Color32::BLACK, &[], &[]);
                 },
             );
             output.textures_delta.clear();
@@ -2423,7 +2448,7 @@ mod tests {
                         canvas.interact_selection(ui, screen, &[], !text_enabled);
                     }
                     canvas.paint(ui, screen, Color32::BLACK);
-                    canvas.paint_text_editor(ui, screen, Color32::BLACK, Rect::NOTHING);
+                    canvas.paint_text_editor(ui, screen, Color32::BLACK, &[]);
                 },
             );
             // A headless test has no GPU surface; explicitly discard texture updates.
@@ -2705,7 +2730,7 @@ mod stability_history_tests {
                     ..Default::default()
                 },
                 |ui| {
-                    canvas.paint_text_editor(ui, screen, Color32::BLACK, history);
+                    canvas.paint_text_editor(ui, screen, Color32::BLACK, &[history]);
                 },
             );
             output.textures_delta.clear();
@@ -2991,7 +3016,7 @@ mod stability_covered_divider_tests {
                 ],
                 ..Default::default()
             },
-            |ui| canvas.paint_table_editor(ui, screen, Color32::BLACK, Rect::NOTHING, &[covered]),
+            |ui| canvas.paint_table_editor(ui, screen, Color32::BLACK, &[], &[covered]),
         );
         out.textures_delta.clear();
         canvas.engine.update_selection_with_table(

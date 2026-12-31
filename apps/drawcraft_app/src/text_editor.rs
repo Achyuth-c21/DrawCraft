@@ -61,6 +61,14 @@ impl TextEditor {
         self
     }
 
+    /// Check the draft without committing it merely to open a file confirmation.
+    pub(super) fn has_changes(&self, scene: &drawcraft_scene::Scene) -> bool {
+        match self.original {
+            Some(shape) => scene.text(shape.id) != Some(self.content.as_str()),
+            None => !self.content.trim().is_empty(),
+        }
+    }
+
     /// Temporarily hide the original saved text while its editable version is shown.
     pub(super) fn hidden_id(&self) -> Option<u64> {
         self.original.map(|shape| shape.id)
@@ -182,7 +190,8 @@ impl TextEditor {
         }
         // The opening canvas click can clear egui focus at the end of that frame.
         // While editing is active, restore focus before processing the next keyboard event.
-        if !ui.memory(|memory| memory.has_focus(id)) {
+        // A disabled editor is visible behind a modal but cannot reclaim focus.
+        if ui.is_enabled() && !ui.memory(|memory| memory.has_focus(id)) {
             ui.memory_mut(|memory| memory.request_focus(id));
         }
         // Wrap the same native multiline input with completion; normal prose still uses

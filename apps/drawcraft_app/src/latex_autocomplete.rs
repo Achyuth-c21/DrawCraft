@@ -45,6 +45,13 @@ impl Autocomplete {
         edit: egui::TextEdit<'_>,
         ink: Color32,
     ) -> TextEditOutput {
+        // The enclosing modal owns keyboard input; do not consume its Escape,
+        // Tab or Enter through a previously open math popup.
+        if !ui.is_enabled() {
+            self.open = false;
+            self.bounds = None;
+            return edit.show(ui);
+        }
         let ctx = ui.ctx().clone();
         // Consume only unmodified menu keys when the popup was open on the preceding frame.
         // Modified arrows, shortcuts, and ordinary prose continue through the native widget.

@@ -92,7 +92,8 @@ impl TableEditor {
             egui::widgets::text_edit::TextEditState::default().store(ui.ctx(), id);
             self.first_paint = false;
         }
-        if !ui.memory(|memory| memory.has_focus(id)) {
+        // A disabled editor is visible behind a modal but cannot reclaim focus.
+        if ui.is_enabled() && !ui.memory(|memory| memory.has_focus(id)) {
             ui.memory_mut(|memory| memory.request_focus(id));
         }
         let rect = self.rect;

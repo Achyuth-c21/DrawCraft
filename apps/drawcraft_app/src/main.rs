@@ -474,14 +474,19 @@ impl eframe::App for DrawCraft {
             && !self.library.naming()
             && let Some(path) = self.desktop_open.take(ui.ctx())
         {
-            let current = self.shape_canvas.document_snapshot();
-            if self.files.is_named() || self.files.dirty(&current) {
+            // Opening a separate window must not finish native input in this one.
+            let dirty = self.files.dirty(self.shape_canvas.document_scene())
+                || self.shape_canvas.has_pending_text();
+            if self.files.is_named() || dirty {
                 if let Err(error) = desktop_open::new_window(&path) {
                     self.file_notice = Some(error);
                 }
             } else {
-                self.files
-                    .start(FileAction::OpenPath(path), current, ui.ctx());
+                self.files.start(
+                    FileAction::OpenPath(path),
+                    self.shape_canvas.document_scene().clone(),
+                    ui.ctx(),
+                );
             }
         }
         // Guard unsaved changes on ordinary operating-system window close.
@@ -715,10 +720,26 @@ impl eframe::App for DrawCraft {
             .paint_eraser_cursor(ui, screen, colors.text);
         self.shape_canvas.paint_laser(ui, screen);
         // Overlay native text editing on the canvas before painting the unchanged floating panels.
-        self.shape_canvas
-            .paint_text_editor(ui, screen, colors.text, history_rect);
-        self.shape_canvas
-            .paint_table_editor(ui, screen, colors.text, history_rect, &occupied);
+        // An active file/menu/modal surface owns input, including presses that
+        // would otherwise commit a text draft behind the confirmation.
+        ui.scope(|ui| {
+            if blocked {
+                ui.disable();
+            }
+            self.shape_canvas.paint_text_editor(
+                ui,
+                screen,
+                colors.text,
+                &[history_rect, title_rect],
+            );
+            self.shape_canvas.paint_table_editor(
+                ui,
+                screen,
+                colors.text,
+                &[history_rect, title_rect],
+                &occupied,
+            );
+        });
 
         // Disable control activation while a native document dialog owns the input.
         if self.export.open()
@@ -767,7 +788,11 @@ impl eframe::App for DrawCraft {
         self.export.paint(ui, screen, colors);
         // Unsaved-change confirmation is inside DrawCraft, never hidden behind the desktop window.
         if let Some(action) = self.confirm_file_action.clone() {
-            let mut choice = None;
+            // Escape cancels without choosing a destructive action.
+            let mut choice = ui
+                .ctx()
+                .input(|i| i.key_pressed(egui::Key::Escape))
+                .then_some(3);
             egui::Window::new("Unsaved drawing")
                 .collapsible(false)
                 .resizable(false)
@@ -793,8 +818,10 @@ impl eframe::App for DrawCraft {
                     self.start_file_action(FileAction::Save, ui.ctx());
                 } else if choice == 2 {
                     // Discard permission applies only if the requested New/Open/Close succeeds.
-                    let scene = self.shape_canvas.document_snapshot();
-                    self.files.start(action, scene, ui.ctx());
+                    // Keep the active draft until successful replacement; a canceled picker
+                    // or failed load must not turn it into a committed edit underneath.
+                    self.files
+                        .start(action, self.shape_canvas.document_scene().clone(), ui.ctx());
                 }
             }
         }
@@ -862,15 +889,24 @@ impl DrawCraft {
             return false;
         }
         self.file_menu_open = false;
-        let scene = self.shape_canvas.document_snapshot();
-        // Prompt before opening the native picker; canceling the picker leaves the scene intact.
-        if matches!(
+        // Check dirty state before committing any editor. A Cancel or failed Open
+        // must leave the live text draft exactly where the user was typing.
+        let leaving = matches!(
             action,
             FileAction::New | FileAction::Open | FileAction::OpenPath(_) | FileAction::Close
-        ) && self.files.dirty(&scene)
+        );
+        if leaving
+            && (self.files.dirty(self.shape_canvas.document_scene())
+                || self.shape_canvas.has_pending_text())
         {
             self.confirm_file_action = Some(action);
         } else {
+            let scene = if leaving {
+                self.shape_canvas.document_scene().clone()
+            } else {
+                // An explicit save still commits native input before taking the snapshot.
+                self.shape_canvas.document_snapshot()
+            };
             self.files.start(action, scene, ctx);
         }
         true
@@ -1330,5 +1366,104 @@ mod stability_close_tests {
             assert!(std::time::Instant::now() < deadline);
             std::thread::yield_now();
         }
+    }
+}
+
+#[cfg(test)]
+mod stability_cancel_file_tests {
+    use super::*;
+
+    /// A dirty text draft triggers confirmation without modifying the scene.
+    /// Canceling that confirmation must leave both editor and draft active.
+    #[test]
+    fn canceled_new_preserves_uncommitted_text() {
+        let ctx = egui::Context::default();
+        let mut app = DrawCraft::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800., 600.));
+        let pos = Pos2::new(200., 200.);
+        let mut frame = |events| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    focused: true,
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    app.shape_canvas.interact_text(ui, screen, &[], true, false);
+                    app.shape_canvas
+                        .paint_text_editor(ui, screen, Color32::BLACK, &[]);
+                },
+            );
+            out.textures_delta.clear();
+        };
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(vec![egui::Event::PointerMoved(pos), button(true)]);
+        frame(vec![button(false)]);
+        frame(vec![egui::Event::Text("draft to preserve".into())]);
+        assert!(app.shape_canvas.has_pending_text());
+        assert!(app.shape_canvas.document_scene().shapes().is_empty());
+        let title = Rect::from_min_size(Pos2::new(24., 24.), Vec2::new(220., 60.));
+        let menu = title.center();
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                focused: true,
+                events: vec![
+                    egui::Event::PointerMoved(menu),
+                    egui::Event::PointerButton {
+                        pos: menu,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ui| {
+                app.shape_canvas
+                    .paint_text_editor(ui, screen, Color32::BLACK, &[title]);
+            },
+        );
+        out.textures_delta.clear();
+        assert!(app.shape_canvas.has_pending_text());
+        assert!(app.shape_canvas.document_scene().shapes().is_empty());
+        assert!(app.start_file_action(FileAction::New, &ctx));
+        assert!(matches!(app.confirm_file_action, Some(FileAction::New)));
+        assert!(app.shape_canvas.document_scene().shapes().is_empty());
+        // The actual modal-click frame must not commit the draft behind the panel.
+        let outside = Pos2::new(400., 350.);
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                focused: true,
+                events: vec![
+                    egui::Event::PointerMoved(outside),
+                    egui::Event::PointerButton {
+                        pos: outside,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ui| {
+                ui.disable();
+                app.shape_canvas
+                    .paint_text_editor(ui, screen, Color32::BLACK, &[]);
+            },
+        );
+        out.textures_delta.clear();
+        assert!(app.shape_canvas.document_scene().shapes().is_empty());
+        // The real Cancel branch clears the confirmation without starting a file worker.
+        app.confirm_file_action = None;
+        assert!(app.shape_canvas.has_pending_text());
+        assert!(!app.files.busy());
     }
 }
