@@ -622,6 +622,14 @@ pub fn matches(text: &str, word: &str, start: usize, end: usize) -> Vec<(String,
     if !in_math(&before) {
         return Vec::new();
     }
+    // With an existing argument or script after the caret, completion should
+    // edit only the control word. Inserting a full example there duplicates the
+    // user's already-written TeX arguments.
+    let has_arguments = text
+        .chars()
+        .skip(end)
+        .find(|c| !c.is_whitespace())
+        .is_some_and(|c| matches!(c, '{' | '_' | '^'));
     let lower = prefix.to_ascii_lowercase();
     let mut result: Vec<_> = ENTRIES
         .iter()
@@ -643,6 +651,9 @@ pub fn matches(text: &str, word: &str, start: usize, end: usize) -> Vec<(String,
     result
         .into_iter()
         .map(|entry| {
+            if has_arguments {
+                return (format!("{}\\{}", &word[..slash], entry.command), entry);
+            }
             // A space terminates a bare control word so typing the next variable cannot turn it into
             // an unknown command; TeX ignores this separator during rendering.
             let suffix = if entry.example.ends_with(|c: char| c.is_ascii_alphabetic()) {
@@ -738,5 +749,29 @@ mod tests {
         assert_eq!(query(r"$\sin\fr", r"\sin\fr")[0].0, r"\sin\frac{a}{b}");
         assert!(query(r"$x$ \int", r"\int").is_empty());
         assert!(matches(r"$\fraction", r"\fr", 1, 4).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod stability_completion_tests {
+    use super::*;
+
+    /// An already written argument list or script stays intact when completing
+    /// the control word immediately before it.
+    #[test]
+    fn completion_keeps_existing_arguments() {
+        for (source, word, end, command) in [
+            (r"$\frac{a}{b}$", r"\frac", 6, "frac"),
+            (r"$\fr{a}{b}$", r"\fr", 4, "frac"),
+            (r"$\int_{0}^{1}$", r"\int", 5, "int"),
+        ] {
+            let results = matches(source, word, 1, end);
+            let (insertion, _) = results
+                .iter()
+                .find(|(_, entry)| entry.command == command)
+                .unwrap();
+            assert_eq!(insertion, &format!("\\{command}"));
+        }
+        assert_eq!(matches(r"$\fr", r"\fr", 1, 4)[0].0, r"\frac{a}{b}");
     }
 }
