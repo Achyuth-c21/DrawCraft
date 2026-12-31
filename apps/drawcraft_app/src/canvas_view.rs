@@ -254,20 +254,25 @@ pub(super) fn paint_grid(painter: &egui::Painter, view: View, color: egui::Color
         return;
     }
     let id = egui::Id::unique("drawcraft.fixed-grid.tile");
+    // Rasterize the unchanged logical pattern at actual display density,
+    // rather than bilinearly enlarging a fixed 200-pixel tile at every DPI.
+    let max_side = painter.ctx().input(|i| i.max_texture_side).clamp(1, 2048);
+    let size = ((GRID_TILE_POINTS * f64::from(painter.ctx().pixels_per_point())).round() as usize)
+        .clamp(1, max_side);
     let cached = painter
         .ctx()
-        .data_mut(|data| data.get_temp::<(egui::Color32, egui::TextureHandle)>(id));
+        .data_mut(|data| data.get_temp::<(egui::Color32, usize, egui::TextureHandle)>(id));
     let texture = match cached {
-        Some((stored, texture)) if stored == color => texture,
+        Some((stored, stored_size, texture)) if stored == color && stored_size == size => texture,
         _ => {
             let texture = painter.ctx().load_texture(
                 "DrawCraft approved grid",
-                grid_tile(color),
+                grid_tile(color, size),
                 egui::TextureOptions::LINEAR_REPEAT,
             );
             painter
                 .ctx()
-                .data_mut(|data| data.insert_temp(id, (color, texture.clone())));
+                .data_mut(|data| data.insert_temp(id, (color, size, texture.clone())));
             texture
         }
     };
@@ -279,24 +284,23 @@ pub(super) fn paint_grid(painter: &egui::Painter, view: View, color: egui::Color
 
 /// Preserve the approved FigCraft dashed/solid pattern. Present this tile at 250 screen points,
 /// matching the reference screenshot at roughly 250% of the former world-grid scale.
-fn grid_tile(theme: egui::Color32) -> egui::ColorImage {
-    const N: usize = 200;
+fn grid_tile(theme: egui::Color32, size: usize) -> egui::ColorImage {
     let light = theme.r() > 128;
-    let minor = if light {
-        egui::Color32::from_gray(229)
-    } else {
-        theme
-    };
+    // Use the caller's palette instead of overriding light minor grid ink.
+    let minor = theme;
     let major = if light {
         egui::Color32::from_gray(221)
     } else {
         egui::Color32::from_rgb(61, 64, 71)
     };
-    let mut pixels = Vec::with_capacity(N * N);
-    for y in 0..N {
-        for x in 0..N {
-            let x = (x as f64 + 0.5) / 2.;
-            let y = (y as f64 + 0.5) / 2.;
+    let mut pixels = Vec::with_capacity(size * size);
+    // The reference coordinates remain 0–100 regardless of texture density,
+    // preserving the approved 50-point squares and dash/gap proportions.
+    let scale = 100. / size as f64;
+    for y in 0..size {
+        for x in 0..size {
+            let x = (x as f64 + 0.5) * scale;
+            let y = (y as f64 + 0.5) * scale;
             let major_line = x.min(100. - x) < 0.5 || y.min(100. - y) < 0.5;
             let minor_vertical =
                 (1..5).any(|i| (x - (20. * i as f64 + 0.5)).abs() < 0.5) && y % 6. < 3.;
@@ -311,16 +315,31 @@ fn grid_tile(theme: egui::Color32) -> egui::ColorImage {
             });
         }
     }
-    egui::ColorImage::new([N, N], pixels)
+    egui::ColorImage::new([size, size], pixels)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// The light theme's concrete palette color must reach minor guide lines.
+    #[test]
+    fn grid_uses_theme_minor_ink() {
+        let ink = egui::Color32::from_rgb(233, 234, 237);
+        for size in [200, 250, 500] {
+            let tile = grid_tile(ink, size);
+            assert_eq!(tile.resolution(), [size, size]);
+            assert!(tile.pixels().contains(&ink));
+            // A point near the first minor line, inside its first dash.
+            let x = (0.205 * size as f64).floor() as usize;
+            let y = (0.015 * size as f64).floor() as usize;
+            assert_eq!(tile.pixels()[y * size + x], ink);
+        }
+    }
+
     /// A major line is continuous, a minor line has the original three-on/three-off pattern.
     #[test]
     fn approved_dashed_grid_tile() {
-        let tile = grid_tile(egui::Color32::from_gray(229));
+        let tile = grid_tile(egui::Color32::from_gray(229), 200);
         let pixel = |x: usize, y: usize| tile.pixels()[y * 200 + x];
         assert_ne!(pixel(0, 9).a(), 0);
         assert_ne!(pixel(0, 19).a(), 0);
@@ -370,6 +389,18 @@ mod tests {
                 < 0.001
         );
     }
+    /// Fractional DPI raster projection must reflect the actual texel extent,
+    /// not stretch a ceil-rounded raster across the smaller logical viewport.
+    #[test]
+    fn fractional_dpi_raster_mapping_preserves_texel_scale() {
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(801.3, 602.7));
+        let view = Camera::default().view(screen);
+        let region = RasterRegion::for_view(view, 1.25, 4096);
+        let projected = region.screen_rect(view);
+        assert!((projected.width() * 1.25 - region.size[0] as f32).abs() < 0.001);
+        assert!((projected.height() * 1.25 - region.size[1] as f32).abs() < 0.001);
+    }
+
     /// A real limited backend must fit both an oversized margin and a
     /// viewport larger than its hardware limit while covering the world view.
     #[test]

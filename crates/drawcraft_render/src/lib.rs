@@ -887,3 +887,33 @@ mod property_render_tests {
         assert!(big.0 > normal.0 * 1.5 && big.1 > normal.1 * 1.5);
     }
 }
+
+#[cfg(test)]
+mod stability_handle_ink_tests {
+    use super::*;
+
+    /// Red object ink does not determine neutral selection chrome in either theme.
+    #[test]
+    fn custom_shape_style_keeps_theme_handle_surface() {
+        let mut scene = Scene::default();
+        let shape = scene
+            .add_shape(ShapeKind::Rectangle, Rect::new(40., 40., 90., 90.))
+            .unwrap();
+        scene.set_style(
+            shape.id,
+            ObjectStyle {
+                stroke: Some([255, 0, 0, 255]),
+                ..Default::default()
+            },
+        );
+        let corner = transform::corner_handle(shape.bounds, transform::Corner::TopLeft);
+        for (theme, expected) in [([32, 33, 36, 255], 255), ([236, 238, 242, 255], 23)] {
+            let pix = render_shapes(&scene, None, Some(shape.id), 150, 150, 1., theme).unwrap();
+            let pixel = pix.pixel(corner.x as u32, corner.y as u32).unwrap();
+            assert_eq!(
+                (pixel.red(), pixel.green(), pixel.blue()),
+                (expected, expected, expected)
+            );
+        }
+    }
+}
