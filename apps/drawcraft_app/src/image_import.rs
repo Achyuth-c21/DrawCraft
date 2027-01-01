@@ -18,18 +18,22 @@ impl ImageImport {
     }
 
     /// Open the native dialog once, then decode only the user-selected local image on a worker.
-    pub(super) fn open(&mut self, ctx: &egui::Context) {
+    pub(super) fn open(&mut self, ctx: &egui::Context, parent: &eframe::Frame) {
         if self.pending.is_some() {
             return;
         }
         let (tx, rx) = mpsc::channel();
         self.pending = Some(rx);
         let ctx = ctx.clone();
+        // Collect the real native window handle while on the UI thread. The
+        // app's existing busy-close guard keeps the parent alive until this
+        // worker completes, so the portal can correctly stack/focus the picker.
+        let dialog = rfd::FileDialog::new()
+            .set_title("Import image")
+            .add_filter("Images", SUPPORTED_EXTENSIONS)
+            .set_parent(parent);
         std::thread::spawn(move || {
-            let path = rfd::FileDialog::new()
-                .set_title("Import image")
-                .add_filter("Images", SUPPORTED_EXTENSIONS)
-                .pick_file();
+            let path = dialog.pick_file();
             let result = path
                 .map(|path| drawcraft_render::load_image(&path))
                 .transpose();

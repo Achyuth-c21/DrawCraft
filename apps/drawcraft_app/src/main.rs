@@ -460,7 +460,7 @@ impl eframe::App for DrawCraft {
         Palette::new(self.dark).canvas.to_normalized_gamma_f32()
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let colors = Palette::new(self.dark);
         let screen = ui.max_rect();
         // Drain Wayland even when a minimized surface returns early. The factor
@@ -854,7 +854,7 @@ impl eframe::App for DrawCraft {
                 ui.ctx().request_repaint();
             }
         }
-        self.paint_tools_panel(ui, tools_rect, colors, button_width, scale);
+        self.paint_tools_panel(ui, tools_rect, colors, button_width, scale, frame);
         self.paint_utility_panel(ui, utility_rect, colors, button_width, scale);
         if zoom_rect.is_positive() {
             self.paint_bottom_panels(ui, screen, colors, zoom_rect, history_rect);
@@ -1123,6 +1123,7 @@ impl DrawCraft {
         colors: Palette,
         button_width: f32,
         scale: f32,
+        frame: &eframe::Frame,
     ) {
         let p = ui.painter().clone();
         // Main toolbar: maintain equal button sizes and five-point spacing.
@@ -1165,7 +1166,7 @@ impl DrawCraft {
             ) {
                 // Clicking Image opens the system file picker instead of starting a shape drag.
                 if *icon == Icon::Image {
-                    self.image_import.open(ui.ctx());
+                    self.image_import.open(ui.ctx(), frame);
                     self.active = Icon::Select;
                 } else {
                     self.active = *icon;
