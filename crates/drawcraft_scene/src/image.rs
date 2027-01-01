@@ -105,6 +105,32 @@ mod stability_image_validation_tests {
         assert!(ImageAsset::from_rgba(1, 1, vec![200, 100, 50, 128]).is_some());
     }
 
+    /// The existing string format decodes exact bytes in place, including a
+    /// realistic large payload, and still rejects malformed input.
+    #[test]
+    fn large_image_hex_decodes_exactly_and_rejects_invalid_pairs() {
+        use serde::de::value::{Error, StringDeserializer};
+        let hex = "123456fF".repeat(512 * 512);
+        let decoded = hex_pixels::deserialize(StringDeserializer::<Error>::new(hex)).unwrap();
+        let image =
+            ImageAsset::from_premultiplied(512, 512, std::sync::Arc::unwrap_or_clone(decoded))
+                .unwrap();
+        assert!(
+            image
+                .pixels()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|p| *p == [0x12, 0x34, 0x56, 0xff])
+        );
+        for invalid in ["0", "xx", "é"] {
+            assert!(
+                hex_pixels::deserialize(StringDeserializer::<Error>::new(invalid.to_owned()))
+                    .is_err()
+            );
+        }
+    }
+
     #[test]
     fn image_hex_accepts_uppercase_without_changing_bytes() {
         use serde::de::value::{Error, StrDeserializer};
@@ -130,9 +156,11 @@ mod hex_pixels {
     }
 
     pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Arc<Vec<u8>>, D::Error> {
-        let text = String::deserialize(d)?;
-        // Reject odd lengths and oversized input without allocating decoded bytes.
-        if text.len() % 2 != 0 || text.len() > 32 * 1024 * 1024 * 8 {
+        // The deserializer already owns the hex string. Reuse that allocation
+        // instead of allocating a second full decoded-image buffer alongside it.
+        let mut pixels = String::deserialize(d)?.into_bytes();
+        // Reject odd lengths and oversized input before decoding.
+        if pixels.len() % 2 != 0 || pixels.len() > 32 * 1024 * 1024 * 8 {
             return Err(D::Error::custom("invalid image payload length"));
         }
         let nibble = |b: u8| match b {
@@ -142,12 +170,18 @@ mod hex_pixels {
             b'A'..=b'F' => Some(b - b'A' + 10),
             _ => None,
         };
-        let mut pixels = Vec::with_capacity(text.len() / 2);
-        for p in text.as_bytes().as_chunks::<2>().0 {
-            let a = nibble(p[0]).ok_or_else(|| D::Error::custom("invalid image hex"))?;
-            let b = nibble(p[1]).ok_or_else(|| D::Error::custom("invalid image hex"))?;
-            pixels.push(a * 16 + b);
+        let decoded_len = pixels.len() / 2;
+        for i in 0..decoded_len {
+            // Reading two input bytes before writing one earlier byte cannot
+            // overwrite any unread pair, including when i == 0.
+            let a = nibble(pixels[2 * i]).ok_or_else(|| D::Error::custom("invalid image hex"))?;
+            let b =
+                nibble(pixels[2 * i + 1]).ok_or_else(|| D::Error::custom("invalid image hex"))?;
+            pixels[i] = a * 16 + b;
         }
+        pixels.truncate(decoded_len);
+        // Do not keep the larger hexadecimal capacity alive with decoded pixels.
+        pixels.shrink_to_fit();
         Ok(Arc::new(pixels))
     }
 }
