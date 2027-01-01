@@ -79,6 +79,16 @@ pub(super) fn paint(
                         colors.button
                     },
                 );
+                // Keep the same palette and menu dimensions; only the
+                // keyboard-focused row needs the existing focus border.
+                if enabled && response.has_focus() {
+                    ui.painter().rect_stroke(
+                        row,
+                        CornerRadius::same((8. * scale).round() as u8),
+                        eframe::egui::Stroke::new(scale, colors.active_border),
+                        eframe::egui::StrokeKind::Inside,
+                    );
+                }
                 paint_icon(
                     ui.painter(),
                     row.min + Vec2::new(19., 18.) * scale,

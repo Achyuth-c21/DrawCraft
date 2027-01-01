@@ -267,6 +267,17 @@ impl Autocomplete {
                                     self.selected = index;
                                     ctx.request_repaint();
                                 }
+                                // Autocomplete keeps its existing editor-owned
+                                // arrow/Enter navigation, but expose each row's
+                                // real command and selected state to native accessibility.
+                                response.widget_info(|| {
+                                    egui::WidgetInfo::selected(
+                                        egui::Role::Button,
+                                        ui.is_enabled(),
+                                        index == self.selected,
+                                        format!("{}: {}", entry.label, entry.example),
+                                    )
+                                });
                                 if index == self.selected {
                                     ui.painter().rect_filled(row, 8., colors.button);
                                     if moved {

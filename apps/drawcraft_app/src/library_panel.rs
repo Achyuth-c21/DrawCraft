@@ -356,8 +356,24 @@ impl LibraryPanel {
                                                 Vec2::new(w, CARD_HEIGHT),
                                                 Sense::click(),
                                             );
+                                            // Library cards are insert actions, not unlabeled images.
+                                            // Keep the delete control available for keyboard focus
+                                            // as well as mouse hover, retaining the same layout.
+                                            response.widget_info(|| {
+                                                egui::WidgetInfo::labeled(
+                                                    egui::Role::Button,
+                                                    ui.is_enabled(),
+                                                    format!("Insert {}", item.name),
+                                                )
+                                            });
+                                            let delete_id =
+                                                ui.scope_id().with(("delete-library", i));
+                                            let delete_focused =
+                                                ui.memory(|m| m.has_focus(delete_id));
                                             let hovered = response.hovered()
-                                                || ui.rect_contains_pointer(card);
+                                                || ui.rect_contains_pointer(card)
+                                                || response.has_focus()
+                                                || delete_focused;
                                             ui.painter().rect(
                                                 card,
                                                 8.,
@@ -366,7 +382,11 @@ impl LibraryPanel {
                                                 } else {
                                                     colors.button
                                                 },
-                                                Stroke::NONE,
+                                                if response.has_focus() {
+                                                    Stroke::new(1., colors.active_border)
+                                                } else {
+                                                    Stroke::NONE
+                                                },
                                                 StrokeKind::Inside,
                                             );
                                             let preview = Rect::from_min_size(
@@ -423,11 +443,26 @@ impl LibraryPanel {
                                             );
                                             if hovered {
                                                 // Only the icon appears on hover; no extra border around it.
-                                                let del = ui.interact(
-                                                    trash,
-                                                    ui.scope_id().with(("delete-library", i)),
-                                                    Sense::click(),
-                                                );
+                                                let del =
+                                                    ui.interact(trash, delete_id, Sense::click());
+                                                del.widget_info(|| {
+                                                    egui::WidgetInfo::labeled(
+                                                        egui::Role::Button,
+                                                        ui.is_enabled(),
+                                                        format!(
+                                                            "Delete {} from Library",
+                                                            item.name
+                                                        ),
+                                                    )
+                                                });
+                                                if del.has_focus() {
+                                                    ui.painter().rect_stroke(
+                                                        trash,
+                                                        4.,
+                                                        Stroke::new(1., colors.active_border),
+                                                        StrokeKind::Inside,
+                                                    );
+                                                }
                                                 // Use the approved refined trash lid, handle and slot geometry;
                                                 // the old rectangle and line did not read as a trash can.
                                                 super::paint_icon(
@@ -477,6 +512,13 @@ impl LibraryPanel {
                     let row = r.shrink(6.);
                     let response =
                         ui.interact(row, ui.scope_id().with("add-to-library"), Sense::click());
+                    response.widget_info(|| {
+                        egui::WidgetInfo::labeled(
+                            egui::Role::Button,
+                            ui.is_enabled(),
+                            "Add to Library",
+                        )
+                    });
                     ui.painter().rect_filled(
                         row,
                         8.,
@@ -493,6 +535,14 @@ impl LibraryPanel {
                         FontId::proportional(14.),
                         colors.text,
                     );
+                    if response.has_focus() {
+                        ui.painter().rect_stroke(
+                            row,
+                            8.,
+                            Stroke::new(1., colors.active_border),
+                            StrokeKind::Inside,
+                        );
+                    }
                     add = response.clicked();
                 });
             if add {

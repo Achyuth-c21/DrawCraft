@@ -170,6 +170,15 @@ impl ExportPanel {
                         Sense::hover()
                     },
                 );
+                // Icon-only close needs a label and the same keyboard focus
+                // border as the other export controls.
+                response.widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::Role::Button,
+                        self.pending.is_none() && ui.is_enabled(),
+                        "Close export panel",
+                    )
+                });
                 ui.painter().rect_filled(
                     cross,
                     8. * scale,
@@ -179,6 +188,14 @@ impl ExportPanel {
                         colors.button
                     },
                 );
+                if response.has_focus() && self.pending.is_none() {
+                    ui.painter().rect_stroke(
+                        cross,
+                        8. * scale,
+                        Stroke::new(scale, colors.active_border),
+                        StrokeKind::Inside,
+                    );
+                }
                 for (a, b) in [
                     (Vec2::new(-5., -5.), Vec2::new(5., 5.)),
                     (Vec2::new(-5., 5.), Vec2::new(5., -5.)),
@@ -374,6 +391,15 @@ fn text_button(
             Sense::hover()
         },
     );
+    // Expose real button semantics for keyboard and assistive input.
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::Role::Button,
+            enabled && ui.is_enabled(),
+            selected,
+            label,
+        )
+    });
     ui.painter().rect(
         r,
         8. * scale,
@@ -382,7 +408,7 @@ fn text_button(
         } else {
             colors.button
         },
-        if selected {
+        if selected || (enabled && response.has_focus()) {
             Stroke::new(scale, colors.active_border)
         } else {
             Stroke::NONE
@@ -407,6 +433,51 @@ fn text_button(
 mod tests {
     use super::*;
     use drawcraft_scene::{Rect as WorldRect, ShapeKind};
+    /// Export controls must expose a visible focus outline and their real
+    /// button label when activated via a keyboard.
+    #[test]
+    fn export_button_keyboard_focus_and_label() {
+        let ctx = egui::Context::default();
+        let r = Rect::from_min_size(Pos2::new(50., 50.), Vec2::new(144., 36.));
+        let palette = Palette::new(false);
+        let frame = |events, focus| {
+            let mut activated = false;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    focused: true,
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    if focus {
+                        ui.memory_mut(|m| m.request_focus(ui.scope_id().with("PNG")));
+                    }
+                    activated = text_button(ui, r, "PNG", false, true, palette, 1.);
+                },
+            );
+            let outline=out.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Rect(shape) if shape.rect==r && shape.stroke.width>0. && shape.stroke.color==palette.active_border));
+            let label = out.platform_output.events.iter().any(|e| {
+                e.widget_info().role == egui::Role::Button
+                    && e.widget_info().label.as_deref() == Some("PNG")
+            });
+            out.textures_delta.clear();
+            (activated, outline, label)
+        };
+        let (_, outline, label) = frame(vec![], true);
+        assert!(outline && label);
+        let (activated, _, label) = frame(
+            vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            false,
+        );
+        assert!(activated && label);
+    }
+
     /// Exercise the real toolbar: with no selection it must not open, and a selected
     /// group must exclude a distant unselected object from preview and file output.
     #[test]
