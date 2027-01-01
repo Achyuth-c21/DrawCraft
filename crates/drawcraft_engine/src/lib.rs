@@ -506,8 +506,8 @@ impl Engine {
         self.begin_selection_gesture(point);
         // Selection, body movement, rotation and ordinary resizing change
         // interaction state on press, not the document. Snapshot before their
-        // first mutation; vertex and table gestures still retain press-time history.
-        if self.movement.is_none() && self.rotating.is_none() && self.resizing.is_none() {
+        // first mutation; table gestures still retain press-time history.
+        if self.table_drag.is_some() {
             self.history.selection_start = Some(self.scene.clone());
         }
     }
@@ -1055,6 +1055,13 @@ impl Engine {
     pub fn update_selection_drag(&mut self, point: Point) {
         // Vertex edits change the path; area shapes keep their existing dispatch.
         if let Some(drag) = &mut self.vertex {
+            // An endpoint back at its press position restores the exact saved
+            // path and bindings, even when it was a valid frozen short segment.
+            // A midpoint that has started inserting retains its existing behavior.
+            if point == drag.anchor && matches!(drag.target, PathHandle::Vertex(_)) {
+                self.restore_vertex_snapshot();
+                return;
+            }
             // The midpoint may return no path until the pointer has actually moved.
             if point.is_finite()
                 && let Some(mut points) = drag.points(point)
@@ -1068,19 +1075,11 @@ impl Engine {
                     && (index == 0 || index + 1 == points.len())
                 {
                     let end = usize::from(index != 0);
-                    // Returning to the press position restores the original binding; simply
-                    // clicking an unbound endpoint near an anchor must not attach it.
-                    if point == drag.anchor {
-                        if let Some(before) = &self.history.selection_start {
-                            anchors[end] = before.attachments(id)[end];
-                        }
-                    } else {
-                        let (snapped, anchor) = self
-                            .scene
-                            .snap_anchor(points[index], self.selection_metrics.world_size(12.));
-                        points[index] = snapped;
-                        anchors[end] = anchor;
-                    }
+                    let (snapped, anchor) = self
+                        .scene
+                        .snap_anchor(points[index], self.selection_metrics.world_size(12.));
+                    points[index] = snapped;
+                    anchors[end] = anchor;
                 }
                 // Reject invalid manual paths before changing bindings; a no-op click never detaches.
                 if points.iter().all(|p| p.is_finite())
@@ -1089,6 +1088,14 @@ impl Engine {
                         distance.is_finite() && distance >= 2.
                     })
                 {
+                    // Invalid paths and unstarted midpoint clicks never copy the scene.
+                    // Capture bindings and geometry together before the first valid edit.
+                    if self.history.selection_start.is_none() {
+                        if points == drag.points && anchors == self.scene.attachments(id) {
+                            return;
+                        }
+                        self.history.selection_start = Some(self.scene.clone());
+                    }
                     let changed = self.scene.set_polyline(id, &points)
                         | self.scene.set_attachments(id, anchors);
                     if changed {
@@ -1141,8 +1148,29 @@ impl Engine {
         self.rotating = None;
     }
 
+    /// Restore a vertex edit without reconstructing the saved path or its bindings.
+    /// Local path-only changes keep stationary textures; connected edits invalidate them.
+    fn restore_vertex_snapshot(&mut self) {
+        if let Some(before) = self.history.selection_start.take()
+            && self.scene != before
+        {
+            let connected = before.has_connectors() || self.scene.has_connectors();
+            self.scene = before;
+            if connected {
+                self.revision = self.revision.wrapping_add(1);
+            } else {
+                self.transform_changed();
+            }
+        }
+    }
+
     /// Restore the original bounds if the resize is canceled, just as with movement.
     pub fn cancel_selection_drag(&mut self) {
+        if self.vertex.take().is_some() {
+            // No-motion clicks have no snapshot, so cancellation cannot mutate the scene.
+            self.restore_vertex_snapshot();
+            return;
+        }
         // An endpoint may now reference a different object, or a target transform may have
         // changed other paths. Restore all affected data atomically from the existing snapshot.
         if self
@@ -1168,13 +1196,6 @@ impl Engine {
             && self.scene.restore_table(drag.original, drag.snapshot)
         {
             self.revision = self.revision.wrapping_add(1);
-        }
-        // Canceling vertex movement restores the original path, including all bends.
-        if let Some(drag) = self.vertex.take()
-            && self.scene.restore_polyline(drag.original, &drag.points)
-        {
-            // Canceling a vertex edit changes only the active path.
-            self.transform_changed();
         }
         // Escape or lost focus restores the original angle as well as canceling geometry edits.
         if let Some(drag) = self.rotating.take()

@@ -186,6 +186,21 @@ fn detached_collapsed_arrow_can_be_recovered() {
         Some(arrow),
         "frozen arrow must remain selectable"
     );
+    // Returning to the start is a no-op even if the saved path is shorter
+    // than the minimum for a new manual segment.
+    e.begin_selection(near);
+    assert!(e.history.selection_start.is_none());
+    e.update_selection_drag(near);
+    assert!(e.history.selection_start.is_none());
+    e.update_selection_drag(Point::new(anchor.x + 40., anchor.y + 30.));
+    assert!(e.history.selection_start.is_some());
+    e.update_selection_drag(near);
+    assert_eq!(
+        e.scene(),
+        &collapsed,
+        "return must restore frozen endpoints"
+    );
+    e.finish_selection_drag();
     // Canceling a recovered endpoint must retain the stored collapsed offsets.
     e.begin_selection(near);
     e.update_selection_drag(Point::new(anchor.x + 40., anchor.y + 30.));
