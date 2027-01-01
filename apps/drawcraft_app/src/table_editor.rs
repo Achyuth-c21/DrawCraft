@@ -201,6 +201,74 @@ fn cell_galley_scaled(
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Reopening the same scene/cell ID must clear native widget history;
+    /// Ctrl+Z cannot restore text from the previously opened drawing.
+    #[test]
+    fn reopened_cell_does_not_inherit_native_undo_history() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(800., 600.));
+        let view = super::super::canvas_view::Camera::default().view(screen);
+        let mut engine = Engine::default();
+        let shape = engine
+            .add_table(1, 1, drawcraft_scene::Rect::new(100., 100., 260., 160.))
+            .unwrap();
+        let mut editor = TableEditor::new(&engine, shape, shape.bounds.center(), view).unwrap();
+        engine.begin_table_edit();
+        let frame = |editor: &mut TableEditor, engine: &mut Engine, time, events| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(time),
+                    focused: true,
+                    events,
+                    ..Default::default()
+                },
+                |ui| editor.paint(engine, ui, Color32::BLACK, view),
+            );
+            out.textures_delta.clear();
+        };
+        frame(&mut editor, &mut engine, 0., vec![]);
+        frame(
+            &mut editor,
+            &mut engine,
+            0.1,
+            vec![egui::Event::Text("Old drawing".into())],
+        );
+        frame(&mut editor, &mut engine, 1., vec![]);
+        assert_eq!(
+            engine.scene().table(shape.id).unwrap().cell(0, 0),
+            Some("Old drawing")
+        );
+        editor.close(&mut engine, true);
+        let mut next = drawcraft_scene::Scene::default();
+        let same = next
+            .add_table(Table::new(1, 1).unwrap(), shape.bounds)
+            .unwrap();
+        assert_eq!(same.id, shape.id);
+        assert!(next.set_cell(same.id, 0, 0, "New drawing".into()));
+        engine.open_scene(next).unwrap();
+        let mut editor = TableEditor::new(&engine, same, same.bounds.center(), view).unwrap();
+        engine.begin_table_edit();
+        frame(&mut editor, &mut engine, 2., vec![]);
+        let undo = egui::Event::Key {
+            key: egui::Key::Z,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers {
+                command: true,
+                ctrl: true,
+                ..Default::default()
+            },
+        };
+        frame(&mut editor, &mut engine, 2.1, vec![undo]);
+        assert_eq!(
+            engine.scene().table(same.id).unwrap().cell(0, 0),
+            Some("New drawing")
+        );
+        assert_eq!(editor.text, "New drawing");
+    }
+
     #[test]
     fn auto_column_does_not_soft_wrap_native_editor() {
         let ctx = egui::Context::default();

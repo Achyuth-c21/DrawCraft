@@ -3369,6 +3369,106 @@ mod stability_history_tests {
 mod stability_metadata_paint_tests {
     use super::*;
 
+    /// Exercise the disabled history panel with a live table cell, not just
+    /// a separate text object. A canceled cell edit must preserve prior redo.
+    #[test]
+    fn disabled_history_preserves_active_table_edit_and_redo() {
+        let mut canvas = ShapeCanvas::default();
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(800., 600.));
+        let history = Rect::from_min_size(Pos2::new(230., 510.), egui::vec2(129., 60.));
+        let table = canvas
+            .engine
+            .add_table(2, 2, drawcraft_scene::Rect::new(100., 100., 260., 190.))
+            .unwrap();
+        canvas
+            .engine
+            .begin_shape(ShapeKind::Rectangle, Point::new(300., 300.));
+        canvas.engine.update_shape(Point::new(350., 350.));
+        let rect = canvas.engine.finish_shape().unwrap();
+        assert!(canvas.engine.undo());
+        let cell = canvas
+            .engine
+            .scene()
+            .table(table.id)
+            .unwrap()
+            .cell_bounds(table.bounds, 0, 0)
+            .unwrap();
+        canvas.table_editor =
+            TableEditor::new(&canvas.engine, table, cell.center(), canvas.view(screen));
+        canvas.engine.begin_table_edit();
+        let frame = |canvas: &mut ShapeCanvas, events| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    focused: true,
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    canvas.prepare_table_editor(ui, screen, &[history], &[]);
+                    canvas.paint_table_editor(ui, screen, Color32::BLACK);
+                },
+            );
+            out.textures_delta.clear();
+        };
+        frame(&mut canvas, vec![]);
+        frame(&mut canvas, vec![egui::Event::Text("cell draft".into())]);
+        assert_eq!(
+            canvas.engine.scene().table(table.id).unwrap().cell(0, 0),
+            Some("cell draft")
+        );
+        assert!(canvas.engine.can_redo());
+        assert!(!canvas.can_history(true) && !canvas.can_history(false));
+        canvas.history_action(true);
+        canvas.history_action(false);
+        let pos = history.center();
+        for pressed in [true, false] {
+            frame(
+                &mut canvas,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        assert!(canvas.table_editor.is_some() && canvas.engine.can_redo());
+        assert_eq!(
+            canvas.engine.scene().table(table.id).unwrap().cell(0, 0),
+            Some("cell draft")
+        );
+        frame(
+            &mut canvas,
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(canvas.table_editor.is_none());
+        assert_eq!(
+            canvas.engine.scene().table(table.id).unwrap().cell(0, 0),
+            Some("")
+        );
+        assert!(canvas.engine.can_redo());
+        canvas.history_action(true);
+        assert!(
+            canvas
+                .engine
+                .scene()
+                .shapes()
+                .iter()
+                .any(|s| s.id == rect.id)
+        );
+    }
+
     /// Mixed drawings use the raster cache. Selection and group metadata change
     /// only overlay lines, not the saved ink, and must not upload canvas pixels.
     #[test]
