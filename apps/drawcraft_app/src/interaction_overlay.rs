@@ -135,7 +135,10 @@ impl ArrowMasks {
                 && mask.limit == limit
                 && mask.points.len() == points.len()
                 && mask.points.iter().zip(points).all(|(local, world)| {
-                    local.x == world.x - origin.x && local.y == world.y - origin.y
+                    // Match tiny-skia's actual coordinate precision. Rigid
+                    // fractional movement can change only the lost f64 bits.
+                    local.x as f32 == (world.x - origin.x) as f32
+                        && local.y as f32 == (world.y - origin.y) as f32
                 })
         }) {
             // Allocate relative points only when geometry really changes.
@@ -2278,7 +2281,7 @@ mod stability_mesh_tests {
         let ctx = egui::Context::default();
         let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(800., 600.));
         let mut masks = ArrowMasks::default();
-        let points = [Point::new(20., 50.), Point::new(100., 50.)];
+        let points = [Point::new(20.1, 50.3), Point::new(100.4, 50.3)];
         let style = ObjectStyle {
             stroke: Some([0, 0, 255, 255]),
             width: 12.,
@@ -2314,11 +2317,14 @@ mod stability_mesh_tests {
         assert!(first.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Mesh(mesh)
             if mesh.texture_id == id && mesh.vertices.iter().all(|v| v.color == rgba(style.ink([0,0,0,255],1.))))));
         first.textures_delta.clear();
-        let moved = [Point::new(40., 65.), Point::new(120., 65.)];
+        // Real pointer deltas are fractional; translating the points can change
+        // low bits of their f64 differences without changing the f32 ink.
+        let moved = points.map(|p| Point::new(p.x + 20.1, p.y + 15.2));
         let (mut translated, moved_id) = frame(&moved, style);
         assert_eq!(id, moved_id);
-        assert!(!translated.textures_delta.set.contains_key(&id));
+        let translated_upload = translated.textures_delta.set.contains_key(&id);
         translated.textures_delta.clear();
+        assert!(!translated_upload);
         let tint = ObjectStyle {
             opacity: 30,
             ..style
