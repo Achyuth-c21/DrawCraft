@@ -11,6 +11,12 @@ impl Scene {
             .map(Vec::as_slice)
     }
 
+    /// Iterate persistent group memberships without searching by each object ID.
+    /// Callers can evaluate a whole group once when selecting or painting it.
+    pub fn group_memberships(&self) -> impl Iterator<Item = &[u64]> {
+        self.groups.iter().map(Vec::as_slice)
+    }
+
     /// Merge a complete selection into one group without moving or copying objects.
     /// Reject partial existing groups so the engine cannot accidentally split one.
     pub fn group_shapes(&mut self, ids: &[u64]) -> bool {

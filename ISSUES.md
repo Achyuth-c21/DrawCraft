@@ -128,3 +128,8 @@ The user requested documentation only. Defer design, implementation and validati
 ## Group selection outline — user report (2027-01-01)
 
 - [x] **Persistent groups showed individual member boxes.** Selecting a grouped illustration with 4,527 native objects drew internal rectangles over its details. The selection painter reused temporary multi-selection chrome after grouping. The engine now combines member bounds per persistent group (and indexes selected IDs once); the painter emits only its shared box and rotation dot for a single persistent group. Temporary multi-selection and mixed group/loose-object selection retain separate visible units. Group/ungroup and mixed-selection regressions passed along with 323 workspace tests and strict scoped Clippy. No drawing-format changes.
+
+
+## Large grouped marquee — user report (2027-01-01)
+
+- [x] **Selecting a large existing group could freeze the desktop.** A disposable copy of the 4,527-object ginger-cat drawing reproduced the report: ordinary ungrouped marquee completed in about 3 ms, but reselecting the grouped drawing did not finish within an eight-second diagnostic timeout. Root cause: for each selected ID, the engine traversed its entire persistent group and linearly searched the enclosed ID vector for every peer (cubic work for one fully enclosed group). Now index enclosed IDs once and evaluate each group once, preserving the all-or-none rule. The same grouped marquee completed in 4.37 ms of debug CPU time; the 4,096-object full/partial marquee regression passed. The grouped outline fix remains intact. This measures CPU logic only, not native display FPS; ungrouped 4,527-object painting/tessellation still takes about 37–38 ms in the debug fixture and is not claimed to be a GPU FPS measurement.

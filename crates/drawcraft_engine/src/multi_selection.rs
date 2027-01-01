@@ -182,19 +182,16 @@ impl Engine {
     /// get individual outlines. When a group and loose shapes are selected,
     /// union all member bounds under the group's stable first-member ID.
     pub fn multi_selection_outline_boxes(&self) -> Vec<Rect> {
-        let mut unit_by_member = std::collections::HashMap::new();
+        // Build the membership lookup once from each existing group, avoiding
+        // repeated linear group lookup when many groups are selected together.
+        let unit_by_member: std::collections::HashMap<_, _> = self
+            .scene
+            .group_memberships()
+            .flat_map(|group| group.iter().map(move |&member| (member, group[0])))
+            .collect();
         let mut bounds_by_unit = std::collections::BTreeMap::<u64, Rect>::new();
         for (id, bounds) in self.multi_selection_member_boxes() {
-            let unit = if let Some(&unit) = unit_by_member.get(&id) {
-                unit
-            } else if let Some(group) = self.scene.group_of(id) {
-                // Index each entire persistent group just once, not once per stroke.
-                let unit = group[0];
-                unit_by_member.extend(group.iter().map(|&member| (member, unit)));
-                unit
-            } else {
-                id
-            };
+            let unit = unit_by_member.get(&id).copied().unwrap_or(id);
             bounds_by_unit
                 .entry(unit)
                 .and_modify(|r| *r = r.union(bounds))
@@ -235,13 +232,18 @@ impl Engine {
             .filter(|shape| contains_rect(rect, world_bounds(&self.scene, **shape)))
             .map(|shape| shape.id)
             .collect();
-        // A marquee may not split a persistent group. Every member must be enclosed.
-        let enclosed = self.multi_selected.clone();
-        self.multi_selected.retain(|id| {
-            self.scene
-                .group_of(*id)
-                .is_none_or(|group| group.iter().all(|member| enclosed.contains(member)))
-        });
+        // A marquee may not split a persistent group. Previously every selected
+        // member re-scanned its entire group, with a linear search of enclosed IDs
+        // for each peer: cubic work for a large fully enclosed group. Index the
+        // enclosed IDs once and evaluate each persistent group exactly once.
+        let enclosed: std::collections::HashSet<_> = self.multi_selected.iter().copied().collect();
+        let rejected: std::collections::HashSet<_> = self
+            .scene
+            .group_memberships()
+            .filter(|group| !group.iter().all(|member| enclosed.contains(member)))
+            .flat_map(|group| group.iter().copied())
+            .collect();
+        self.multi_selected.retain(|id| !rejected.contains(id));
         if self.multi_selected.len() == 1 {
             self.selected = self.multi_selected.pop();
         }
@@ -573,5 +575,46 @@ mod selection_outline_unit_tests {
             units[0].union(units[1]),
             engine.multi_selection_box().unwrap()
         );
+    }
+}
+
+#[cfg(test)]
+mod large_group_marquee_regression {
+    use super::*;
+
+    /// A full marquee over a thousands-member persistent group previously stalled
+    /// because every selected object's group was checked against a linear ID list.
+    /// A partially enclosed group still must be rejected in its entirety.
+    #[test]
+    fn large_group_marquee_selects_all_or_none() {
+        let mut scene = Scene::default();
+        let ids: Vec<_> = (0..4096)
+            .map(|i| {
+                let x = 20. + f64::from(i % 64) * 10.;
+                let y = 20. + f64::from(i / 64) * 10.;
+                scene
+                    .add_shape(ShapeKind::Rectangle, Rect::new(x, y, x + 5., y + 5.))
+                    .unwrap()
+                    .id
+            })
+            .collect();
+        let loose = scene
+            .add_shape(ShapeKind::Circle, Rect::new(700., 20., 710., 30.))
+            .unwrap()
+            .id;
+        assert!(scene.group_shapes(&ids));
+        let mut engine = Engine::default();
+        engine.open_scene(scene).unwrap();
+        engine.begin_selection(Point::new(5., 5.));
+        engine.update_selection_drag(Point::new(665., 665.));
+        engine.finish_selection_drag();
+        assert_eq!(engine.multi_selected(), ids.as_slice());
+        assert!(engine.selection_is_group());
+        engine.clear_selection();
+        engine.begin_selection(Point::new(5., 5.));
+        engine.update_selection_drag(Point::new(720., 300.));
+        engine.finish_selection_drag();
+        assert_eq!(engine.selected(), Some(loose));
+        assert!(engine.multi_selected().is_empty());
     }
 }
