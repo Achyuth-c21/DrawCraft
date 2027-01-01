@@ -29,6 +29,17 @@ use std::collections::{HashMap, HashSet};
 pub use style::ObjectStyle;
 use table::Table;
 
+/// Finite corners alone do not guarantee finite dimensions or a usable center.
+/// Keep constructors, edits and native document validation on the same policy.
+fn valid_bounds(bounds: Rect) -> bool {
+    bounds.is_finite()
+        && bounds.width().is_finite()
+        && bounds.height().is_finite()
+        && bounds.width() > 0.
+        && bounds.height() > 0.
+        && bounds.center().is_finite()
+}
+
 /// Shape geometry determines the outline and interior hit test, not the transform math.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ShapeKind {
@@ -239,7 +250,7 @@ impl Scene {
 
     /// Insert a grid as a single object with its own scene identifier.
     pub fn add_table(&mut self, mut table: Table, bounds: Rect) -> Option<Shape> {
-        if !bounds.is_finite() || bounds.width() <= 0. || bounds.height() <= 0. {
+        if !valid_bounds(bounds) {
             return None;
         }
         table.initialize(bounds);
@@ -352,13 +363,13 @@ impl Scene {
         if text.trim().is_empty() {
             return self.remove_shape(id);
         }
-        if !bounds.is_finite() || bounds.width() <= 0. || bounds.height() <= 0. {
+        if !valid_bounds(bounds) {
             return false;
         }
         // Remeasurement changes the rotation center. Preserve the displayed
         // origin using the same local-to-world adjustment as formatting.
         let bounds = transform::reflow_bounds(shape.bounds, bounds, shape.angle);
-        if !bounds.is_finite() || bounds.width() <= 0. || bounds.height() <= 0. {
+        if !valid_bounds(bounds) {
             return false;
         }
         if shape.bounds == bounds && self.texts.get(&id).map(String::as_str) == Some(text.as_str())
@@ -450,7 +461,7 @@ impl Scene {
             center,
             kurbo::Size::new(bounds.width().max(2.), bounds.height().max(2.)),
         );
-        if !bounds.is_finite() {
+        if !valid_bounds(bounds) {
             return false;
         }
         let Some(shape) = self.shapes.iter_mut().find(|shape| shape.id == id) else {
@@ -486,7 +497,7 @@ impl Scene {
 
     /// Update one object's bounds without changing its identifier or stacking order.
     pub fn set_shape_bounds(&mut self, id: u64, bounds: Rect) -> bool {
-        if !bounds.is_finite() || bounds.width() <= 0. || bounds.height() <= 0. {
+        if !valid_bounds(bounds) {
             return false;
         }
         let Some(rectangle) = self.shapes.iter_mut().find(|r| r.id == id) else {
@@ -543,6 +554,9 @@ impl Scene {
         let Some((bounds, angle)) = segment.geometry() else {
             return false;
         };
+        if !valid_bounds(bounds) || !angle.is_finite() {
+            return false;
+        }
         let Some(shape) = self
             .shapes
             .iter_mut()
@@ -563,7 +577,7 @@ impl Scene {
 
     /// Share ID allocation and validation without duplicating scene storage.
     fn add_geometry(&mut self, kind: ShapeKind, bounds: Rect, angle: f64) -> Option<Shape> {
-        if !bounds.is_finite() || bounds.width() <= 0.0 || bounds.height() <= 0.0 {
+        if !valid_bounds(bounds) || !angle.is_finite() {
             return None;
         }
         let id = self.next_id.checked_add(1)?;
