@@ -504,10 +504,10 @@ impl Engine {
         }
         self.cancel_selection_drag();
         self.begin_selection_gesture(point);
-        // Marquee, possible body move and rotation only change interaction
-        // state on press. A move or rotation captures history immediately
-        // before its first actual mutation; other transforms retain their snapshots.
-        if self.movement.is_none() && self.rotating.is_none() {
+        // Selection, body movement, rotation and ordinary resizing change
+        // interaction state on press, not the document. Snapshot before their
+        // first mutation; vertex and table gestures still retain press-time history.
+        if self.movement.is_none() && self.rotating.is_none() && self.resizing.is_none() {
             self.history.selection_start = Some(self.scene.clone());
         }
     }
@@ -1032,6 +1032,16 @@ impl Engine {
                 } else {
                     true
                 };
+                // No-op text resizes (including vertical-only motion) do not
+                // need a scene copy. Real reflow must capture geometry and mode.
+                if self.history.selection_start.is_none() {
+                    if bounds == drag.original.bounds
+                        && wrapped == drag.original_text_wrap.unwrap_or(false)
+                    {
+                        return;
+                    }
+                    self.history.selection_start = Some(self.scene.clone());
+                }
                 let changed = self.scene.set_shape_bounds(drag.original.id, bounds);
                 let mode = self.scene.set_text_wrap(drag.original.id, wrapped);
                 if changed || mode {
@@ -1102,14 +1112,18 @@ impl Engine {
             }
         } else if let Some(drag) = self.resizing {
             // Text width must use update_selection_with_table with a font measurement callback.
-            if drag.original.kind != ShapeKind::Text
-                && point.is_finite()
-                && self
-                    .scene
-                    .set_shape_bounds(drag.original.id, drag.bounds(point))
-            {
-                // Preserve the live object cache while updating its transform.
-                self.transform_changed();
+            if drag.original.kind != ShapeKind::Text && point.is_finite() {
+                let bounds = drag.bounds(point);
+                // Save history only when a real resize changes the bounds.
+                if self.history.selection_start.is_none() {
+                    if bounds == drag.original.bounds {
+                        return;
+                    }
+                    self.history.selection_start = Some(self.scene.clone());
+                }
+                if self.scene.set_shape_bounds(drag.original.id, bounds) {
+                    self.transform_changed();
+                }
             }
         } else {
             self.update_move(point);
@@ -1404,6 +1418,45 @@ mod tests {
         assert_eq!(engine.scene(), &before);
         assert!(engine.redo());
         assert_eq!(engine.scene(), &rotated);
+    }
+
+    /// A stationary resize handle must preserve a valid sub-minimum shape;
+    /// the drag size constraint only applies once the pointer moves.
+    #[test]
+    fn resize_handle_click_keeps_tiny_shape_and_redo() {
+        let mut engine = Engine::default();
+        engine.begin_shape(ShapeKind::Rectangle, Point::new(100., 100.));
+        engine.update_shape(Point::new(101., 101.));
+        let shape = engine.finish_shape().unwrap();
+        let before = engine.scene().clone();
+        let revision = engine.revision();
+        let handle = transform::corner_handle(shape.bounds, transform::Corner::BottomRight);
+        engine.begin_selection(handle);
+        assert!(engine.resizing.is_some());
+        engine.update_selection_drag(handle);
+        assert_eq!(
+            engine.scene(),
+            &before,
+            "stationary click changed tiny shape"
+        );
+        assert_eq!(engine.revision(), revision);
+        assert!(engine.history.selection_start.is_none());
+        engine.finish_selection_drag();
+        engine.begin_selection(handle);
+        engine.update_selection_drag(Point::new(handle.x + 30., handle.y + 40.));
+        assert!(engine.history.selection_start.is_some());
+        assert_ne!(engine.scene(), &before);
+        engine.update_selection_drag(handle);
+        assert_eq!(
+            engine.scene(),
+            &before,
+            "return to press must restore exact bounds"
+        );
+        engine.finish_selection_drag();
+        assert!(engine.undo());
+        assert!(engine.scene().shapes().is_empty());
+        assert!(engine.redo());
+        assert_eq!(engine.scene(), &before);
     }
 
     /// Escape restores a resized rectangle and cancels an unfinished rotation.

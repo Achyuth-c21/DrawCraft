@@ -20,6 +20,11 @@ pub(super) struct ResizeDrag {
 impl ResizeDrag {
     /// Compute new bounds from the original shape, not accumulated pointer deltas.
     pub(super) fn bounds(self, point: Point) -> Rect {
+        // The minimum extent constrains actual dragging, not valid smaller
+        // existing objects. Returning to the press must restore exact geometry.
+        if point == self.anchor {
+            return self.original.bounds;
+        }
         // Convert screen-space drag motion into local object axes before resizing.
         let center = self.original.bounds.center();
         let point = drawcraft_scene::transform::rotate_point(point, center, -self.original.angle);
