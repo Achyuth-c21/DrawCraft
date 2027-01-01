@@ -433,24 +433,34 @@ impl Engine {
             return Some(shape);
         }
         let drag = self.drag.take()?;
-        let before = self.scene.clone();
-        // Pass the recorded kind and existing normalized bounds to the shared scene constructor.
-        let rectangle = if drag.kind.is_segment() {
+        // Reject incomplete gestures before copying the committed scene for undo.
+        // The scene constructors remain authoritative for insertion and ID allocation.
+        let (rectangle, before) = if drag.kind.is_segment() {
             // Preserve endpoint order (including horizontal, vertical and reverse drags).
             let (segment, attachments) = self.draft_segment(drag);
+            segment.geometry()?;
+            let before = self.scene.clone();
             let shape = self.scene.add_segment(drag.kind, segment)?;
             // Attach both ends in the same undoable edit, never as a separate history entry.
             self.scene.set_attachments(shape.id, attachments);
-            shape
-        } else if drag.kind == ShapeKind::Table {
-            // Shared draft bounds already encode the default and minimum extents.
-            use drawcraft_scene::table::Table;
-            self.scene.add_table(
-                Table::new(Table::DEFAULT_ROWS, Table::DEFAULT_COLUMNS)?,
-                drag.bounds(),
-            )?
+            (shape, before)
         } else {
-            self.scene.add_shape(drag.kind, drag.bounds())?
+            // Shared draft bounds already encode the table default and minimum extents.
+            let bounds = drag.bounds();
+            if !bounds.is_finite() || bounds.width() <= 0. || bounds.height() <= 0. {
+                return None;
+            }
+            let before = self.scene.clone();
+            let shape = if drag.kind == ShapeKind::Table {
+                use drawcraft_scene::table::Table;
+                self.scene.add_table(
+                    Table::new(Table::DEFAULT_ROWS, Table::DEFAULT_COLUMNS)?,
+                    bounds,
+                )?
+            } else {
+                self.scene.add_shape(drag.kind, bounds)?
+            };
+            (shape, before)
         };
         // A rejected tap never reaches here, so only actual new ink invalidates
         // the stationary texture. The new object is immediately selected.
@@ -1200,6 +1210,37 @@ mod tests {
         engine.cancel_shape();
         assert!(engine.finish_shape().is_none());
         assert!(engine.scene().shapes().is_empty());
+    }
+
+    /// Reject incomplete area and segment drafts without losing the existing redo branch.
+    #[test]
+    fn rejected_drawing_gestures_preserve_scene_revision_and_redo() {
+        let mut engine = Engine::default();
+        engine.begin_shape(ShapeKind::Rectangle, Point::ZERO);
+        engine.update_shape(Point::new(100., 100.));
+        engine.finish_shape().unwrap();
+        engine.begin_shape(ShapeKind::Line, Point::new(200., 200.));
+        engine.update_shape(Point::new(250., 200.));
+        engine.finish_shape().unwrap();
+        let completed = engine.scene().clone();
+        assert!(engine.undo());
+        let before = engine.scene().clone();
+        let revision = engine.revision();
+        for (kind, end) in [
+            (ShapeKind::Rectangle, Point::new(300., 300.)),
+            (ShapeKind::Triangle, Point::new(340., 300.)),
+            (ShapeKind::Line, Point::new(301., 300.)),
+            (ShapeKind::Arrow, Point::new(300., 300.)),
+        ] {
+            engine.begin_shape(kind, Point::new(300., 300.));
+            engine.update_shape(end);
+            assert!(engine.finish_shape().is_none(), "{kind:?}");
+            assert_eq!(engine.scene(), &before);
+            assert_eq!(engine.revision(), revision);
+            assert!(engine.can_redo());
+        }
+        assert!(engine.redo());
+        assert_eq!(engine.scene(), &completed);
     }
 
     /// Overlapping rectangles select the topmost ID and movement preserves dimensions.
