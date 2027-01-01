@@ -1289,6 +1289,37 @@ fn configure_fonts(ctx: &egui::Context) {
             .families
             .insert(egui::FontFamily::Name(name.into()), family);
     }
+    // Native Serif/Monospace editing used egui's unrelated default faces.
+    // Resolve the same primary system faces as the renderer, sharing their
+    // existing font bytes. Keep fallback chains if a system face is unavailable.
+    for (kind, name, fallback_kind) in [
+        (
+            drawcraft_scene::style::TextFamily::Serif,
+            "DrawCraft Serif",
+            egui::FontFamily::Proportional,
+        ),
+        (
+            drawcraft_scene::style::TextFamily::Monospace,
+            "DrawCraft Monospace",
+            egui::FontFamily::Monospace,
+        ),
+    ] {
+        let mut family = fonts
+            .families
+            .get(&fallback_kind)
+            .cloned()
+            .unwrap_or_default();
+        if let Some(face) = drawcraft_render::resolve_text_face(kind) {
+            fonts.font_data.insert(
+                name.to_owned(),
+                Arc::new(egui::FontData::from_blob(Arc::new(face.data), face.index)),
+            );
+            family.insert(0, name.to_owned());
+        }
+        fonts
+            .families
+            .insert(egui::FontFamily::Name(name.into()), family);
+    }
     // Put Inter first while keeping egui's fallback fonts for unsupported glyphs.
     fonts
         .families

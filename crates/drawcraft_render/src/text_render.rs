@@ -178,6 +178,29 @@ thread_local! {
     static LAYOUT: RefCell<TextLayout> = RefCell::new(TextLayout::new());
 }
 
+/// Resolve the primary face using the same system font selection as saved
+/// text. The desktop can borrow the shareable bytes for native source editing
+/// without bundling another font or duplicating the renderer's font discovery.
+pub fn resolve_text_face(family: TextFamily) -> Option<parley::FontData> {
+    LAYOUT.with(|ctx| {
+        let mut layout = ctx.borrow_mut().shape_format(
+            "Aa",
+            false,
+            TextFormat {
+                family,
+                ..Default::default()
+            },
+        );
+        layout.break_all_lines(None);
+        layout.lines().find_map(|line| {
+            line.items().find_map(|item| match item {
+                PositionedLayoutItem::GlyphRun(run) => Some(run.run().font().clone()),
+                PositionedLayoutItem::InlineBox(_) => None,
+            })
+        })
+    })
+}
+
 /// Measure the natural text extent in the same layout used for drawing and selection.
 pub fn text_size(text: &str) -> (f64, f64) {
     measure_text(text, None)

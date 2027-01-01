@@ -138,13 +138,28 @@ impl TextEditor {
     pub(super) fn paint(&mut self, ui: &mut egui::Ui, view: impl Into<View>, color: Color32) {
         let view = view.into();
         let origin = view.project(self.origin);
-        let font = FontId::new(
-            view.length(self.format.text.size),
-            match self.format.text.family {
-                drawcraft_scene::style::TextFamily::Monospace => egui::FontFamily::Monospace,
-                _ => egui::FontFamily::Proportional,
-            },
-        );
+        // Source editing uses the same primary face as saved text; retain
+        // ordinary egui defaults in isolated contexts without configured fonts.
+        let (family, fallback) = match self.format.text.family {
+            drawcraft_scene::style::TextFamily::Serif => (
+                egui::FontFamily::Name("DrawCraft Serif".into()),
+                egui::FontFamily::Proportional,
+            ),
+            drawcraft_scene::style::TextFamily::Monospace => (
+                egui::FontFamily::Name("DrawCraft Monospace".into()),
+                egui::FontFamily::Monospace,
+            ),
+            _ => (
+                egui::FontFamily::Proportional,
+                egui::FontFamily::Proportional,
+            ),
+        };
+        let family = if ui.fonts(|fonts| fonts.definitions().families.contains_key(&family)) {
+            family
+        } else {
+            fallback
+        };
+        let font = FontId::new(view.length(self.format.text.size), family);
         let ink = self.format.ink(color.to_srgba_unmultiplied(), 1.);
         let ink = Color32::from_rgba_unmultiplied(ink[0], ink[1], ink[2], ink[3]);
         // Auto text has unconstrained horizontal input; manually resized boxes wrap at their width.
@@ -321,6 +336,54 @@ pub(super) enum EditAction {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A Serif edit must not silently use the proportional Inter family.
+    #[test]
+    fn serif_editor_uses_named_serif_family() {
+        let ctx = egui::Context::default();
+        crate::configure_fonts(&ctx);
+        let screen = UiRect::from_min_size(Pos2::ZERO, Vec2::new(800., 600.));
+        let mut editor = TextEditor::new(Point::new(100., 100.));
+        editor.content = "Serif text".into();
+        editor.format.text.family = drawcraft_scene::style::TextFamily::Serif;
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                // Verify the primary desktop face uses the exact shared font
+                // bytes and collection index, not merely a renamed sans family.
+                let expected =
+                    drawcraft_render::resolve_text_face(drawcraft_scene::style::TextFamily::Serif)
+                        .expect("system Serif face on test host");
+                ui.fonts(|fonts| {
+                    let data = fonts
+                        .definitions()
+                        .font_data
+                        .get("DrawCraft Serif")
+                        .unwrap();
+                    assert_eq!(data.index, expected.index);
+                    assert_eq!(data.bytes(), expected.data.as_ref());
+                });
+                editor.paint(ui, screen, Color32::BLACK);
+            },
+        );
+        let family = out.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.job.text == "Serif text" => t
+                .galley
+                .job
+                .sections
+                .first()
+                .map(|r| r.format.font_id.family.clone()),
+            _ => None,
+        });
+        out.textures_delta.clear();
+        assert_eq!(
+            family,
+            Some(egui::FontFamily::Name("DrawCraft Serif".into()))
+        );
+    }
 
     /// Typing the first character must not move the lower selection border upward.
     #[test]
