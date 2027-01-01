@@ -1383,6 +1383,35 @@ fn configure_fonts(ctx: &egui::Context) {
 
 /// Launch the native preview using the approved logo and wgpu presentation backend.
 fn main() -> eframe::Result<()> {
+    // Handle terminal information requests before initializing the windowing
+    // backend. File-manager launches still pass native, potentially non-UTF8 paths.
+    use std::io::Write;
+    let mut args = std::env::args_os().skip(1).peekable();
+    match args.peek().and_then(|arg| arg.to_str()) {
+        Some("--version" | "-V") => {
+            // A closed output pipe must not start the GUI or panic.
+            let _ = writeln!(
+                std::io::stdout().lock(),
+                "DrawCraft {}",
+                env!("CARGO_PKG_VERSION")
+            );
+            return Ok(());
+        }
+        Some("--help" | "-h") => {
+            let _ = writeln!(
+                std::io::stdout().lock(),
+                "DrawCraft {}\nUsage: drawcraft [FILE.drawcraft ...]\n\n  -V, --version  Print version and exit\n  -h, --help     Print help and exit\n\nUse drawcraft-cli --help for headless drawing commands.",
+                env!("CARGO_PKG_VERSION")
+            );
+            return Ok(());
+        }
+        // A filename explicitly following -- is never treated as an option.
+        Some("--") => {
+            args.next();
+        }
+        _ => {}
+    }
+    let open_requests = desktop_open::OpenRequests::from_args(args);
     // Native drawing, file actions and image export are wired; networking remains deferred.
     let icon = eframe::icon_data::from_png_bytes(include_bytes!(
         "../../../assets/logo/png/app_icon_256.png"
@@ -1409,7 +1438,7 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "DrawCraft",
         options,
-        Box::new(|cc| {
+        Box::new(move |cc| {
             configure_fonts(&cc.egui_ctx);
             // DrawCraft starts in its approved light theme, including native widgets.
             cc.egui_ctx.set_theme(egui::Theme::Light);
@@ -1425,7 +1454,7 @@ fn main() -> eframe::Result<()> {
             #[cfg(not(target_os = "linux"))]
             let mut app = DrawCraft::default();
             // No args means a truly blank startup. Explicit opened files are queued for the UI.
-            app.desktop_open = desktop_open::OpenRequests::from_args(std::env::args_os().skip(1));
+            app.desktop_open = open_requests;
             Ok(Box::new(app))
         }),
     )

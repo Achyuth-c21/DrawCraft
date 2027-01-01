@@ -4,6 +4,17 @@ The `drawcraft-cli` binary edits native DrawCraft documents without opening a wi
 It uses the same Rust engine, uncompressed CBOR codec, text and image layout, and
 PNG/SVG exporter as the desktop. Everything remains editable in DrawCraft.
 
+## Using the CLI with an AI agent
+
+An agent with terminal access can read this guide at
+`/usr/share/doc/drawcraft/CLI.md` on installed Linux packages, then run
+`drawcraft-cli --help` and `drawcraft-cli edit --help`. Ask it to create a
+new drawing, inspect stable object IDs after each batch, export a preview if
+needed, and open the finished native file with `drawcraft FILE.drawcraft`.
+It does not need an MCP server. Work in a new file unless the user explicitly
+requests edits to an existing drawing; do not overwrite or concurrently edit
+an open desktop document.
+
 ## Basic commands
 
 ```sh

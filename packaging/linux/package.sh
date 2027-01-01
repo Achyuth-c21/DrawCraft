@@ -37,6 +37,8 @@ install -Dm644 assets/logo/document/document.svg "$stage/usr/share/icons/hicolor
 install -Dm644 LICENSE "$stage/usr/share/doc/drawcraft/LICENSE"
 install -Dm644 assets/fonts/inter/OFL.txt "$stage/usr/share/doc/drawcraft/OFL-Inter.txt"
 install -Dm644 packaging/README.md "$stage/usr/share/doc/drawcraft/packaging.md"
+# Install the command reference alongside the CLI so terminal agents can learn it offline.
+install -Dm644 apps/drawcraft_cli/README.md "$stage/usr/share/doc/drawcraft/CLI.md"
 # Derive the runtime floor from the ELF symbols; don't advertise a Fedora build for older glibc.
 GLIBC_VERSION="$(objdump -T "$stage/usr/bin/drawcraft" "$stage/usr/bin/drawcraft-cli" | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' | sed 's/GLIBC_//' | sort -V | tail -1)"
 test -n "$GLIBC_VERSION"

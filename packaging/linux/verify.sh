@@ -33,6 +33,10 @@ grep -F 'standard::icon: application-x-drawcraft' <<<"$info"
 gio info -a standard::content-type "$work/ordinary.json" | grep -F 'standard::content-type: application/json'
 gio mime application/x-drawcraft | grep -F 'com.github.achyuth_c21.drawcraft.desktop'
 test -x "$work/usr/bin/drawcraft"
+# Information flags must exit without opening a desktop or requiring a display.
+env -u DISPLAY -u WAYLAND_DISPLAY -u WAYLAND_SOCKET drawcraft --version | grep -E '^DrawCraft [0-9]+\.[0-9]+\.[0-9]+$'
+env -u DISPLAY -u WAYLAND_DISPLAY -u WAYLAND_SOCKET drawcraft --help | grep -F 'drawcraft-cli --help'
+test -s "$XDG_DATA_HOME/doc/drawcraft/CLI.md"
 # Exercise the packaged CLI without a graphical session, and check the actual CBOR output.
 test -x "$work/usr/bin/drawcraft-cli"
 env -u DISPLAY -u WAYLAND_DISPLAY drawcraft-cli new "$work/cli-test.drawcraft"
