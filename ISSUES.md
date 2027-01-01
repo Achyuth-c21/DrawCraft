@@ -123,3 +123,8 @@ User requested logging only; implementation and verification are pending.
   - Define the exact path syntax, curve types, control-point UI and compatibility strategy before implementing. Reuse shared engine/scene/render logic and validate malformed or degenerate paths. Do not rasterize artwork or add dependencies merely to work around missing native path support.
 
 The user requested documentation only. Defer design, implementation and validation to a later development stage; no changes to the 1.0.0 feature scope.
+
+
+## Group selection outline — user report (2027-01-01)
+
+- [x] **Persistent groups showed individual member boxes.** Selecting a grouped illustration with 4,527 native objects drew internal rectangles over its details. The selection painter reused temporary multi-selection chrome after grouping. The engine now combines member bounds per persistent group (and indexes selected IDs once); the painter emits only its shared box and rotation dot for a single persistent group. Temporary multi-selection and mixed group/loose-object selection retain separate visible units. Group/ungroup and mixed-selection regressions passed along with 323 workspace tests and strict scoped Clippy. No drawing-format changes.

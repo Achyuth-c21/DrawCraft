@@ -4,8 +4,8 @@ arch: ${NFPM_ARCH}
 platform: linux
 version: ${VERSION}
 version_schema: semver
-# Package revision 2 fixes desktop information flags and includes the CLI guide.
-release: 2
+# Package revision 3 includes corrected persistent-group selection outlines.
+release: 3
 section: graphics
 priority: optional
 maintainer: Achyuth-c21 <219724949+Achyuth-c21@users.noreply.github.com>

@@ -1213,17 +1213,19 @@ impl ShapeCanvas {
                 egui::StrokeKind::Inside,
             );
         } else if let Some(rect) = self.engine.multi_selection_box() {
-            // A single shared box previously hid nested selected objects. Draw the
-            // individual member outlines first, skipping a duplicate of the group box.
-            // The group remains the only draggable collective region; no extra handles.
-            for member in self.engine.multi_selection_member_boxes() {
-                if member != rect {
-                    painter.rect_stroke(
-                        view.project_rect(member),
-                        0.,
-                        egui::Stroke::new(1., color),
-                        egui::StrokeKind::Inside,
-                    );
+            // Temporary selections show their separate units, but a persistent group
+            // must look and behave like one object. The old per-member loop flooded
+            // complex grouped art with thousands of unnecessary internal outlines.
+            if !self.engine.selection_is_group() {
+                for unit in self.engine.multi_selection_outline_boxes() {
+                    if unit != rect {
+                        painter.rect_stroke(
+                            view.project_rect(unit),
+                            0.,
+                            egui::Stroke::new(1., color),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
                 }
             }
             painter.rect_stroke(
@@ -1694,28 +1696,49 @@ mod tests {
         assert_eq!(canvas.engine.multi_selected(), &[outer.id, inner.id]);
         let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800., 600.));
         let ctx = egui::Context::default();
-        let mut output = ctx.run_ui(
-            egui::RawInput {
-                screen_rect: Some(screen),
-                ..Default::default()
-            },
-            |ui| canvas.paint_selection_box(ui, screen, Color32::BLUE),
-        );
-        // This test inspects vector outlines, so no font texture upload is needed.
-        output.textures_delta.clear();
-        let outlines: Vec<_> = output
-            .shapes
-            .iter()
-            .filter_map(|s| match &s.shape {
-                egui::Shape::Rect(r) if r.stroke.color == Color32::BLUE => Some(r.rect),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(outlines.len(), 2);
-        assert!(
-            outlines
+        let outlines = |canvas: &ShapeCanvas| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| canvas.paint_selection_box(ui, screen, Color32::BLUE),
+            );
+            // Only the vector overlay is inspected; there is no font texture upload.
+            output.textures_delta.clear();
+            let boxes: Vec<_> = output
+                .shapes
                 .iter()
-                .any(|r| r.contains_rect(outlines[0]) && r.contains_rect(outlines[1]))
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Rect(r) if r.stroke.color == Color32::BLUE => Some(r.rect),
+                    _ => None,
+                })
+                .collect();
+            let dots = output.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Circle(c) if c.stroke.color == Color32::BLUE)).count();
+            assert_eq!(dots, 1, "one shared rotation dot for either selection");
+            boxes
+        };
+        let separate = outlines(&canvas);
+        assert_eq!(separate.len(), 2);
+        assert!(
+            separate
+                .iter()
+                .any(|r| r.contains_rect(separate[0]) && r.contains_rect(separate[1]))
+        );
+        // Grouping changes only metadata, not which objects are selected.
+        assert!(canvas.engine.toggle_group());
+        assert!(canvas.engine.selection_is_group());
+        assert_eq!(canvas.engine.multi_selected(), &[outer.id, inner.id]);
+        assert_eq!(
+            outlines(&canvas).len(),
+            1,
+            "persistent group must not reveal member boxes"
+        );
+        assert!(canvas.engine.toggle_group());
+        assert_eq!(
+            outlines(&canvas),
+            separate,
+            "ungroup restores each visible outline"
         );
     }
 

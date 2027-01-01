@@ -160,24 +160,54 @@ impl Engine {
         }
     }
 
-    /// Each selected member has an ink-aware outline, even if it is nested
-    /// inside another selected member. These are visual indicators only.
-    pub fn multi_selection_member_boxes(&self) -> impl Iterator<Item = Rect> + '_ {
+    /// Ink-aware bounds by selected ID. Index membership once rather than
+    /// scanning the whole selection for every member of a large drawing.
+    fn multi_selection_member_boxes(&self) -> impl Iterator<Item = (u64, Rect)> + '_ {
+        let selected: std::collections::HashSet<_> = self.multi_selected.iter().copied().collect();
         self.scene
             .shapes()
             .iter()
-            .filter(|s| self.multi_selected.contains(&s.id))
+            .filter(move |s| selected.contains(&s.id))
             .map(|s| {
-                self.selection_metrics
-                    .with_ink(s.kind, self.scene.style(s.id))
-                    .selection_bounds(world_bounds(&self.scene, *s))
+                (
+                    s.id,
+                    self.selection_metrics
+                        .with_ink(s.kind, self.scene.style(s.id))
+                        .selection_bounds(world_bounds(&self.scene, *s)),
+                )
             })
+    }
+
+    /// A persistent group is one visual selection unit; only ungrouped objects
+    /// get individual outlines. When a group and loose shapes are selected,
+    /// union all member bounds under the group's stable first-member ID.
+    pub fn multi_selection_outline_boxes(&self) -> Vec<Rect> {
+        let mut unit_by_member = std::collections::HashMap::new();
+        let mut bounds_by_unit = std::collections::BTreeMap::<u64, Rect>::new();
+        for (id, bounds) in self.multi_selection_member_boxes() {
+            let unit = if let Some(&unit) = unit_by_member.get(&id) {
+                unit
+            } else if let Some(group) = self.scene.group_of(id) {
+                // Index each entire persistent group just once, not once per stroke.
+                let unit = group[0];
+                unit_by_member.extend(group.iter().map(|&member| (member, unit)));
+                unit
+            } else {
+                id
+            };
+            bounds_by_unit
+                .entry(unit)
+                .and_modify(|r| *r = r.union(bounds))
+                .or_insert(bounds);
+        }
+        bounds_by_unit.into_values().collect()
     }
 
     /// Shared move hit area encloses every member's outline; the whole group
     /// remains draggable, including its empty gaps.
     pub fn multi_selection_box(&self) -> Option<Rect> {
         self.multi_selection_member_boxes()
+            .map(|(_, bounds)| bounds)
             .reduce(|a, b| a.union(b))
     }
 
@@ -507,5 +537,41 @@ mod stability_group_tests {
         assert!(e.scene().group_of(ids[0]).is_none());
         assert!(e.undo());
         assert!(e.scene().group_of(ids[0]).is_some());
+    }
+}
+
+#[cfg(test)]
+mod selection_outline_unit_tests {
+    use super::*;
+
+    /// Mixed selections show one bounds rectangle per persistent group or
+    /// ungrouped object, not one rectangle per grouped member.
+    #[test]
+    fn mixed_selection_uses_group_units() {
+        let mut scene = Scene::default();
+        let a = scene
+            .add_shape(ShapeKind::Rectangle, Rect::new(100., 100., 200., 200.))
+            .unwrap();
+        let b = scene
+            .add_shape(ShapeKind::Circle, Rect::new(120., 120., 180., 180.))
+            .unwrap();
+        let c = scene
+            .add_shape(ShapeKind::Rectangle, Rect::new(250., 100., 320., 180.))
+            .unwrap();
+        assert!(scene.group_shapes(&[a.id, b.id]));
+        let mut engine = Engine::default();
+        engine.open_scene(scene).unwrap();
+        engine.begin_selection(Point::new(80., 80.));
+        engine.update_selection_drag(Point::new(340., 220.));
+        engine.finish_selection_drag();
+        assert_eq!(engine.multi_selected(), &[a.id, b.id, c.id]);
+        let units = engine.multi_selection_outline_boxes();
+        assert_eq!(units.len(), 2);
+        assert!(units[0].contains(a.bounds.center()) && units[0].contains(b.bounds.center()));
+        assert!(units[1].contains(c.bounds.center()));
+        assert_eq!(
+            units[0].union(units[1]),
+            engine.multi_selection_box().unwrap()
+        );
     }
 }
