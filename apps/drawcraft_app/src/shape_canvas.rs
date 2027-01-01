@@ -2246,6 +2246,90 @@ mod tests {
         assert!(!canvas.finish_pointer_gesture(ShapeKind::Pen));
     }
 
+    /// Drive the actual native Pen preview and its vector mesh instead of
+    /// comparing only CPU-raster snapshots. Cancel and focus loss leave no ink.
+    #[test]
+    fn native_pen_preview_preserves_samples_and_cancels() {
+        let ctx = egui::Context::default();
+        let mut canvas = ShapeCanvas::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(800., 600.));
+        let points = [
+            Pos2::new(100., 100.),
+            Pos2::new(140., 130.),
+            Pos2::new(160., 180.),
+        ];
+        let click = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let frame = |canvas: &mut ShapeCanvas, focused, events| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    focused,
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    canvas.interact(ui, screen, &[], Some(ShapeKind::Pen));
+                    canvas.paint(ui, screen, Color32::BLACK);
+                },
+            );
+            let matches = out.shapes.iter().any(
+                |shape| matches!(&shape.shape, egui::Shape::Path(path) if path.points == points),
+            );
+            let meshes = ctx.tessellate(out.shapes, out.pixels_per_point);
+            let finite = meshes.iter().all(|primitive| match &primitive.primitive {
+                egui::epaint::Primitive::Mesh(mesh) => mesh
+                    .vertices
+                    .iter()
+                    .all(|v| v.pos.x.is_finite() && v.pos.y.is_finite()),
+                _ => true,
+            });
+            out.textures_delta.clear();
+            assert!(finite);
+            matches
+        };
+        let start = || {
+            vec![
+                egui::Event::PointerMoved(points[0]),
+                click(points[0], true),
+                egui::Event::PointerMoved(points[1]),
+                egui::Event::PointerMoved(points[2]),
+            ]
+        };
+        assert!(frame(&mut canvas, true, start()));
+        assert!(canvas.engine.scene().shapes().is_empty());
+        assert!(!frame(
+            &mut canvas,
+            true,
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE
+            }]
+        ));
+        assert!(canvas.engine.pen_preview().is_none());
+        frame(&mut canvas, true, vec![click(points[2], false)]);
+        assert!(frame(&mut canvas, true, start()));
+        assert!(!frame(&mut canvas, false, vec![]));
+        assert!(canvas.engine.scene().shapes().is_empty());
+        frame(&mut canvas, true, vec![click(points[2], false)]);
+        assert!(frame(&mut canvas, true, start()));
+        assert!(frame(&mut canvas, true, vec![click(points[2], false)]));
+        let shape = canvas.engine.scene().shapes()[0];
+        assert_eq!(
+            canvas.engine.scene().pen_points(shape).collect::<Vec<_>>(),
+            points.map(|p| Point::new(f64::from(p.x), f64::from(p.y)))
+        );
+        assert!(canvas.engine.undo());
+        assert!(canvas.engine.scene().shapes().is_empty());
+    }
+
     /// Exercise placement and independent cell input through actual native pointer and text events.
     #[test]
     fn table_place_and_type_in_two_cells() {
