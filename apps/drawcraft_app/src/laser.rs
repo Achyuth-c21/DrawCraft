@@ -25,6 +25,11 @@ pub(super) struct LaserTrail {
 }
 
 impl LaserTrail {
+    /// Active or fading presentation ink owns Escape before idle selection.
+    pub(super) fn has_trail(&self) -> bool {
+        self.pressed || !self.samples.is_empty()
+    }
+
     /// Listen to canvas-only pointer events while the laser tool is active.
     pub(super) fn interact(
         &mut self,

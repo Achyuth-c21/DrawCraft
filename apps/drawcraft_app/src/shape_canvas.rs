@@ -243,6 +243,15 @@ impl ShapeCanvas {
             self.native_pinch = None;
             return false;
         }
+        // Hand may retain a selection for navigation. Idle Escape should
+        // dismiss its chrome, without changing selection on a tool switch or
+        // interrupting a held pan gesture.
+        if hand
+            && self.pan_drag.is_none()
+            && ui.input(|i| i.focused && !i.pointer.any_down() && i.key_pressed(egui::Key::Escape))
+        {
+            self.engine.escape_selection();
+        }
         // Consume exactly the shortcuts previously handled by egui's global interface zoom.
         let (plus, minus, reset) = ui.input_mut(|i| {
             let plus = i.consume_key(egui::Modifiers::COMMAND, egui::Key::Plus)
@@ -746,6 +755,15 @@ impl ShapeCanvas {
             self.engine.cancel_erase();
             self.eraser_cursor = None;
             self.table_guide = None;
+            // Escape first clears active/fading laser ink; a later idle
+            // Escape dismisses selection just as the Select tool does.
+            if !self.laser.has_trail()
+                && ui.input(|i| {
+                    i.focused && !i.pointer.any_down() && i.key_pressed(egui::Key::Escape)
+                })
+            {
+                self.engine.escape_selection();
+            }
             return self.laser.interact(ui, screen, occupied, true);
         }
         self.laser.interact(ui, screen, occupied, false);
@@ -3033,6 +3051,73 @@ mod tests {
         );
         assert!(canvas.engine.undo());
         assert!(canvas.engine.scene().shapes().is_empty());
+    }
+
+    /// Idle Escape dismisses selection even while a presentation/navigation
+    /// tool is active, but Escape first cancels a live laser trail.
+    #[test]
+    fn idle_escape_clears_selection_in_hand_and_laser() {
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800., 600.));
+        let escape = || egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut results = Vec::new();
+        for hand in [true, false] {
+            let ctx = egui::Context::default();
+            let mut canvas = ShapeCanvas::default();
+            canvas
+                .engine
+                .begin_shape(ShapeKind::Rectangle, Point::new(100., 100.));
+            canvas.engine.update_shape(Point::new(200., 200.));
+            let shape = canvas.engine.finish_shape().unwrap();
+            let frame = |canvas: &mut ShapeCanvas, events| {
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        focused: true,
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        if hand {
+                            canvas.interact_navigation(ui, screen, &[], true);
+                        } else {
+                            canvas.interact_laser(ui, screen, &[], true);
+                        }
+                    },
+                );
+                out.textures_delta.clear();
+            };
+            frame(&mut canvas, vec![]);
+            assert_eq!(canvas.engine.selected(), Some(shape.id));
+            if !hand {
+                let p = Pos2::new(300., 300.);
+                let button = |pressed| egui::Event::PointerButton {
+                    pos: p,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                };
+                frame(
+                    &mut canvas,
+                    vec![egui::Event::PointerMoved(p), button(true)],
+                );
+                frame(&mut canvas, vec![escape()]);
+                assert_eq!(
+                    canvas.engine.selected(),
+                    Some(shape.id),
+                    "first Escape cancels active laser"
+                );
+                frame(&mut canvas, vec![button(false)]);
+            }
+            frame(&mut canvas, vec![escape()]);
+            results.push(canvas.engine.selected());
+        }
+        assert_eq!(results, vec![None, None]);
     }
 
     /// A resize owned by the canvas keeps its cursor while crossing an
