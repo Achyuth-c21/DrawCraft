@@ -60,9 +60,8 @@ pub fn decode_image(bytes: &[u8], extension: Option<&str>) -> Result<ImportedIma
     if bytes.is_empty() || bytes.len() as u64 > MAX_FILE_BYTES {
         return Err("Empty image or file exceeds the import limit".into());
     }
-    if extension.is_some_and(|ext| ext.eq_ignore_ascii_case("svg")) {
-        return decode_svg(bytes);
-    }
+    // Recognized raster signatures win even when the file is named .svg.
+    // Actual SVG has no raster format and falls through to its bounded parser.
     let Some(format) = image::guess_format(bytes)
         .ok()
         .or_else(|| extension.and_then(image::ImageFormat::from_extension))
@@ -265,6 +264,23 @@ mod tests {
             assert!(imported.asset.pixels()[0] > 160);
         }
         assert!(decode_image(b"not an image", Some("jpg")).is_err());
+    }
+
+    /// A supported raster signature must take priority over a misleading suffix,
+    /// including the special SVG filename path.
+    #[test]
+    fn raster_signature_takes_priority_over_svg_suffix() {
+        let image = DynamicImage::ImageRgba8(RgbaImage::from_pixel(
+            3,
+            2,
+            image::Rgba([200, 100, 20, 255]),
+        ));
+        let mut buffer = Cursor::new(Vec::new());
+        image.write_to(&mut buffer, ImageFormat::Png).unwrap();
+        let expected = decode_image(buffer.get_ref(), Some("png")).unwrap();
+        let imported = decode_image(buffer.get_ref(), Some("svg")).unwrap();
+        assert_eq!(imported.asset, expected.asset);
+        assert_eq!((imported.logical_width, imported.logical_height), (3., 2.));
     }
 
     /// Static SVG is rendered into transparent color pixels at increased source resolution.
