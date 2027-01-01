@@ -465,53 +465,7 @@ impl eframe::App for DrawCraft {
         let native_factor = self.native_pinch.as_ref().map(|pinch| pinch.factor());
         // Apply completed file operations before drawing the next frame.
         if let Some(result) = self.files.poll() {
-            match result {
-                Ok(Some(FileResult::SaveDestination(path))) => {
-                    // A confirmed chooser result is the first time we commit
-                    // the editor and capture pixels/data for the write worker.
-                    let action = FileAction::SaveTo(path);
-                    let scene = self.file_action_scene(&action);
-                    self.files.start(action, scene, ui.ctx());
-                }
-                Ok(Some(FileResult::Saved(path, scene))) => {
-                    self.files.saved(path, scene);
-                    if let Some(action) = self.after_save.take() {
-                        self.start_file_action(action, ui.ctx());
-                    }
-                }
-                Ok(Some(FileResult::Opened(path, scene, baseline))) => {
-                    match self.shape_canvas.open_document(scene) {
-                        Ok(()) => {
-                            self.files.saved(path, *baseline);
-                            self.active = Icon::Select;
-                        }
-                        Err(message) => self.file_notice = Some(message),
-                    }
-                }
-                Ok(Some(FileResult::New)) => {
-                    match self
-                        .shape_canvas
-                        .open_document(drawcraft_scene::Scene::default())
-                    {
-                        Ok(()) => {
-                            self.files.new_document();
-                            self.active = Icon::Select;
-                        }
-                        Err(message) => self.file_notice = Some(message),
-                    }
-                }
-                Ok(Some(FileResult::Close)) => {
-                    self.allow_close = true;
-                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-                }
-                Ok(None) => {
-                    self.after_save = None;
-                }
-                Err(message) => {
-                    self.after_save = None;
-                    self.file_notice = Some(message);
-                }
-            }
+            self.apply_file_result(result, ui.ctx());
         }
         // Native file requests use the same asynchronous file loader as the File menu.
         // If this window already contains work, open the requested document separately.
@@ -531,11 +485,7 @@ impl eframe::App for DrawCraft {
                     self.file_notice = Some(error);
                 }
             } else {
-                self.files.start(
-                    FileAction::OpenPath(path),
-                    self.shape_canvas.document_scene().clone(),
-                    ui.ctx(),
-                );
+                self.start_file_worker(FileAction::OpenPath(path), ui.ctx());
             }
         }
         // Guard unsaved changes on ordinary operating-system window close.
@@ -919,7 +869,7 @@ impl eframe::App for DrawCraft {
         }
         self.export.paint(ui, screen, colors);
         // Unsaved-change confirmation is inside DrawCraft, never hidden behind the desktop window.
-        if let Some(action) = self.confirm_file_action.clone() {
+        if self.confirm_file_action.is_some() {
             // Escape cancels without choosing a destructive action.
             let mut choice = ui
                 .ctx()
@@ -944,17 +894,7 @@ impl eframe::App for DrawCraft {
                     });
                 });
             if let Some(choice) = choice {
-                self.confirm_file_action = None;
-                if choice == 1 {
-                    self.after_save = Some(action);
-                    self.start_file_action(FileAction::Save, ui.ctx());
-                } else if choice == 2 {
-                    // Discard permission applies only if the requested New/Open/Close succeeds.
-                    // Keep the active draft until successful replacement; a canceled picker
-                    // or failed load must not turn it into a committed edit underneath.
-                    self.files
-                        .start(action, self.shape_canvas.document_scene().clone(), ui.ctx());
-                }
+                self.resolve_file_confirmation(choice, ui.ctx());
             }
         }
         // In-app feedback avoids native error dialogs appearing behind the main window.
@@ -1085,10 +1025,86 @@ impl DrawCraft {
         {
             self.confirm_file_action = Some(action);
         } else {
-            let scene = self.file_action_scene(&action);
-            self.files.start(action, scene, ctx);
+            self.start_file_worker(action, ctx);
         }
         true
+    }
+
+    /// Resolve the existing Save/Discard/Cancel dialog without committing a draft on discard.
+    fn resolve_file_confirmation(&mut self, choice: u8, ctx: &egui::Context) {
+        let Some(action) = self.confirm_file_action.take() else {
+            return;
+        };
+        if choice == 1 {
+            self.after_save = Some(action);
+            self.start_file_action(FileAction::Save, ctx);
+        } else if choice == 2 {
+            // Discard applies only after successful replacement. Use the same
+            // snapshot policy as a clean Open; the worker doesn't need old ink.
+            self.start_file_worker(action, ctx);
+        }
+    }
+
+    /// All accepted file operations share one snapshot policy, including
+    /// desktop-open requests, confirmed discard, and the Save As second stage.
+    fn start_file_worker(&mut self, action: FileAction, ctx: &egui::Context) {
+        let scene = self.file_action_scene(&action);
+        self.files.start(action, scene, ctx);
+    }
+
+    /// Apply a worker result only after it has succeeded; keep the saved
+    /// baseline and current document unchanged on cancellation or failure.
+    fn apply_file_result(
+        &mut self,
+        result: Result<Option<FileResult>, String>,
+        ctx: &egui::Context,
+    ) {
+        match result {
+            Ok(Some(FileResult::SaveDestination(path))) => {
+                // A confirmed chooser result is the first time we commit
+                // the editor and capture pixels/data for the write worker.
+                let action = FileAction::SaveTo(path);
+                self.start_file_worker(action, ctx);
+            }
+            Ok(Some(FileResult::Saved(path, scene))) => {
+                self.files.saved(path, scene);
+                if let Some(action) = self.after_save.take() {
+                    self.start_file_action(action, ctx);
+                }
+            }
+            Ok(Some(FileResult::Opened(path, scene, baseline))) => {
+                match self.shape_canvas.open_document(scene) {
+                    Ok(()) => {
+                        self.files.saved(path, *baseline);
+                        self.active = Icon::Select;
+                    }
+                    Err(message) => self.file_notice = Some(message),
+                }
+            }
+            Ok(Some(FileResult::New)) => {
+                match self
+                    .shape_canvas
+                    .open_document(drawcraft_scene::Scene::default())
+                {
+                    Ok(()) => {
+                        self.files.new_document();
+                        self.active = Icon::Select;
+                    }
+                    Err(message) => self.file_notice = Some(message),
+                }
+            }
+            Ok(Some(FileResult::Close)) => {
+                self.allow_close = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            Ok(None) => {
+                self.after_save = None;
+            }
+            Err(message) => {
+                self.after_save = None;
+                self.file_notice = Some(message);
+            }
+        }
     }
 
     /// Capture the current document input for the requested file operation.
@@ -1863,7 +1879,7 @@ mod stability_cancel_file_tests {
         out.textures_delta.clear();
         assert!(app.shape_canvas.document_scene().shapes().is_empty());
         // The real Cancel branch clears the confirmation without starting a file worker.
-        app.confirm_file_action = None;
+        app.resolve_file_confirmation(3, &ctx);
         assert!(app.shape_canvas.has_pending_text());
         assert!(!app.files.busy());
     }
@@ -2132,14 +2148,148 @@ mod stability_ui_consistency_tests {
         }
     }
 
-    /// Optional stress test: reproduce the former UI-thread clones using a
-    /// larger editable document made from the user's actual board, not random rectangles.
+    /// Wait for the real native worker, then let the caller apply the result
+    /// through the desktop's completion path. Bound waits in tests only.
+    fn wait_file_worker(app: &mut DrawCraft) -> Result<Option<FileResult>, String> {
+        let started = std::time::Instant::now();
+        loop {
+            if let Some(result) = app.files.poll() {
+                return result;
+            }
+            assert!(started.elapsed() < std::time::Duration::from_secs(60));
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    /// Test-owned directory, removed on normal return and assertion failure.
+    struct NativeOpenTestDir(std::path::PathBuf);
+    impl NativeOpenTestDir {
+        fn new(label: &str) -> Self {
+            let dir = std::env::temp_dir()
+                .join(format!("drawcraft-native-{label}-{}", std::process::id()));
+            std::fs::create_dir(&dir).unwrap();
+            Self(dir)
+        }
+    }
+    impl Drop for NativeOpenTestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn marker_scene() -> drawcraft_scene::Scene {
+        let mut scene = drawcraft_scene::Scene::default();
+        scene
+            .add_shape(
+                drawcraft_scene::ShapeKind::Rectangle,
+                drawcraft_scene::Rect::new(1., 2., 100., 100.),
+            )
+            .unwrap();
+        scene
+    }
+
+    fn edit_open_document(app: &mut DrawCraft) {
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800., 600.));
+        app.shape_canvas
+            .insert_library_at(&marker_scene(), screen, screen.center())
+            .unwrap();
+    }
+
+    /// A dirty, named drawing remains editable if the user cancels or the
+    /// chosen file is missing. Successful replacement resets history and baseline.
+    #[test]
+    fn dirty_discard_open_keeps_state_until_success_and_tracks_undo() {
+        let dir = NativeOpenTestDir::new("discard");
+        let old_path = dir.0.join("old.drawcraft");
+        let next_path = dir.0.join("next.drawcraft");
+        let old = marker_scene();
+        let mut next = drawcraft_scene::Scene::default();
+        next.add_shape(
+            drawcraft_scene::ShapeKind::Circle,
+            drawcraft_scene::Rect::new(10., 20., 60., 70.),
+        )
+        .unwrap();
+        drawcraft_storage::save(&old_path, &old).unwrap();
+        drawcraft_storage::save(&next_path, &next).unwrap();
+        let mut app = DrawCraft::default();
+        let ctx = egui::Context::default();
+        app.shape_canvas.open_document(old.clone()).unwrap();
+        app.files.saved(old_path, old.clone());
+        edit_open_document(&mut app);
+        let edited = app.shape_canvas.document_scene().clone();
+        assert!(app.files.dirty(&edited));
+        assert!(app.start_file_action(FileAction::OpenPath(next_path.clone()), &ctx));
+        app.resolve_file_confirmation(3, &ctx);
+        assert!(!app.files.busy());
+        assert_eq!(app.shape_canvas.document_scene(), &edited);
+        // Exercise the actual Cancel result from the picker and a failed worker load.
+        app.apply_file_result(Ok(None), &ctx);
+        assert_eq!(app.files.title(), "old.drawcraft");
+        assert!(app.start_file_action(FileAction::OpenPath(dir.0.join("missing.drawcraft")), &ctx));
+        app.resolve_file_confirmation(2, &ctx);
+        assert_eq!(app.shape_canvas.document_scene(), &edited);
+        let result = wait_file_worker(&mut app);
+        assert!(result.is_err());
+        app.apply_file_result(result, &ctx);
+        assert_eq!(app.files.title(), "old.drawcraft");
+        assert_eq!(app.shape_canvas.document_scene(), &edited);
+        assert!(app.files.dirty(&edited));
+        app.shape_canvas.history_action(false);
+        assert_eq!(app.shape_canvas.document_scene(), &old);
+        assert!(!app.files.dirty(&old));
+        app.shape_canvas.history_action(true);
+        assert_eq!(app.shape_canvas.document_scene(), &edited);
+        app.file_notice = None;
+        assert!(app.start_file_action(FileAction::OpenPath(next_path), &ctx));
+        assert!(app.confirm_file_action.is_some());
+        app.resolve_file_confirmation(2, &ctx);
+        assert_eq!(app.shape_canvas.document_scene(), &edited);
+        let result = wait_file_worker(&mut app);
+        app.apply_file_result(result, &ctx);
+        assert_eq!(app.files.title(), "next.drawcraft");
+        assert_eq!(app.shape_canvas.document_scene(), &next);
+        assert!(!app.files.dirty(&next));
+        assert!(!app.shape_canvas.can_history(false));
+        edit_open_document(&mut app);
+        assert!(app.files.dirty(app.shape_canvas.document_scene()));
+        app.shape_canvas.history_action(false);
+        assert_eq!(app.shape_canvas.document_scene(), &next);
+        assert!(!app.files.dirty(&next));
+    }
+
+    /// New and Close use the same confirmed-discard route, not a scene clone.
+    #[test]
+    fn dirty_discard_new_and_close_keep_document_until_completion() {
+        let ctx = egui::Context::default();
+        for action in [FileAction::New, FileAction::Close] {
+            let expected_close = matches!(action, FileAction::Close);
+            let mut app = DrawCraft::default();
+            let old = marker_scene();
+            app.shape_canvas.open_document(old.clone()).unwrap();
+            assert!(app.start_file_action(action, &ctx));
+            assert!(app.confirm_file_action.is_some());
+            app.resolve_file_confirmation(2, &ctx);
+            assert_eq!(app.shape_canvas.document_scene(), &old);
+            let result = wait_file_worker(&mut app);
+            app.apply_file_result(result, &ctx);
+            assert_eq!(app.allow_close, expected_close);
+            if expected_close {
+                assert_eq!(app.shape_canvas.document_scene(), &old);
+            } else {
+                assert!(app.shape_canvas.document_scene().shapes().is_empty());
+                assert!(!app.files.dirty(app.shape_canvas.document_scene()));
+            }
+        }
+    }
+
+    /// Measure identical real native-open phases for empty, clean replacement,
+    /// and dirty-discard replacement. No synthetic clone comparison or paint/FPS claim.
     #[test]
     #[ignore = "explicit native opening measurement with DRAWCRAFT_BENCH_DOCUMENT"]
     fn measure_native_open_preparation() {
-        use std::{hint::black_box, time::Instant};
-        let path = std::env::var_os("DRAWCRAFT_BENCH_DOCUMENT").expect("drawing path");
-        let source = drawcraft_storage::load(std::path::Path::new(&path)).unwrap();
+        use std::time::Instant;
+        let source_path = std::env::var_os("DRAWCRAFT_BENCH_DOCUMENT").expect("drawing path");
+        let source = drawcraft_storage::load(std::path::Path::new(&source_path)).unwrap();
         let mut large = drawcraft_scene::Scene::default();
         for i in 0..20 {
             large
@@ -2149,85 +2299,80 @@ mod stability_ui_consistency_tests {
                 )
                 .unwrap();
         }
-        let mut app = DrawCraft::default();
-        app.shape_canvas.open_document(large.clone()).unwrap();
-        let action = FileAction::OpenPath(path.into());
-        let mut former = Vec::new();
-        let mut current = Vec::new();
-        for _ in 0..10 {
-            let started = Instant::now();
-            // Former implementation: clone current scene before Open and clone the
-            // incoming scene during the first UI frame. Dropping those clones is
-            // included in the measured copy overhead, not disk decoding or painting.
-            let old = black_box(app.shape_canvas.document_scene().clone());
-            let incoming = black_box(large.clone());
-            drop(old);
-            drop(incoming);
-            former.push(started.elapsed().as_secs_f64() * 1000.);
-            let started = Instant::now();
-            let empty = black_box(app.file_action_scene(&action));
-            assert!(empty.shapes().is_empty());
-            current.push(started.elapsed().as_secs_f64() * 1000.);
-        }
-        former.sort_by(f64::total_cmp);
-        current.sort_by(f64::total_cmp);
-        println!(
-            "{} editable objects; former two UI copies median {:.3} ms; new request preparation median {:.3} ms; new saved baseline prepared by worker",
-            large.shapes().len(),
-            former[5],
-            current[5]
-        );
-        assert_eq!(app.shape_canvas.document_scene(), &large);
-        // Exercise real CBOR file opening through the same worker and canvas
-        // installation used by the desktop, on a temporary copy only.
-        let dir = std::env::temp_dir().join(format!(
-            "drawcraft-native-open-bench-{}",
-            std::process::id()
-        ));
-        std::fs::create_dir(&dir).unwrap();
-        struct Cleanup(std::path::PathBuf);
-        impl Drop for Cleanup {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
-        let _cleanup = Cleanup(dir.clone());
-        let path = dir.join("large.drawcraft");
+        let dir = NativeOpenTestDir::new("bench");
+        let path = dir.0.join("large.drawcraft");
         drawcraft_storage::save(&path, &large).unwrap();
-        let mut files = DocumentFiles::default();
-        let ctx = egui::Context::default();
-        let started = Instant::now();
-        files.start(
-            FileAction::OpenPath(path.clone()),
-            drawcraft_scene::Scene::default(),
-            &ctx,
-        );
-        let opened = loop {
-            if let Some(result) = files.poll() {
-                break result.unwrap().unwrap();
-            }
-            assert!(
-                started.elapsed() < std::time::Duration::from_secs(60),
-                "native open worker did not finish"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        };
-        let worker_ms = started.elapsed().as_secs_f64() * 1000.;
-        let FileResult::Opened(path, scene, baseline) = opened else {
-            panic!("expected drawing");
-        };
-        let started = Instant::now();
-        app.shape_canvas.open_document(scene).unwrap();
-        files.saved(path.clone(), *baseline);
-        let install_ms = started.elapsed().as_secs_f64() * 1000.;
-        assert_eq!(app.shape_canvas.document_scene(), &large);
-        assert!(!files.dirty(app.shape_canvas.document_scene()));
         println!(
-            "native file {} bytes; background open {:.2} ms; UI install {:.2} ms",
-            path.metadata().unwrap().len(),
-            worker_ms,
-            install_ms
+            "{} objects; {} bytes; 5 runs per scenario; excludes first paint",
+            large.shapes().len(),
+            path.metadata().unwrap().len()
         );
+        let ctx = egui::Context::default();
+        let labels = [
+            "empty",
+            "clean replacement",
+            "dirty discard (75655f3 path replay)",
+            "dirty discard (fixed)",
+        ];
+        let mut samples: [Vec<[f64; 4]>; 4] = std::array::from_fn(|_| Vec::with_capacity(5));
+        // Alternate scenario order to reduce systematic cache/allocator bias.
+        // The legacy replay differs only at the reviewed discard call site;
+        // the same worker and installation code run for both variants.
+        for i in 0..5 {
+            for offset in 0..labels.len() {
+                let scenario = (offset + i) % labels.len();
+                let mut app = DrawCraft::default();
+                if scenario != 0 {
+                    app.shape_canvas.open_document(large.clone()).unwrap();
+                    app.files.saved(path.clone(), large.clone());
+                    if scenario >= 2 {
+                        edit_open_document(&mut app);
+                    }
+                }
+                let started = Instant::now();
+                assert!(app.start_file_action(FileAction::OpenPath(path.clone()), &ctx));
+                if scenario >= 2 {
+                    assert!(app.confirm_file_action.is_some());
+                    // No artificial delay for the user's Discard click. Replay the
+                    // exact former call only for the comparison, never in production.
+                    if scenario == 2 {
+                        let action = app.confirm_file_action.take().unwrap();
+                        app.files
+                            .start(action, app.shape_canvas.document_scene().clone(), &ctx);
+                    } else {
+                        app.resolve_file_confirmation(2, &ctx);
+                    }
+                }
+                let request_end = Instant::now();
+                let result = wait_file_worker(&mut app);
+                let worker_end = Instant::now();
+                app.apply_file_result(result, &ctx);
+                let end = Instant::now();
+                assert!(app.file_notice.is_none());
+                assert_eq!(app.shape_canvas.document_scene(), &large);
+                assert!(!app.files.dirty(app.shape_canvas.document_scene()));
+                samples[scenario].push([
+                    (request_end - started).as_secs_f64() * 1000.,
+                    (worker_end - request_end).as_secs_f64() * 1000.,
+                    (end - worker_end).as_secs_f64() * 1000.,
+                    (end - started).as_secs_f64() * 1000.,
+                ]);
+            }
+        }
+        for (label, runs) in labels.into_iter().zip(samples) {
+            let median = |phase: usize| {
+                let mut values: Vec<_> = runs.iter().map(|run| run[phase]).collect();
+                values.sort_by(f64::total_cmp);
+                values[values.len() / 2]
+            };
+            println!(
+                "{label}: request {:.3} ms, worker {:.3} ms, install {:.3} ms, total {:.3} ms (medians)",
+                median(0),
+                median(1),
+                median(2),
+                median(3)
+            );
+        }
     }
 
     #[test]

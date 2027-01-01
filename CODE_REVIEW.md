@@ -1236,3 +1236,24 @@ Checkpoint: `2755058` retained the reviewed Library interactions, large-scene op
 | Issue notes and FigCraft design | FIXED / PRESERVED | Library issue checklist reconciled with implementation/tests; separate design edit left as-is. |
 
 Verification: 338 regular workspace tests passed; three opt-in performance tests ignored in the regular run, strict Clippy passed. Actual optimized headless benchmarks (CPU and tessellation, not displayed FPS): Nucleo, 3,852 objects, move engine 0.14 ms, move frame 2.88 ms, post-drag repaint 27.07 ms, zoom mean 2.95 ms; breadboard, 2,544 objects, move engine 0.09 ms, move frame 3.71 ms, repaint 19.73 ms, zoom mean 4.20 ms. Both passed exact scene undo checks and library insertion/capture checks. Optimized desktop and CLI built. Native interactive acceptance beyond the tested headless paths remains user verification.
+
+### Follow-up independent review of 75655f3 — native file opening
+
+The independent reviewer recommended keeping 75655f3 (parent 85f5082), with one medium and two low findings. Its isolated release benchmark of an equivalent grouped 77,040-object fixture confirmed reduced UI-thread copy work, not faster CBOR decoding or first paint.
+
+| Finding | Status | Verification |
+|---|---|---|
+| Dirty Discard still cloned the outgoing scene; desktop OpenPath also bypassed the snapshot policy | FIXED | All production file starts now use the same snapshot policy. The actual confirmed-discard route, New and Close, and failure/cancellation paths are covered. |
+| Unequal microbenchmark phases | FIXED | Removed two-clone-vs-empty timing. Same real worker and UI completion path measure request, worker, installation (including replacement of a non-empty saved baseline), and total wall time. Five rotated-order runs per scenario; the old discard call is replayed only in the opt-in benchmark, not in production. |
+| Missing dirty-discard and baseline/undo assertions | FIXED | Real missing-file worker failure and cancellation leave the edited drawing and baseline intact; undo restores clean state, successful Open resets history, and edit/undo of the newly opened drawing returns to clean state. New and Close retain the old scene until completion. |
+
+Final release benchmark, 77,040 editable objects from 20 copies of the Nucleo, 19,161,252-byte native file (milliseconds, per-phase medians, excludes first paint):
+
+| Scenario | Request | Worker | Install | Total |
+|---|---:|---:|---:|---:|
+| Empty | 0.045 | 123.476 | 13.131 | 141.782 |
+| Clean replacement | 2.065 | 121.905 | 15.628 | 139.588 |
+| Dirty discard, 75655f3 call replay | 1.397 | 122.801 | 15.734 | 139.941 |
+| Dirty discard, fixed | 0.040 | 123.397 | 9.673 | 132.751 |
+
+Request-time reduction is supported. Installation and total differences vary between runs; do not attribute those differences to a change in decoding, validation, first paint, or GPU performance. The independent review also noted repeated engine validation and old scene/history destruction; unchanged here. 341 regular workspace tests passed, four opt-in measurements ignored; strict Clippy and the final opt-in benchmark passed. No renderer, file format, or SVG changes.
