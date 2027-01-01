@@ -15,6 +15,8 @@ pub(super) struct ColorPicker {
     hex: String,
     // Track actual typing separately from the committed RGB (including no-fill white).
     hex_dirty: bool,
+    // Only an unfinished pointer gesture previews color; typed HEX stays local.
+    preview_active: bool,
 }
 
 impl ColorPicker {
@@ -27,6 +29,7 @@ impl ColorPicker {
             alpha: rgba[3],
             hex: format_hex(rgba),
             hex_dirty: false,
+            preview_active: false,
         }
     }
 
@@ -67,6 +70,13 @@ impl ColorPicker {
             style.fill = Some(self.rgba());
         } else {
             style.stroke = Some(self.rgba());
+        }
+    }
+
+    /// Expose the current drag color for drawing and swatches, without a saved edit.
+    pub(super) fn preview_choice(&self, style: &mut ObjectStyle) {
+        if self.preview_active {
+            self.apply_choice(style);
         }
     }
 
@@ -224,6 +234,12 @@ impl ColorPicker {
                 }
 
                 commit |= sv_commit || hue_commit || alpha_commit;
+                // The selected object receives this temporary color while held;
+                // the existing completed action still owns the sole undo step.
+                self.preview_active =
+                    (sv_pos.is_some() || hue_pos.is_some() || alpha_pos.is_some())
+                        && !commit
+                        && !escape;
 
                 // Render lightweight colored meshes instead of repeatedly generating raster textures.
                 gradient(ui, sv, 8., 16, 16, |x, y| opaque([self.hsv[0], x, 1. - y]));

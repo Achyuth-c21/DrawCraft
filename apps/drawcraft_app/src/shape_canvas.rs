@@ -30,6 +30,8 @@ struct RasterKey {
 #[derive(Default)]
 pub(super) struct ShapeCanvas {
     engine: Engine,
+    // Transient appearance for the selected object; never stored or undoable.
+    property_preview: Option<(u64, drawcraft_scene::ObjectStyle)>,
     // Camera never changes the saved drawing or undo history.
     camera: Camera,
     raster_region: Option<RasterRegion>,
@@ -166,6 +168,14 @@ impl ShapeCanvas {
             style: scene.style(id),
             table: scene.table(id).map(|t| (t.rows(), t.columns())),
         })
+    }
+
+    /// Display a draft appearance without mutating the scene or history.
+    pub(super) fn set_property_preview(
+        &mut self,
+        preview: Option<(u64, drawcraft_scene::ObjectStyle)>,
+    ) {
+        self.property_preview = preview;
     }
 
     /// Property actions follow the same shared editing and history paths as gestures.
@@ -446,6 +456,7 @@ impl ShapeCanvas {
     /// Install an opened document and invalidate every desktop canvas cache.
     pub(super) fn open_document(&mut self, scene: drawcraft_scene::Scene) -> Result<(), String> {
         self.engine.open_scene(scene)?;
+        self.property_preview = None;
         self.camera = Camera::default();
         self.raster_region = None;
         self.pan_drag = None;
@@ -1232,16 +1243,22 @@ impl ShapeCanvas {
         });
         // A collective translation uses the same ordered navigation painter:
         // its local content pixels are unchanged while positions move.
-        let navigation = view.live_zoom
-            || self.pan_drag.is_some()
-            || self.engine.collective_move_revision().is_some()
-            || self.navigation_overlay.can_keep(
-                &self.engine,
-                color,
-                ui.input(|i| u32::try_from(i.max_texture_side).unwrap_or(u32::MAX)),
-                // Retain navigation pixels only at the same display density.
-                ui.ctx().pixels_per_point(),
-            );
+        let preview = self
+            .property_preview
+            .filter(|(id, _)| self.engine.selected() == Some(*id));
+        // In a mixed drawing, preview the single selected object through its
+        // existing live layer, rather than rebuilding other content textures.
+        let navigation = preview.is_none()
+            && (view.live_zoom
+                || self.pan_drag.is_some()
+                || self.engine.collective_move_revision().is_some()
+                || self.navigation_overlay.can_keep(
+                    &self.engine,
+                    color,
+                    ui.input(|i| u32::try_from(i.max_texture_side).unwrap_or(u32::MAX)),
+                    // Retain navigation pixels only at the same display density.
+                    ui.ctx().pixels_per_point(),
+                ));
         if (vector_only || (navigation && !self.engine.is_shape_drawing()))
             && self.text_editor.is_none()
             && self.table_editor.is_none()
@@ -1250,6 +1267,7 @@ impl ShapeCanvas {
             && (vector_only || self.engine.erase_marks().is_empty())
         {
             self.interaction_overlay.clear();
+            self.navigation_overlay.preview_style = preview;
             self.navigation_overlay.paint(ui, view, color, &self.engine);
             // Draft and pen ink stay above the committed scene via the same existing preview.
             self.paint_draft(ui, view, color);
@@ -1269,6 +1287,7 @@ impl ShapeCanvas {
             && self.table_editor.is_none()
             && self.engine.erase_marks().is_empty()
         {
+            self.interaction_overlay.preview_style = preview.map(|(_, style)| style);
             self.interaction_overlay
                 .paint(ui, view, color, &self.engine, shape);
             return;

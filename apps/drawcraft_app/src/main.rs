@@ -776,6 +776,13 @@ impl eframe::App for DrawCraft {
                 &occupied,
             );
         }
+        // The previous input frame's draft appearance is render-only. Read it
+        // after any dismissal/selection change and before painting the scene.
+        let property_preview = self
+            .shape_canvas
+            .selected_properties(screen)
+            .and_then(|selected| self.properties.preview_style(selected));
+        self.shape_canvas.set_property_preview(property_preview);
         self.shape_canvas.paint(ui, screen, colors.text);
         // Paint the selection rectangle over the drawing but beneath floating panels.
         self.shape_canvas
@@ -824,6 +831,15 @@ impl eframe::App for DrawCraft {
         } else {
             // Never retain the picker after a document change or deselection.
             self.properties.close_picker();
+        }
+        // Property controls paint after the canvas. A changed draft requests
+        // the next frame immediately, without a scene revision or history edit.
+        let next_preview = self
+            .shape_canvas
+            .selected_properties(screen)
+            .and_then(|selected| self.properties.preview_style(selected));
+        if next_preview != property_preview {
+            ui.ctx().request_repaint();
         }
         // Group and Ungroup are alternate states of one contextual action; no permanent toolbar slot is added.
         if self.active == Icon::Select

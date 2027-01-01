@@ -43,6 +43,8 @@ struct ContentKey {
 /// A selected text or table texture and the layout used to produce it.
 struct LocalContent {
     key: ContentKey,
+    // Temporary color/opacity changes invalidate only the selected content.
+    style: ObjectStyle,
     table: Option<Table>,
     extent: (f64, f64),
     texture: egui::TextureHandle,
@@ -71,6 +73,7 @@ fn image_texture_pixels(
 /// Reuse stationary layers for a selected object; an image additionally retains its pixel texture.
 #[derive(Default)]
 pub(super) struct InteractionOverlay {
+    pub(super) preview_style: Option<ObjectStyle>,
     key: Option<LayerKey>,
     region: Option<RasterRegion>,
     image: Option<(u64, egui::TextureHandle)>,
@@ -194,7 +197,9 @@ impl InteractionOverlay {
             }
         };
         draw_layer(&self.below);
-        let style = engine.scene().style(shape.id);
+        let style = self
+            .preview_style
+            .unwrap_or_else(|| engine.scene().style(shape.id));
         // Direct GPU vectors for simple objects and bounded local textures for content.
         if shape.kind.is_segment() {
             self.image = None;
@@ -231,7 +236,7 @@ impl InteractionOverlay {
                 }
                 ShapeKind::Text | ShapeKind::Table => {
                     self.image = None;
-                    self.paint_content(ui, view, color, engine, shape);
+                    self.paint_content(ui, view, color, engine, shape, style);
                 }
                 ShapeKind::Pen => {
                     self.image = None;
@@ -262,6 +267,7 @@ impl InteractionOverlay {
         color: Color32,
         engine: &Engine,
         shape: Shape,
+        style: ObjectStyle,
     ) {
         let current_density = view.density(ui.ctx().pixels_per_point());
         let limit = ui.input(|i| u32::try_from(i.max_texture_side).unwrap_or(u32::MAX));
@@ -288,15 +294,16 @@ impl InteractionOverlay {
         if !self
             .content
             .as_ref()
-            .is_some_and(|c| c.key == key && c.table.as_ref() == table)
+            .is_some_and(|c| c.key == key && c.style == style && c.table.as_ref() == table)
         {
             // A changed layout needs new pixels, not a new texture identity.
             // Preserve the handle for the same object so resizing avoids repeated
             // texture registration and disposal while keeping the raster accurate.
             let previous = self.content.take();
-            self.content = drawcraft_render::render_local_content(
+            self.content = drawcraft_render::render_local_content_styled(
                 engine.scene(),
                 shape,
+                style,
                 density,
                 color.to_array(),
                 limit,
@@ -320,6 +327,7 @@ impl InteractionOverlay {
                 };
                 LocalContent {
                     key,
+                    style,
                     table: table.cloned(),
                     extent,
                     texture,
@@ -344,6 +352,8 @@ impl InteractionOverlay {
 /// content that already needs pixels. The scene's stacking order is unchanged.
 #[derive(Default)]
 pub(super) struct NavigationOverlay {
+    // For simple vector-only scenes, a color drag only changes vertex colors.
+    pub(super) preview_style: Option<(u64, ObjectStyle)>,
     // Rigid collective moves share their press-time local content. The boolean
     // distinguishes this gesture from ordinary navigation at the same revision.
     // Display DPI (unlike camera zoom) can change mid-gesture and must refresh local pixels.
@@ -401,7 +411,10 @@ impl NavigationOverlay {
             if visible.intersect(extent).area() <= 0. {
                 continue;
             }
-            let mut style = scene.style(shape.id);
+            let mut style = self
+                .preview_style
+                .filter(|(id, _)| *id == shape.id)
+                .map_or_else(|| scene.style(shape.id), |(_, style)| style);
             // The raster eraser fades marked objects to 30% until release. Resolve
             // the same stroke and fill alpha exactly once in this temporary style
             // so live geometry can fade without touching scene data or undo history.
@@ -1279,6 +1292,95 @@ mod tests {
         let freed = out.textures_delta.free.clone();
         out.textures_delta.clear();
         assert!(freed.contains(&below) && freed.contains(&above));
+    }
+
+    /// A mixed scene's selected math text uses its local preview texture.
+    /// Neighboring layer identities and pixels stay unchanged during color drags.
+    #[test]
+    fn selected_math_color_preview_only_updates_local_texture() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(800., 600.));
+        let mut scene = drawcraft_scene::Scene::default();
+        scene
+            .add_shape(ShapeKind::Rectangle, CanvasRect::new(20., 20., 80., 80.))
+            .unwrap();
+        let text = "Text $V=IR$";
+        let (w, h) = drawcraft_render::measure_styled_text(text, None, Default::default());
+        let shape = scene
+            .add_text(
+                text.into(),
+                CanvasRect::from_origin_size(Point::new(100., 100.), (w, h)),
+            )
+            .unwrap();
+        scene
+            .add_shape(
+                ShapeKind::Rectangle,
+                CanvasRect::new(300., 150., 380., 250.),
+            )
+            .unwrap();
+        let original = scene.clone();
+        let mut engine = Engine::default();
+        engine.open_scene(scene).unwrap();
+        let mut overlay = InteractionOverlay::default();
+        let paint = |overlay: &mut InteractionOverlay| {
+            ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| overlay.paint(ui, screen, Color32::BLACK, &engine, shape),
+            )
+        };
+        let mut out = paint(&mut overlay);
+        out.textures_delta.clear();
+        let ids = [
+            overlay.below.as_ref().unwrap().id(),
+            overlay.above.as_ref().unwrap().id(),
+            overlay.content.as_ref().unwrap().texture.id(),
+        ];
+        for rgba in [[255, 0, 0, 255], [0, 0, 255, 128]] {
+            let style = ObjectStyle {
+                stroke: Some(rgba),
+                ..Default::default()
+            };
+            overlay.preview_style = Some(style);
+            let mut out = paint(&mut overlay);
+            let updated: Vec<_> = out.textures_delta.set.keys().copied().collect();
+            let uploaded = out
+                .textures_delta
+                .set
+                .get(&ids[2])
+                .and_then(|d| d.last())
+                .map(|d| d.image.clone());
+            let freed = out.textures_delta.free.clone();
+            out.textures_delta.clear();
+            assert_eq!(
+                updated,
+                vec![ids[2]],
+                "only selected local texture may upload"
+            );
+            assert!(freed.is_empty());
+            assert_eq!(overlay.below.as_ref().unwrap().id(), ids[0]);
+            assert_eq!(overlay.above.as_ref().unwrap().id(), ids[1]);
+            let egui::ImageData::Color(actual) = uploaded.unwrap();
+            let (expected, _) = drawcraft_render::render_local_content_styled(
+                engine.scene(),
+                shape,
+                style,
+                1.,
+                Color32::BLACK.to_array(),
+                2048,
+            )
+            .unwrap();
+            assert_eq!(
+                *actual,
+                egui::ColorImage::from_rgba_premultiplied(
+                    [expected.width() as usize, expected.height() as usize],
+                    expected.data()
+                )
+            );
+            assert_eq!(engine.scene(), &original);
+        }
     }
 
     /// After release, selected wrapped text must use the same shaped raster as

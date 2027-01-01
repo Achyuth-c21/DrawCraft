@@ -478,7 +478,27 @@ fn rotated_extent(shape: Shape) -> Rect {
 /// The desktop can move and rotate this texture on the GPU without repainting other objects.
 pub fn render_local_content(
     scene: &Scene,
+    shape: Shape,
+    density: f32,
+    color: [u8; 4],
+    max_side: u32,
+) -> Option<(Pixmap, (f64, f64))> {
+    render_local_content_styled(
+        scene,
+        shape,
+        scene.style(shape.id),
+        density,
+        color,
+        max_side,
+    )
+}
+
+/// Render a selected content object with a temporary appearance, without
+/// inserting a style into the saved scene or changing its layout geometry.
+pub fn render_local_content_styled(
+    scene: &Scene,
     mut shape: Shape,
+    style: ObjectStyle,
     density: f32,
     color: [u8; 4],
     max_side: u32,
@@ -498,7 +518,6 @@ pub fn render_local_content(
     // actual backend limit. Round density down if f32 conversion would
     // otherwise produce an extra pixel beyond the limit.
     let max_side = max_side.clamp(1, 4096);
-    let style = scene.style(shape.id);
     // The old two-point margin clipped wider table borders during selection.
     // Allow half the actual stroke plus antialias margin on each side;
     // text retains its original padding and the same hardware limit.

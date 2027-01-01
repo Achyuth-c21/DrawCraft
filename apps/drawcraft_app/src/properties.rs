@@ -157,6 +157,22 @@ impl PropertiesPanel {
         }
     }
 
+    /// The color/opacity drag is a render-only appearance, keyed to the
+    /// current selection. Normal property commands still commit the final value.
+    pub(super) fn preview_style(&self, selected: SelectedProperties) -> Option<(u64, ObjectStyle)> {
+        if self.selected != Some(selected.id) {
+            return None;
+        }
+        let mut style = selected.style;
+        if let Some((_, opacity)) = self.opacity.filter(|(id, _)| *id == selected.id) {
+            style.opacity = opacity;
+        }
+        if let Some(picker) = &self.picker {
+            picker.preview_choice(&mut style);
+        }
+        (style != selected.style).then_some((selected.id, style))
+    }
+
     /// Draw matching chrome, color swatches, widths, line styles and opacity.
     pub(super) fn paint(
         &mut self,
@@ -197,6 +213,7 @@ impl PropertiesPanel {
         if self.selected != Some(selected.id) {
             self.selected = Some(selected.id);
             self.scroll = 0.;
+            self.opacity = None;
             // A new selection must not inherit the previous object’s color draft.
             self.picker = None;
         }
@@ -212,6 +229,9 @@ impl PropertiesPanel {
         ui.set_clip_rect(old_clip.intersect(body));
         let mut y = rect.top() + 49. - self.scroll;
         let mut style = selected.style;
+        let displayed = self
+            .preview_style(selected)
+            .map_or(style, |(_, style)| style);
         let mut action = None;
         let area = matches!(
             selected.kind,
@@ -220,14 +240,22 @@ impl PropertiesPanel {
         let stroke = !matches!(selected.kind, ShapeKind::Image);
         if stroke {
             label(ui, Pos2::new(left, y + 16.), "Stroke", colors.text, 12.);
-            if let Some(c) = swatches(ui, rect, y, colors, style.stroke, false, &mut self.picker) {
+            if let Some(c) = swatches(
+                ui,
+                rect,
+                y,
+                colors,
+                displayed.stroke,
+                false,
+                &mut self.picker,
+            ) {
                 style.stroke = c;
             }
             y += 39.;
         }
         if area || selected.table.is_some() {
             label(ui, Pos2::new(left, y + 16.), "Fill", colors.text, 12.);
-            if let Some(c) = swatches(ui, rect, y, colors, style.fill, true, &mut self.picker) {
+            if let Some(c) = swatches(ui, rect, y, colors, displayed.fill, true, &mut self.picker) {
                 style.fill = c;
             }
             y += 39.;
@@ -563,13 +591,19 @@ impl PropertiesPanel {
             .filter(|(id, _)| *id == selected.id)
             .map_or(style.opacity, |(_, o)| o);
         let r = Rect::from_min_size(Pos2::new(rect.right() - 144., y), Vec2::new(132., 32.));
-        // Keep the pre-picker opacity behavior; no shared rendering changes in this branch.
+        // Show unfinished opacity through the render-only property preview.
         let response = opacity_slider(ui, r, &mut opacity);
         if response.changed() {
             self.opacity = Some((selected.id, opacity));
         }
         if response.drag_stopped() || (response.changed() && !response.dragged()) {
             style.opacity = opacity;
+            self.opacity = None;
+        } else if !response.dragged()
+            && !response.is_pointer_button_down_on()
+            && !response.changed()
+        {
+            // Focus loss/cancel must not leave an abandoned preview active.
             self.opacity = None;
         }
         // Restore the clip so the picker can render outside the properties panel.
@@ -865,6 +899,158 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The object-wide opacity rail must keep a held gesture render-only,
+    /// including its initial pointer press, and emit one completed action.
+    #[test]
+    fn object_opacity_rail_previews_until_release() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800., 600.));
+        let rect = Rect::from_min_size(Pos2::new(100., 100.), Vec2::new(252., 93.));
+        let selected = SelectedProperties {
+            id: 1,
+            kind: ShapeKind::Image,
+            style: ObjectStyle::default(),
+            table: None,
+            anchor: Rect::ZERO,
+        };
+        let mut panel = PropertiesPanel::default();
+        let run = |panel: &mut PropertiesPanel, events: Vec<egui::Event>| {
+            let mut action = None;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    focused: true,
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    action = panel.paint(ui, rect, Palette::new(false), selected);
+                },
+            );
+            out.textures_delta.clear();
+            action
+        };
+        let click = |pos, pressed| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+        run(&mut panel, vec![]);
+        run(&mut panel, vec![]);
+        let start = Pos2::new(rect.right() - 120., rect.top() + 65.);
+        let end = Pos2::new(rect.right() - 96., rect.top() + 65.);
+        assert!(
+            run(&mut panel, click(start, true)).is_none(),
+            "press cannot create history"
+        );
+        assert!(
+            run(&mut panel, vec![egui::Event::PointerMoved(end)]).is_none(),
+            "drag cannot create history"
+        );
+        let (_, preview) = panel.preview_style(selected).expect("held opacity draft");
+        assert!(preview.opacity < 100);
+        match run(&mut panel, click(end, false)) {
+            Some(PropertyAction::Style(style)) => assert_eq!(style.opacity, preview.opacity),
+            _ => panic!("release must commit exactly once"),
+        }
+        assert!(panel.preview_style(selected).is_none());
+    }
+
+    /// A real held picker gesture changes visible object ink but not the scene;
+    /// release creates one undo action through the usual property command.
+    #[test]
+    fn picker_drag_previews_selected_fill_and_commits_once() {
+        use super::super::{DrawCraft, Icon};
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1200., 800.));
+        let mut app = DrawCraft::default();
+        let mut scene = drawcraft_scene::Scene::default();
+        let object_bounds = drawcraft_scene::Rect::new(100., 150., 200., 250.);
+        let object = scene
+            .add_shape(ShapeKind::Rectangle, object_bounds)
+            .unwrap();
+        app.shape_canvas.open_document(scene.clone()).unwrap();
+        app.active = Icon::Select;
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut run = |app: &mut DrawCraft, events: Vec<egui::Event>| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    focused: true,
+                    events,
+                    ..Default::default()
+                },
+                |ui| eframe::App::ui(app, ui, &mut frame),
+            );
+            out.textures_delta.clear();
+            out.shapes
+        };
+        let click = |pos, pressed| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+        let center = Pos2::new(150., 200.);
+        run(&mut app, click(center, true));
+        run(&mut app, click(center, false));
+        app.properties.picker = Some(ColorPicker::new(
+            true,
+            Rect::from_min_size(Pos2::new(300., 80.), Vec2::splat(26.)),
+            [255, 255, 255, 255],
+        ));
+        run(&mut app, vec![]);
+        run(&mut app, vec![]);
+        let selected = app.shape_canvas.selected_properties(screen).unwrap();
+        let rect = bounds(super::super::toolbar_layout(screen)[0], screen, selected);
+        let picker = app.properties.picker.as_ref().unwrap().bounds(rect, screen);
+        let start = picker.min + Vec2::new(80., 135.);
+        let end = picker.min + Vec2::new(160., 185.);
+        run(&mut app, click(start, true));
+        run(&mut app, vec![egui::Event::PointerMoved(end)]);
+        assert_eq!(
+            app.shape_canvas.document_scene(),
+            &scene,
+            "drag must remain render-only"
+        );
+        let (_, preview) = app
+            .properties
+            .preview_style(selected)
+            .expect("active color draft");
+        let fill = preview.fill.unwrap();
+        let rgba = Color32::from_rgba_unmultiplied(fill[0], fill[1], fill[2], fill[3]);
+        let shapes = run(&mut app, vec![]);
+        assert!(shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Path(path) if path.fill == rgba && Rect::from_points(&path.points).contains(center))), "actual selected rectangle should use draft fill before release");
+        assert_eq!(app.shape_canvas.document_scene(), &scene);
+        run(&mut app, click(end, false));
+        assert_eq!(
+            app.shape_canvas.document_scene().style(object.id).fill,
+            Some(fill)
+        );
+        assert!(
+            app.properties
+                .preview_style(app.shape_canvas.selected_properties(screen).unwrap())
+                .is_none()
+        );
+        app.shape_canvas.history_action(false);
+        assert_eq!(
+            app.shape_canvas.document_scene(),
+            &scene,
+            "one undo must restore original empty fill"
+        );
     }
 
     /// The documented single blank-canvas press dismisses both contextual
