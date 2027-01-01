@@ -748,10 +748,14 @@ fn paint_segment_styled(
                 end: points[points.len() - 1],
             };
             let [a, b] = segment.arrow_wings();
-            painter.add(egui::Shape::line(
+            // Arrowheads are solid, but still need the shared projected-point
+            // validation: a frozen collapsed connector has three equal vertices.
+            styled_path(
+                painter,
                 vec![project(a), project(segment.end), project(b)],
                 stroke,
-            ));
+                LineStyle::Solid,
+            );
         }
     }
 }
@@ -1595,6 +1599,44 @@ mod tests {
 #[cfg(test)]
 mod stability_mesh_tests {
     use super::*;
+
+    /// A frozen detached connector may have coincident endpoints. Its invisible
+    /// head must not generate invalid vertices in the live GPU tessellation.
+    #[test]
+    fn collapsed_arrow_head_has_finite_mesh() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(800., 600.));
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                let point = Point::new(100., 100.);
+                paint_segment(
+                    ui.painter(),
+                    screen.into(),
+                    ShapeKind::Arrow,
+                    &[point, point],
+                    Color32::BLACK,
+                );
+                paint_segment(
+                    ui.painter(),
+                    screen.into(),
+                    ShapeKind::Arrow,
+                    &[Point::new(200., 200.), Point::new(300., 200.)],
+                    Color32::BLACK,
+                );
+            },
+        );
+        out.textures_delta.clear();
+        let primitives = ctx.tessellate(out.shapes, out.pixels_per_point);
+        assert!(!primitives.is_empty(), "ordinary arrow remains visible");
+        assert!(primitives.iter().all(|p| match &p.primitive {
+            egui::epaint::Primitive::Mesh(mesh) => mesh.vertices.iter().all(|v| v.pos.is_finite()),
+            _ => true,
+        }));
+    }
 
     /// Distinct world f64 samples can round to an identical projected f32 point.
     /// The screen path must not hand zero-length segments to egui's tessellator.
