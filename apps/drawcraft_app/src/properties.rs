@@ -85,8 +85,12 @@ pub(super) fn floating_bounds(
     let size = Vec2::new(width, height);
     let a = anchor;
     let gap = 16.;
-    let clamp_y = |y: f32| y.clamp(safe.top(), safe.bottom() - height);
-    let clamp_x = |x: f32| x.clamp(safe.left(), safe.right() - width);
+    // Position range is the nonnegative space remaining after the panel.
+    // Subtracting height from the absolute bottom introduced rounding error
+    // at exact fit, occasionally making clamp's upper bound less than its lower.
+    let max_position = safe.min + (safe.size() - size);
+    let clamp_y = |y: f32| y.clamp(safe.top(), max_position.y);
+    let clamp_x = |x: f32| x.clamp(safe.left(), max_position.x);
     let x_right = a.right() + gap;
     let x_left = a.left() - gap - width;
     let position = if x_right + width <= safe.right() && x_right >= safe.left() {
@@ -110,7 +114,9 @@ pub(super) fn floating_bounds(
             clamp_y(a.top()),
         )
     };
-    Rect::from_min_size(position, size)
+    // At an exact fit, reconstructing max by addition can also round a
+    // coordinate a fraction past the safe edge. Keep the real viewport edge.
+    Rect::from_min_max(position, (position + size).min(safe.max))
 }
 
 /// A supported user action; desktop routing delegates to the shared engine.

@@ -1800,6 +1800,83 @@ mod stability_ui_consistency_tests {
         out.textures_delta.clear();
     }
 
+    /// Run the complete desktop frame at compositor-forced viewport sizes,
+    /// with a real selected object and contextual controls, not only layout math.
+    #[test]
+    fn complete_app_frame_survives_tiny_viewports() {
+        let ctx = egui::Context::default();
+        configure_fonts(&ctx);
+        let mut app = DrawCraft::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1200., 800.));
+        let start = Pos2::new(200., 200.);
+        let end = Pos2::new(400., 350.);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                focused: true,
+                events: vec![
+                    button(start, true),
+                    egui::Event::PointerMoved(end),
+                    button(end, false),
+                ],
+                ..Default::default()
+            },
+            |ui| {
+                assert!(app.shape_canvas.interact(
+                    ui,
+                    screen,
+                    &[],
+                    Some(drawcraft_scene::ShapeKind::Rectangle)
+                ));
+            },
+        );
+        out.textures_delta.clear();
+        app.active = Icon::Select;
+        let saved = app.shape_canvas.document_scene().clone();
+        let mut frame = eframe::Frame::_new_kittest();
+        for (width, height) in [
+            (1., 1.),
+            (16., 16.),
+            (32., 48.),
+            (80., 80.),
+            (340., 360.),
+            (928., 150.),
+            (1200., 800.),
+        ] {
+            let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(width, height));
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    focused: true,
+                    max_texture_side: Some(2048),
+                    ..Default::default()
+                },
+                |ui| {
+                    eframe::App::ui(&mut app, ui, &mut frame);
+                },
+            );
+            let meshes = ctx.tessellate(out.shapes, out.pixels_per_point);
+            out.textures_delta.clear();
+            assert!(
+                meshes.iter().all(|p| match &p.primitive {
+                    egui::epaint::Primitive::Mesh(mesh) =>
+                        mesh.vertices
+                            .iter()
+                            .all(|v| v.pos.x.is_finite() && v.pos.y.is_finite()),
+                    _ => true,
+                }),
+                "non-finite UI mesh at {width}×{height}"
+            );
+            assert_eq!(app.shape_canvas.document_scene(), &saved);
+        }
+    }
+
     #[test]
     fn forced_tiny_bottom_panels_do_not_overlap_or_clip() {
         for (w, h) in [(340., 360.), (928., 150.)] {
