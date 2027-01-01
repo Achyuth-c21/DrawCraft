@@ -593,6 +593,11 @@ fn tile(
     hint: &str,
 ) -> bool {
     let response = ui.interact(r, ui.scope_id().with(("properties", id)), Sense::click());
+    // Painted property tiles are real keyboard-operable controls. Expose
+    // their existing labels, selection and focus just like the toolbar.
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), active, hint)
+    });
     ui.painter().rect(
         r,
         CornerRadius::same(8),
@@ -601,7 +606,7 @@ fn tile(
         } else {
             colors.button
         },
-        if active {
+        if active || response.has_focus() {
             Stroke::new(1., colors.active_border)
         } else {
             Stroke::NONE
@@ -715,6 +720,16 @@ fn custom_color_button(
     id: &str,
 ) -> egui::Response {
     let response = ui.interact(r, ui.scope_id().with(("custom-color", id)), Sense::click());
+    // Stroke and Fill have separate names and focus targets even when their
+    // displayed colors match; opening the picker is a native button action.
+    let hint = if id == "fill" {
+        "Custom fill color"
+    } else {
+        "Custom stroke color"
+    };
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), active, hint)
+    });
     ui.painter().rect(
         r,
         8.,
@@ -723,7 +738,7 @@ fn custom_color_button(
         } else {
             colors.button
         },
-        if active {
+        if active || response.has_focus() {
             Stroke::new(1., colors.active_border)
         } else {
             Stroke::NONE
@@ -738,7 +753,7 @@ fn custom_color_button(
         Stroke::new(1., colors.border),
         StrokeKind::Inside,
     );
-    response.on_hover_text("Custom color")
+    response.on_hover_text(hint)
 }
 
 /// Fit both the slider rail and editable percent value in the existing control column.
@@ -933,6 +948,54 @@ mod tests {
             !properties.picker_open(),
             "the prior fill draft is now stale"
         );
+    }
+
+    /// Unselected property buttons need visible keyboard focus and a labeled
+    /// activation event, not just a painted tile and hover tooltip.
+    #[test]
+    fn property_tile_keyboard_focus_and_label() {
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_size(Pos2::new(80., 80.), Vec2::new(40., 32.));
+        let palette = Palette::new(false);
+        let frame = |events, focus| {
+            let mut activated = false;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    focused: true,
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    if focus {
+                        ui.memory_mut(|m| {
+                            m.request_focus(ui.scope_id().with(("properties", ("width", 0))))
+                        });
+                    }
+                    activated = tile(ui, rect, palette, false, ("width", 0), "1 px stroke");
+                },
+            );
+            let outlined = out.shapes.iter().any(|s| matches!(&s.shape,egui::Shape::Rect(r) if r.rect==rect && r.stroke.color==palette.active_border && r.stroke.width>0.));
+            let labeled = out.platform_output.events.iter().any(|event| {
+                let info = event.widget_info();
+                info.role == egui::Role::Button && info.label.as_deref() == Some("1 px stroke")
+            });
+            out.textures_delta.clear();
+            (activated, outlined, labeled)
+        };
+        let (_, outlined, labeled) = frame(vec![], true);
+        assert!(outlined, "focused tile needs a visible outline");
+        assert!(labeled, "focused tile must report a labeled button");
+        let (activated, _, labeled) = frame(
+            vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            false,
+        );
+        assert!(activated && labeled);
     }
 
     #[test]

@@ -89,7 +89,24 @@ impl ColorPicker {
                 let close = Rect::from_min_size(at(r.width() - 42., 9.), Vec2::splat(28.));
                 let close_response =
                     ui.interact(close, Id::unique("color-picker-close"), Sense::click());
+                // A visible icon alone does not provide a keyboard focus
+                // border or accessible close action.
+                close_response.widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::Role::Button,
+                        ui.is_enabled(),
+                        "Close color picker",
+                    )
+                });
                 ui.painter().rect_filled(close, 8., colors.button);
+                if close_response.has_focus() {
+                    ui.painter().rect_stroke(
+                        close,
+                        8.,
+                        Stroke::new(1., colors.active_border),
+                        StrokeKind::Inside,
+                    );
+                }
                 for sign in [-1., 1.] {
                     ui.painter().line_segment(
                         [
@@ -314,6 +331,25 @@ fn control(
     let response = ui
         .interact(r, Id::unique(id), Sense::click_and_drag())
         .on_hover_text(hint);
+    // These native hit areas already accept arrow keys. Give them labeled
+    // slider semantics and an outer focus border which the later gradient
+    // mesh cannot cover. The two-dimensional SV control reports both axes.
+    response.widget_info(|| {
+        let label = if vertical {
+            format!("{hint}: brightness {}%", ((1. - current[1]) * 100.).round())
+        } else {
+            hint.to_owned()
+        };
+        egui::WidgetInfo::slider(ui.is_enabled(), f64::from(current[0] * 100.), label)
+    });
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            r,
+            0.,
+            Stroke::new(1., ui.visuals().selection.stroke.color),
+            StrokeKind::Outside,
+        );
+    }
     let mut next = None;
     let mut commit = response.drag_stopped() || response.clicked();
     if (response.dragged() || response.is_pointer_button_down_on() || response.clicked())
