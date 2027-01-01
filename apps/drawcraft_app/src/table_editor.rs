@@ -2,7 +2,9 @@
 use super::canvas_view::View;
 use drawcraft_engine::Engine;
 use drawcraft_scene::{Point, Shape, table::Table, transform};
-use eframe::egui::{self, Color32, Rect, Vec2};
+#[cfg(test)]
+use eframe::egui::Vec2;
+use eframe::egui::{self, Color32, Rect};
 
 /// Editing updates the shared grid immediately; retain the original string for Escape.
 pub(super) struct TableEditor {
@@ -41,18 +43,27 @@ impl TableEditor {
             .scene()
             .table(id)?
             .cell_bounds(shape.bounds, row, col)?;
-        let center = transform::rotate_point(cell.center(), shape.bounds.center(), shape.angle);
-        let center = view.project(center);
-        Some(
-            Rect::from_center_size(
-                center,
-                Vec2::new(
-                    view.length(cell.width() as f32),
-                    view.length(cell.height() as f32),
-                ),
-            )
-            .shrink(view.length(Table::PADDING as f32)),
-        )
+        // The native source editor remains upright. Its screen extent must
+        // follow all four rotated inner cell corners, not only the center.
+        // Inset in table-local coordinates before rotation, as the renderer does.
+        let inner = cell.inset(-Table::PADDING);
+        if inner.width() <= 0. || inner.height() <= 0. {
+            return None;
+        }
+        let corners = [
+            Point::new(inner.x0, inner.y0),
+            Point::new(inner.x1, inner.y0),
+            Point::new(inner.x1, inner.y1),
+            Point::new(inner.x0, inner.y1),
+        ]
+        .map(|p| {
+            view.project(transform::rotate_point(
+                p,
+                shape.bounds.center(),
+                shape.angle,
+            ))
+        });
+        Some(Rect::from_points(&corners))
     }
 
     /// Enter inserts a newline; Ctrl+Enter or an outside click saves, Escape cancels.
@@ -63,9 +74,9 @@ impl TableEditor {
             .scene()
             .table(self.id)?
             .cell_bounds(shape.bounds, self.row, self.col)?;
-        // The native TextEdit remains upright for readable source editing, but
-        // its rectangular widget does not cover a rotated cell. Test the real
-        // rotated cell in local axes as well, so an interior click cannot close it.
+        // The upright source editor omits the cell padding and uses the
+        // rotated inner extent. Also test the actual cell, so clicking its
+        // padding cannot unexpectedly close the edit.
         let inside = |p| {
             self.rect.contains(p)
                 || cell.contains(transform::rotate_point(
@@ -295,8 +306,53 @@ mod stability_rotated_cell_hit_tests {
     use super::super::canvas_view::Camera;
     use super::*;
 
-    /// The actual rotated cell interior is still inside the edit even when the
-    /// native upright TextEdit rectangle does not cover a distant vertical end.
+    /// At a quarter-turn the visible cell is narrow and tall. The upright
+    /// native input must not retain the old horizontal hit rectangle.
+    #[test]
+    fn quarter_turn_cell_editor_uses_visible_extent() {
+        let mut engine = Engine::default();
+        let table = engine
+            .add_table(1, 1, drawcraft_scene::Rect::new(100., 100., 330., 140.))
+            .unwrap();
+        let mut scene = engine.scene().clone();
+        scene.set_shape_angle(table.id, std::f64::consts::FRAC_PI_2);
+        engine.open_scene(scene).unwrap();
+        let shape = engine.scene().shapes()[0];
+        let view =
+            Camera::default().view(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(800., 600.)));
+        let center = shape.bounds.center();
+        let mut editor = TableEditor::new(&engine, shape, center, view).unwrap();
+        assert!(
+            editor.rect.height() > editor.rect.width(),
+            "90-degree cell editor must be tall"
+        );
+        let inside = view.project(Point::new(center.x, center.y + 60.));
+        let outside = view.project(Point::new(center.x + 60., center.y));
+        assert!(editor.rect.contains(inside));
+        assert!(!editor.rect.contains(outside));
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(view.screen),
+                focused: true,
+                events: vec![
+                    egui::Event::PointerMoved(outside),
+                    egui::Event::PointerButton {
+                        pos: outside,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ui| assert_eq!(editor.finish(&engine, ui, view), Some(true)),
+        );
+        out.textures_delta.clear();
+    }
+
+    /// A click in the actual rotated cell padding must not close the edit,
+    /// even though it lies outside the inset native input rectangle.
     #[test]
     fn rotated_cell_interior_click_does_not_close() {
         let mut engine = Engine::default();
@@ -311,8 +367,11 @@ mod stability_rotated_cell_hit_tests {
         let view = Camera::default().view(screen);
         let center = shape.bounds.center();
         let mut editor = TableEditor::new(&engine, shape, center, view).unwrap();
-        let actual =
-            transform::rotate_point(Point::new(center.x + 60., center.y), center, shape.angle);
+        let actual = transform::rotate_point(
+            Point::new(shape.bounds.x1 - 1., center.y),
+            center,
+            shape.angle,
+        );
         let pos = view.project(actual);
         assert!(!editor.rect.contains(pos));
         let ctx = egui::Context::default();
