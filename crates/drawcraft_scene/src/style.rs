@@ -39,6 +39,12 @@ pub enum TextFamily {
     Monospace,
     // Append the bundled script face without changing existing document defaults.
     RougeScript,
+    // New bundled display faces are appended; existing serialized names stay unchanged.
+    Agbalumo,
+    Chewy,
+    // Append handwriting faces without altering existing saved family names.
+    Montez,
+    PlaywriteEs,
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TextAlign {

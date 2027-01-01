@@ -1443,15 +1443,42 @@ fn configure_fonts(ctx: &egui::Context) {
             "DrawCraft Rouge Script",
             egui::FontFamily::Proportional,
         ),
+        (
+            drawcraft_scene::style::TextFamily::Agbalumo,
+            "DrawCraft Agbalumo",
+            egui::FontFamily::Proportional,
+        ),
+        (
+            drawcraft_scene::style::TextFamily::Chewy,
+            "DrawCraft Chewy",
+            egui::FontFamily::Proportional,
+        ),
+        (
+            drawcraft_scene::style::TextFamily::Montez,
+            "DrawCraft Montez",
+            egui::FontFamily::Proportional,
+        ),
+        (
+            drawcraft_scene::style::TextFamily::PlaywriteEs,
+            "DrawCraft Playwrite ES",
+            egui::FontFamily::Proportional,
+        ),
     ] {
         let mut family = fonts
             .families
             .get(&fallback_kind)
             .cloned()
             .unwrap_or_default();
-        // Rouge Script lacks Greek/Cyrillic glyphs. Match Parley's Inter
-        // fallback before the default egui faces so live text doesn't jump.
-        if kind == drawcraft_scene::style::TextFamily::RougeScript {
+        // Match the committed display fonts' Inter fallback for unsupported
+        // glyphs before default egui faces so live text does not jump.
+        if matches!(
+            kind,
+            drawcraft_scene::style::TextFamily::RougeScript
+                | drawcraft_scene::style::TextFamily::Agbalumo
+                | drawcraft_scene::style::TextFamily::Chewy
+                | drawcraft_scene::style::TextFamily::Montez
+                | drawcraft_scene::style::TextFamily::PlaywriteEs
+        ) {
             family.insert(0, "Inter Regular".into());
         }
         if let Some(face) = drawcraft_render::resolve_text_face(kind) {

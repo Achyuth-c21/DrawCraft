@@ -91,3 +91,5 @@ To use the bundled Rouge Script face on a text object (ID 1):
 ```sh
 drawcraft-cli edit drawing.drawcraft style 1 --font-family rouge-script --font-size 64
 ```
+
+The bundled display faces also support `--font-family agbalumo`, `--font-family chewy`, `--font-family montez`, and `--font-family playwrite-es`.

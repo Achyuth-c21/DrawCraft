@@ -167,7 +167,24 @@ impl TextEditor {
                 egui::FontFamily::Name("DrawCraft Rouge Script".into()),
                 egui::FontFamily::Proportional,
             ),
-            _ => (
+            // Use the same bundled display face as the saved, editable drawing.
+            drawcraft_scene::style::TextFamily::Agbalumo => (
+                egui::FontFamily::Name("DrawCraft Agbalumo".into()),
+                egui::FontFamily::Proportional,
+            ),
+            drawcraft_scene::style::TextFamily::Chewy => (
+                egui::FontFamily::Name("DrawCraft Chewy".into()),
+                egui::FontFamily::Proportional,
+            ),
+            drawcraft_scene::style::TextFamily::Montez => (
+                egui::FontFamily::Name("DrawCraft Montez".into()),
+                egui::FontFamily::Proportional,
+            ),
+            drawcraft_scene::style::TextFamily::PlaywriteEs => (
+                egui::FontFamily::Name("DrawCraft Playwrite ES".into()),
+                egui::FontFamily::Proportional,
+            ),
+            drawcraft_scene::style::TextFamily::Inter => (
                 egui::FontFamily::Proportional,
                 egui::FontFamily::Proportional,
             ),
@@ -380,6 +397,10 @@ pub(super) fn ensure_native_fallbacks(
             egui::FontFamily::Name("DrawCraft Serif".into()),
             egui::FontFamily::Name("DrawCraft Monospace".into()),
             egui::FontFamily::Name("DrawCraft Rouge Script".into()),
+            egui::FontFamily::Name("DrawCraft Agbalumo".into()),
+            egui::FontFamily::Name("DrawCraft Chewy".into()),
+            egui::FontFamily::Name("DrawCraft Montez".into()),
+            egui::FontFamily::Name("DrawCraft Playwrite ES".into()),
         ]
         .into_iter()
         .filter(|family| fonts.definitions().families.contains_key(family))
@@ -675,60 +696,60 @@ mod tests {
         );
     }
 
-    /// A Rouge Script edit must not silently use the proportional Inter family.
+    /// A bundled display-font edit must not silently use proportional Inter.
     #[test]
-    fn rouge_script_editor_uses_named_script_family() {
-        let ctx = egui::Context::default();
-        crate::configure_fonts(&ctx);
-        let screen = UiRect::from_min_size(Pos2::ZERO, Vec2::new(800., 600.));
-        let mut editor = TextEditor::new(Point::new(100., 100.));
-        editor.content = "love you".into();
-        editor.format.text.family = drawcraft_scene::style::TextFamily::RougeScript;
-        let mut out = ctx.run_ui(
-            egui::RawInput {
-                screen_rect: Some(screen),
-                ..Default::default()
-            },
-            |ui| {
-                // Verify the primary desktop face uses the exact shared font
-                // bytes and collection index, not merely a renamed sans family.
-                let expected = drawcraft_render::resolve_text_face(
-                    drawcraft_scene::style::TextFamily::RougeScript,
-                )
-                .expect("bundled Rouge Script face");
-                ui.fonts(|fonts| {
-                    let data = fonts
-                        .definitions()
-                        .font_data
-                        .get("DrawCraft Rouge Script")
-                        .unwrap();
-                    assert_eq!(data.index, expected.index);
-                    assert_eq!(data.bytes(), expected.data.as_ref());
-                    // Greek/Cyrillic fallback must match the saved renderer.
-                    let family = fonts
-                        .definitions()
-                        .families
-                        .get(&egui::FontFamily::Name("DrawCraft Rouge Script".into()))
-                        .unwrap();
-                    assert_eq!(&family[..2], &["DrawCraft Rouge Script", "Inter Regular"]);
-                });
-                editor.paint(ui, screen, Color32::BLACK);
-            },
-        );
-        let family = out.shapes.iter().find_map(|s| match &s.shape {
-            egui::Shape::Text(t) if t.galley.job.text == "love you" => t
-                .galley
-                .job
-                .sections
-                .first()
-                .map(|r| r.format.font_id.family.clone()),
-            _ => None,
-        });
-        out.textures_delta.clear();
-        assert_eq!(
-            family,
-            Some(egui::FontFamily::Name("DrawCraft Rouge Script".into()))
-        );
+    fn bundled_display_font_editor_uses_named_family() {
+        use drawcraft_scene::style::TextFamily;
+        for (family, name) in [
+            (TextFamily::RougeScript, "DrawCraft Rouge Script"),
+            (TextFamily::Agbalumo, "DrawCraft Agbalumo"),
+            (TextFamily::Chewy, "DrawCraft Chewy"),
+            (TextFamily::Montez, "DrawCraft Montez"),
+            (TextFamily::PlaywriteEs, "DrawCraft Playwrite ES"),
+        ] {
+            let ctx = egui::Context::default();
+            crate::configure_fonts(&ctx);
+            let screen = UiRect::from_min_size(Pos2::ZERO, Vec2::new(800., 600.));
+            let mut editor = TextEditor::new(Point::new(100., 100.));
+            editor.content = "love you".into();
+            editor.format.text.family = family;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    // Verify the primary desktop face uses the exact shared font
+                    // bytes and collection index, not merely a renamed sans family.
+                    let expected =
+                        drawcraft_render::resolve_text_face(family).expect("bundled display face");
+                    ui.fonts(|fonts| {
+                        let data = fonts.definitions().font_data.get(name).unwrap();
+                        assert_eq!(data.index, expected.index);
+                        assert_eq!(data.bytes(), expected.data.as_ref());
+                        // Greek/Cyrillic fallback must match the saved renderer.
+                        let family = fonts
+                            .definitions()
+                            .families
+                            .get(&egui::FontFamily::Name(name.into()))
+                            .unwrap();
+                        assert_eq!(&family[..2], &[name, "Inter Regular"]);
+                    });
+                    editor.paint(ui, screen, Color32::BLACK);
+                },
+            );
+            let family = out.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.job.text == "love you" => t
+                    .galley
+                    .job
+                    .sections
+                    .first()
+                    .map(|r| r.format.font_id.family.clone()),
+                _ => None,
+            });
+            out.textures_delta.clear();
+            assert_eq!(family, Some(egui::FontFamily::Name(name.into())));
+        }
     }
 
     /// Typing the first character must not move the lower selection border upward.

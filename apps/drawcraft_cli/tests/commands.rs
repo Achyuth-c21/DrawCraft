@@ -48,6 +48,36 @@ impl Drop for Workspace {
     }
 }
 
+/// New bundled face names must persist through real CLI edits and native decoding.
+#[test]
+fn bundled_display_fonts_survive_native_round_trip() {
+    use drawcraft_scene::style::TextFamily;
+    let w = Workspace::new();
+    w.ok(&["new", "fonts"]);
+    for (id, name, family) in [
+        ("1", "agbalumo", TextFamily::Agbalumo),
+        ("2", "chewy", TextFamily::Chewy),
+        ("3", "montez", TextFamily::Montez),
+        ("4", "playwrite-es", TextFamily::PlaywriteEs),
+    ] {
+        w.ok(&["edit", "fonts.drawcraft", "text", "10", "20", name]);
+        w.ok(&[
+            "edit",
+            "fonts.drawcraft",
+            "style",
+            id,
+            "--font-family",
+            name,
+            "--font-size",
+            "48",
+        ]);
+        let scene = drawcraft_storage::load(&w.file("fonts.drawcraft")).unwrap();
+        let style = scene.style(id.parse().unwrap());
+        assert_eq!(style.text.family, family);
+        assert_eq!(style.text.size, 48.);
+    }
+}
+
 #[test]
 fn real_drawing_commands_and_exports() {
     let w = Workspace::new();

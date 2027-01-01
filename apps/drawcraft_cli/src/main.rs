@@ -99,6 +99,10 @@ enum FontChoice {
     Serif,
     Monospace,
     RougeScript,
+    Agbalumo,
+    Chewy,
+    Montez,
+    PlaywriteEs,
 }
 
 // Reuse one grammar for individual and batch commands; all edits are explicit.
@@ -458,6 +462,10 @@ fn apply(engine: &mut Engine, op: Edit) -> Result<Option<u64>, String> {
                     FontChoice::Serif => TextFamily::Serif,
                     FontChoice::Monospace => TextFamily::Monospace,
                     FontChoice::RougeScript => TextFamily::RougeScript,
+                    FontChoice::Agbalumo => TextFamily::Agbalumo,
+                    FontChoice::Chewy => TextFamily::Chewy,
+                    FontChoice::Montez => TextFamily::Montez,
+                    FontChoice::PlaywriteEs => TextFamily::PlaywriteEs,
                 };
             }
             // Validate the complete style before touching the scene; unchanged styles need no engine edit.

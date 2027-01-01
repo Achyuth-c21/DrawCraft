@@ -51,6 +51,13 @@ install -Dm644 LICENSE "$stage/usr/share/doc/drawcraft/LICENSE"
 install -Dm644 assets/fonts/inter/OFL.txt "$stage/usr/share/doc/drawcraft/OFL-Inter.txt"
 # Redistribute the unmodified script face with its required license notice.
 install -Dm644 assets/fonts/rouge-script/OFL.txt "$stage/usr/share/doc/drawcraft/OFL-Rouge-Script.txt"
+# Preserve each bundled display font's own redistribution license and copyright.
+install -Dm644 assets/fonts/agbalumo/OFL.txt "$stage/usr/share/doc/drawcraft/OFL-Agbalumo.txt"
+install -Dm644 assets/fonts/chewy/LICENSE.txt "$stage/usr/share/doc/drawcraft/LICENSE-Chewy.txt"
+install -Dm644 assets/fonts/chewy/README.md "$stage/usr/share/doc/drawcraft/NOTICE-Chewy.txt"
+install -Dm644 assets/fonts/montez/LICENSE.txt "$stage/usr/share/doc/drawcraft/LICENSE-Montez.txt"
+install -Dm644 assets/fonts/montez/README.md "$stage/usr/share/doc/drawcraft/NOTICE-Montez.txt"
+install -Dm644 assets/fonts/playwrite-es/OFL.txt "$stage/usr/share/doc/drawcraft/OFL-Playwrite-ES.txt"
 install -Dm644 packaging/README.md "$stage/usr/share/doc/drawcraft/packaging.md"
 # Install the command reference alongside the CLI so terminal agents can learn it offline.
 install -Dm644 apps/drawcraft_cli/README.md "$stage/usr/share/doc/drawcraft/CLI.md"

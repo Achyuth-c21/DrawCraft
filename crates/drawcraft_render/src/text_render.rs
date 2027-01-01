@@ -51,6 +51,19 @@ impl TextLayout {
             )),
             None,
         );
+        // Register the original bundled display faces for offline shaping/export.
+        for bytes in [
+            include_bytes!("../../../assets/fonts/agbalumo/Agbalumo-Regular.ttf").as_slice(),
+            include_bytes!("../../../assets/fonts/chewy/Chewy-Regular.ttf").as_slice(),
+            include_bytes!("../../../assets/fonts/montez/Montez-Regular.ttf").as_slice(),
+            // The original variable font's default weight is Regular (400),
+            // matching the desktop editor and saved layout's normal weight.
+            include_bytes!("../../../assets/fonts/playwrite-es/PlaywriteES[wght].ttf").as_slice(),
+        ] {
+            fonts
+                .collection
+                .register_fonts(parley::fontique::Blob::new(Arc::new(bytes)), None);
+        }
         Self {
             fonts,
             context: LayoutContext::new(),
@@ -98,6 +111,11 @@ impl TextLayout {
                 TextFamily::Serif => "serif",
                 TextFamily::Monospace => "monospace",
                 TextFamily::RougeScript => "Rouge Script, Inter, sans-serif",
+                // Unsupported characters use the same bundled Inter fallback as the native editor.
+                TextFamily::Agbalumo => "Agbalumo, Inter, sans-serif",
+                TextFamily::Chewy => "Chewy, Inter, sans-serif",
+                TextFamily::Montez => "Montez, Inter, sans-serif",
+                TextFamily::PlaywriteEs => "Playwrite ES, Inter, sans-serif",
             }),
         )));
         builder.push_default(StyleProperty::FontSize(format.size));
@@ -778,13 +796,34 @@ mod tests {
         eprintln!("50 widths: fresh shaping {fresh:?}; cached reflow {reused:?}");
     }
 
-    /// The offline script family must select the bundled font and render real glyphs.
+    /// Bundled display families must select the exact offline face and render real glyphs.
     #[test]
-    fn rouge_script_resolves_bundled_face_and_exports() {
+    fn bundled_display_fonts_resolve_and_export() {
         use drawcraft_scene::{Point, Rect, Scene};
-        let expected = include_bytes!("../../../assets/fonts/rouge-script/RougeScript-Regular.ttf");
-        let face = resolve_text_face(TextFamily::RougeScript).unwrap();
-        assert_eq!(face.data.as_ref(), expected);
+        let fonts = [
+            (
+                TextFamily::RougeScript,
+                include_bytes!("../../../assets/fonts/rouge-script/RougeScript-Regular.ttf")
+                    .as_slice(),
+            ),
+            (
+                TextFamily::Agbalumo,
+                include_bytes!("../../../assets/fonts/agbalumo/Agbalumo-Regular.ttf").as_slice(),
+            ),
+            (
+                TextFamily::Chewy,
+                include_bytes!("../../../assets/fonts/chewy/Chewy-Regular.ttf").as_slice(),
+            ),
+            (
+                TextFamily::Montez,
+                include_bytes!("../../../assets/fonts/montez/Montez-Regular.ttf").as_slice(),
+            ),
+            (
+                TextFamily::PlaywriteEs,
+                include_bytes!("../../../assets/fonts/playwrite-es/PlaywriteES[wght].ttf")
+                    .as_slice(),
+            ),
+        ];
         let text = "love you";
         let draw = |family| {
             let format = TextFormat {
@@ -813,10 +852,18 @@ mod tests {
             assert!(pix.data().as_chunks::<4>().0.iter().any(|px| px[3] > 0));
             (pix, svg)
         };
-        let (script, script_svg) = draw(TextFamily::RougeScript);
         let (inter, inter_svg) = draw(TextFamily::Inter);
-        assert_ne!(script.data(), inter.data());
-        assert_ne!(script_svg, inter_svg);
+        let mut rendered = Vec::new();
+        for (family, expected) in fonts {
+            let face = resolve_text_face(family).unwrap();
+            assert_eq!(face.data.as_ref(), expected, "{family:?}");
+            let (pixels, svg) = draw(family);
+            assert_ne!(pixels.data(), inter.data(), "{family:?}");
+            assert_ne!(svg, inter_svg, "{family:?}");
+            // Two selectable names must not silently resolve to identical outlines.
+            assert!(!rendered.contains(&svg), "{family:?}");
+            rendered.push(svg);
+        }
     }
 
     /// A literal tab must advance as whitespace like the existing four-space

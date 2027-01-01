@@ -501,6 +501,10 @@ impl PropertiesPanel {
                         TextFamily::Serif => "Serif",
                         TextFamily::Monospace => "Monospace",
                         TextFamily::RougeScript => "Rouge Script",
+                        TextFamily::Agbalumo => "Agbalumo",
+                        TextFamily::Chewy => "Chewy",
+                        TextFamily::Montez => "Montez",
+                        TextFamily::PlaywriteEs => "Playwrite ES",
                     })
                     .show_ui(ui, |ui| {
                         for (family, name) in [
@@ -508,6 +512,10 @@ impl PropertiesPanel {
                             (TextFamily::Serif, "Serif"),
                             (TextFamily::Monospace, "Monospace"),
                             (TextFamily::RougeScript, "Rouge Script"),
+                            (TextFamily::Agbalumo, "Agbalumo"),
+                            (TextFamily::Chewy, "Chewy"),
+                            (TextFamily::Montez, "Montez"),
+                            (TextFamily::PlaywriteEs, "Playwrite ES"),
                         ] {
                             ui.selectable_value(&mut style.text.family, family, name);
                         }
