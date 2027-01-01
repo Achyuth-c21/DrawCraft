@@ -63,10 +63,19 @@ impl ShapeCanvas {
     pub(super) fn empty_at(&self, screen: Rect, pos: Pos2) -> bool {
         let point = self.view(screen).unproject(pos);
         self.engine.shape_at(point).is_none()
+            && self.engine.resize_target_at(point).is_none()
+            && !self.engine.endpoint_handle_at(point)
+            && !self.engine.rotation_handle_at(point)
+            && self.engine.table_divider_at(point).is_none()
             && self
                 .engine
                 .multi_selection_box()
                 .is_none_or(|r| !r.contains(point))
+    }
+
+    /// Dismiss contextual selection chrome without starting a canvas gesture.
+    pub(super) fn clear_selection(&mut self) {
+        self.engine.clear_selection();
     }
 
     /// A saved Library fragment comes from the committed selected objects, not UI pixels.

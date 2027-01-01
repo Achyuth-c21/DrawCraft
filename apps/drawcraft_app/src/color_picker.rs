@@ -40,6 +40,36 @@ impl ColorPicker {
         self.anchor = anchor;
     }
 
+    /// Use the exact painted geometry for pre-frame canvas hit exclusion.
+    pub(super) fn bounds(&self, properties: Rect, screen: Rect) -> Rect {
+        picker_bounds(properties, self.anchor, screen)
+    }
+
+    /// Complete a valid pending HEX edit on Enter or focus loss; cancel
+    /// leaves the previous RGB untouched. Canvas dismissal shares this path.
+    pub(super) fn finish_hex(&mut self, cancel: bool) -> bool {
+        let mut committed = false;
+        if self.hex_dirty
+            && !cancel
+            && let Some(rgb) = parse_hex(&self.hex)
+        {
+            self.hsv = rgb_to_hsv(rgb);
+            committed = true;
+        }
+        self.hex = format_hex(self.rgba());
+        self.hex_dirty = false;
+        committed
+    }
+
+    /// Apply a completed color to its original target, including explicit white.
+    pub(super) fn apply_choice(&self, style: &mut ObjectStyle) {
+        if self.fill {
+            style.fill = Some(self.rgba());
+        } else {
+            style.stroke = Some(self.rgba());
+        }
+    }
+
     /// Paint the approved compact panel and commit only completed input gestures.
     /// Return false when the close button, Escape or an outside click dismisses it.
     pub(super) fn paint(
@@ -49,7 +79,7 @@ impl ColorPicker {
         colors: Palette,
         style: &mut ObjectStyle,
     ) -> bool {
-        let bounds = picker_bounds(properties, self.anchor, ui.ctx().content_rect());
+        let bounds = self.bounds(properties, ui.ctx().content_rect());
         // At normal native minimum height the fixed design fits. If a
         // compositor forces less space, do not expose clipped controls.
         if !bounds.is_positive() {
@@ -153,15 +183,7 @@ impl ColorPicker {
                 // creates one property edit; Escape or an invalid value preserves RGB.
                 self.hex_dirty |= edit.changed();
                 if edit.lost_focus() || (enter && edit.has_focus()) {
-                    if self.hex_dirty
-                        && !escape
-                        && let Some(rgb) = parse_hex(&self.hex)
-                    {
-                        self.hsv = rgb_to_hsv(rgb);
-                        commit = true;
-                    }
-                    self.hex = format_hex(self.rgba());
-                    self.hex_dirty = false;
+                    commit |= self.finish_hex(escape);
                 }
 
                 // Track pointer and keyboard movement through the same normalized control geometry.
@@ -270,11 +292,7 @@ impl ColorPicker {
             // A white preview is not an applied white fill: None and Some(white)
             // differ. Apply the completed choice; the shared style equality check
             // in properties/history already rejects actual no-op edits.
-            if self.fill {
-                style.fill = Some(self.rgba());
-            } else {
-                style.stroke = Some(self.rgba());
-            }
+            self.apply_choice(style);
         }
         keep
     }

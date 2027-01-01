@@ -134,6 +134,29 @@ impl PropertiesPanel {
         self.picker = None;
     }
 
+    /// Input routing uses the same foreground surface as the painted picker.
+    pub(super) fn picker_contains(&self, properties: Rect, screen: Rect, point: Pos2) -> bool {
+        self.picker
+            .as_ref()
+            .is_some_and(|picker| picker.bounds(properties, screen).contains(point))
+    }
+
+    /// A blank-canvas click completes a valid HEX draft before closing both
+    /// panels. Invalid or canceled input leaves the saved style unchanged.
+    pub(super) fn finish_picker(
+        &mut self,
+        mut style: ObjectStyle,
+        cancel: bool,
+    ) -> Option<ObjectStyle> {
+        let mut picker = self.picker.take()?;
+        if picker.finish_hex(cancel) {
+            picker.apply_choice(&mut style);
+            Some(style)
+        } else {
+            None
+        }
+    }
+
     /// Draw matching chrome, color swatches, widths, line styles and opacity.
     pub(super) fn paint(
         &mut self,
@@ -842,6 +865,129 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The documented single blank-canvas press dismisses both contextual
+    /// panels without starting a drawing or changing the selected object's style.
+    #[test]
+    fn blank_canvas_press_dismisses_picker_and_selection() {
+        use super::super::{DrawCraft, Icon};
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1200., 800.));
+        let mut app = DrawCraft::default();
+        let mut scene = drawcraft_scene::Scene::default();
+        let object = scene
+            .add_shape(
+                ShapeKind::Rectangle,
+                drawcraft_scene::Rect::new(100., 150., 200., 250.),
+            )
+            .unwrap();
+        app.shape_canvas.open_document(scene.clone()).unwrap();
+        app.active = Icon::Select;
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut run = |app: &mut DrawCraft, events: Vec<egui::Event>| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    focused: true,
+                    events,
+                    ..Default::default()
+                },
+                |ui| eframe::App::ui(app, ui, &mut frame),
+            );
+            out.textures_delta.clear();
+        };
+        let click = |pos: Pos2, pressed: bool| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+        let pos = Pos2::new(150., 200.);
+        run(&mut app, click(pos, true));
+        run(&mut app, click(pos, false));
+        assert_eq!(
+            app.shape_canvas.selected_properties(screen).unwrap().id,
+            object.id
+        );
+        app.properties.picker = Some(ColorPicker::new(
+            false,
+            Rect::from_min_size(Pos2::new(300., 80.), Vec2::splat(26.)),
+            [0, 0, 0, 255],
+        ));
+        run(&mut app, click(Pos2::new(1150., 740.), true));
+        assert!(!app.properties.picker_open());
+        assert!(
+            app.shape_canvas.selected_properties(screen).is_none(),
+            "blank click must deselect immediately"
+        );
+        assert_eq!(app.shape_canvas.document_scene(), &scene);
+
+        // The same blank click completes a valid HEX draft exactly once,
+        // without leaving selection chrome or starting a canvas gesture.
+        run(&mut app, click(Pos2::new(1150., 740.), false));
+        run(&mut app, click(pos, true));
+        run(&mut app, click(pos, false));
+        app.properties.picker = Some(ColorPicker::new(
+            false,
+            Rect::from_min_size(Pos2::new(300., 80.), Vec2::splat(26.)),
+            [0, 0, 0, 255],
+        ));
+        run(&mut app, vec![]);
+        run(&mut app, vec![]);
+        let selected = app.shape_canvas.selected_properties(screen).unwrap();
+        let rect = bounds(super::super::toolbar_layout(screen)[0], screen, selected);
+        let hex_pos = app
+            .properties
+            .picker
+            .as_ref()
+            .unwrap()
+            .bounds(rect, screen)
+            .min
+            + Vec2::new(160., 72.);
+        run(&mut app, click(hex_pos, true));
+        run(&mut app, click(hex_pos, false));
+        let command = egui::Modifiers {
+            ctrl: true,
+            command: true,
+            ..Default::default()
+        };
+        run(
+            &mut app,
+            vec![
+                egui::Event::Key {
+                    key: egui::Key::A,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: command,
+                },
+                egui::Event::Text("#00FF00".into()),
+            ],
+        );
+        assert_eq!(
+            app.shape_canvas.document_scene(),
+            &scene,
+            "typing remains a draft"
+        );
+        run(&mut app, click(Pos2::new(1150., 740.), true));
+        assert!(!app.properties.picker_open());
+        assert!(app.shape_canvas.selected_properties(screen).is_none());
+        assert_eq!(
+            app.shape_canvas.document_scene().style(object.id).stroke,
+            Some([0, 255, 0, 255])
+        );
+        app.shape_canvas.history_action(false);
+        assert_eq!(
+            app.shape_canvas.document_scene(),
+            &scene,
+            "one undo restores the original style"
+        );
     }
 
     /// The custom picker is not an egui Popup; verify its own keyboard gate too.

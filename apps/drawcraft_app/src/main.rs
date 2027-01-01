@@ -654,6 +654,34 @@ impl eframe::App for DrawCraft {
             || self.confirm_file_action.is_some();
         // The custom picker owns canvas input while its floating surface is open.
         let property_popup = egui::Popup::is_any_open(ui.ctx()) || self.properties.picker_open();
+        // Read context geometry before entering the input lock. The picker
+        // uses the same content rectangle when painting its foreground area.
+        let picker_screen = ui.ctx().content_rect();
+        // An outside press on actual blank canvas dismisses both contextual
+        // panels in this frame. Preserve the existing popup gate for the rest
+        // of the press, so it cannot also select, draw or start a marquee.
+        if !blocked
+            && !egui::Popup::is_any_open(ui.ctx())
+            && self.properties.picker_open()
+            && let (Some(selected), Some(rect)) = (props, props_rect)
+            && ui.input(|i| {
+                i.pointer.primary_pressed()
+                    && i.pointer.interact_pos().is_some_and(|pos| {
+                        screen.contains(pos)
+                            && !occupied.iter().any(|r| r.contains(pos))
+                            && !self.properties.picker_contains(rect, picker_screen, pos)
+                            && self.shape_canvas.empty_at(screen, pos)
+                    })
+            })
+        {
+            let cancel = ui.input(|i| i.key_pressed(egui::Key::Escape));
+            if let Some(style) = self.properties.finish_picker(selected.style, cancel) {
+                self.shape_canvas
+                    .apply_property(selected.id, properties::PropertyAction::Style(style));
+            }
+            self.shape_canvas.clear_selection();
+            ui.ctx().request_repaint();
+        }
         // Native Wayland bypasses egui's modal event handling, so apply the same
         // gate as navigation before forwarding any gesture into the canvas.
         #[cfg(target_os = "linux")]
