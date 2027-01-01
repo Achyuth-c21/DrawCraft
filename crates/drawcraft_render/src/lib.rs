@@ -14,7 +14,8 @@ mod text_render;
 mod table_render;
 pub use text_render::{
     TEXT_SIZE, contains_rendered_equations, math_preview, measure_reflow_text, measure_source_text,
-    measure_styled_text, measure_text, resolve_text_face, text_reflow_lines, text_size,
+    measure_styled_text, measure_text, resolve_native_fallback_faces, resolve_text_face,
+    text_reflow_lines, text_size,
 };
 // Draw line/arrow paths and their two endpoint handles in a focused module.
 mod segment_render;

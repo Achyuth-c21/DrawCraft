@@ -201,6 +201,38 @@ pub fn resolve_text_face(family: TextFamily) -> Option<parley::FontData> {
     })
 }
 
+/// Resolve real font faces for characters missing from the native editor's
+/// current family. Share the existing system font bytes without adding fonts
+/// for unsupported characters or reparsing on every cursor/paint frame.
+pub fn resolve_native_fallback_faces(text: &str, format: TextFormat) -> Vec<parley::FontData> {
+    LAYOUT.with(|ctx| {
+        let mut layout = ctx.borrow_mut().shape_format(text, false, format);
+        layout.break_all_lines(None);
+        let mut faces = Vec::<parley::FontData>::new();
+        for line in layout.lines() {
+            for item in line.items() {
+                let PositionedLayoutItem::GlyphRun(run) = item else {
+                    continue;
+                };
+                let face = run.run().font();
+                if faces.iter().any(|existing| {
+                    existing.data.id() == face.data.id() && existing.index == face.index
+                }) {
+                    continue;
+                }
+                // A missing-glyph fallback run is not proof that this font
+                // contains the requested characters. Check its actual cmap.
+                if let Ok(font) = FontRef::from_index(face.data.as_ref(), face.index)
+                    && text.chars().any(|c| font.charmap().map(c).is_some())
+                {
+                    faces.push(face.clone());
+                }
+            }
+        }
+        faces
+    })
+}
+
 /// Measure the natural text extent in the same layout used for drawing and selection.
 pub fn text_size(text: &str) -> (f64, f64) {
     measure_text(text, None)

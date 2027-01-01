@@ -17,6 +17,8 @@ pub(super) struct TableEditor {
     rect: Rect,
     // A reopened or ID-reused cell must start with its own local undo state.
     first_paint: bool,
+    // Native font fallback discovery is needed only on open or text change.
+    fallback_pending: bool,
 }
 
 impl TableEditor {
@@ -33,6 +35,7 @@ impl TableEditor {
             text,
             rect,
             first_paint: true,
+            fallback_pending: true,
         })
     }
 
@@ -121,6 +124,15 @@ impl TableEditor {
             ui.memory_mut(|memory| memory.request_focus(id));
         }
         let rect = self.rect;
+        if self.fallback_pending {
+            super::text_editor::ensure_native_fallbacks(
+                ui,
+                &egui::FontId::proportional(view.length(drawcraft_render::TEXT_SIZE)),
+                &self.text,
+                Default::default(),
+            );
+            self.fallback_pending = false;
+        }
         let wraps = engine
             .scene()
             .table(self.id)
@@ -154,6 +166,10 @@ impl TableEditor {
                 .lock_focus(true)
                 .layouter(&mut layouter),
         );
+        if response.changed() {
+            self.fallback_pending = true;
+            ui.ctx().request_repaint();
+        }
         // Reflow only on actual edits, not idle frames or cursor movement.
         if response.changed()
             && engine.edit_table_cell(
@@ -305,6 +321,54 @@ mod tests {
 mod stability_rotated_cell_hit_tests {
     use super::super::canvas_view::Camera;
     use super::*;
+
+    /// Cell source input shares the same on-demand system fallback as standalone text.
+    #[test]
+    fn table_editor_recovers_available_telugu_glyph() {
+        if drawcraft_render::resolve_native_fallback_faces("త", Default::default()).is_empty() {
+            eprintln!("Telugu fallback unavailable on this test host");
+            return;
+        }
+        let ctx = egui::Context::default();
+        crate::configure_fonts(&ctx);
+        let mut scene = drawcraft_scene::Scene::default();
+        let shape = scene
+            .add_table(
+                Table::new(1, 1).unwrap(),
+                drawcraft_scene::Rect::new(100., 100., 330., 150.),
+            )
+            .unwrap();
+        scene.set_cell(shape.id, 0, 0, "తెలుగు".into());
+        let mut engine = Engine::default();
+        engine.open_scene(scene.clone()).unwrap();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(800., 600.));
+        let view = Camera::default().view(screen);
+        let mut editor = TableEditor::new(&engine, shape, shape.bounds.center(), view).unwrap();
+        for _ in 0..3 {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| editor.paint(&mut engine, ui, Color32::BLACK, view),
+            );
+            out.textures_delta.clear();
+        }
+        let mut available = false;
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                available =
+                    ui.fonts_mut(|fonts| fonts.has_glyph(&egui::FontId::proportional(20.), 'త'))
+            },
+        );
+        out.textures_delta.clear();
+        assert!(available);
+        assert_eq!(engine.scene(), &scene);
+    }
 
     /// At a quarter-turn the visible cell is narrow and tall. The upright
     /// native input must not retain the old horizontal hit rectangle.

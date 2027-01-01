@@ -20,6 +20,8 @@ pub(super) struct TextEditor {
     rect: Option<UiRect>,
     // Keep the geometry used to draw the visible handles for matching pointer hit tests.
     selection_bounds: Option<Rect>,
+    // Check the native fallback chain only on open or genuine source changes.
+    fallback_pending: bool,
     // Suggestions live only while this source editor is active.
     autocomplete: Autocomplete,
 }
@@ -36,6 +38,7 @@ impl TextEditor {
             format: drawcraft_scene::ObjectStyle::default(),
             rect: None,
             selection_bounds: None,
+            fallback_pending: true,
             autocomplete: Autocomplete::default(),
         }
     }
@@ -51,6 +54,7 @@ impl TextEditor {
             format: drawcraft_scene::ObjectStyle::default(),
             rect: None,
             selection_bounds: None,
+            fallback_pending: true,
             autocomplete: Autocomplete::default(),
         }
     }
@@ -169,6 +173,10 @@ impl TextEditor {
             fallback
         };
         let font = FontId::new(view.length(self.format.text.size), family);
+        if self.fallback_pending {
+            ensure_native_fallbacks(ui, &font, &self.content, self.format.text);
+            self.fallback_pending = false;
+        }
         let ink = self.format.ink(color.to_srgba_unmultiplied(), 1.);
         let ink = Color32::from_rgba_unmultiplied(ink[0], ink[1], ink[2], ink[3]);
         // Auto text has unconstrained horizontal input; manually resized boxes wrap at their width.
@@ -251,6 +259,10 @@ impl TextEditor {
             )
             .inner;
         let response = output.response.response;
+        if response.changed() {
+            self.fallback_pending = true;
+            ui.ctx().request_repaint();
+        }
         // Ordinary text shares its measured commit bounds. While editing LaTeX, the literal
         // source can be much wider than its rendered equation: follow the actual input widget
         // so the source stays inside the outline, then measure mathematical layout on commit.
@@ -339,6 +351,53 @@ impl TextEditor {
     }
 }
 
+/// Borrow only needed system fallback faces from the saved-text renderer.
+/// Native egui still owns caret/editing and complex-script shaping remains
+/// a separate limitation; this fixes unavailable glyphs without bundling fonts.
+pub(super) fn ensure_native_fallbacks(
+    ui: &egui::Ui,
+    font: &FontId,
+    text: &str,
+    format: drawcraft_scene::style::TextFormat,
+) {
+    let missing: String = ui.fonts_mut(|fonts| {
+        text.chars()
+            .filter(|c| !c.is_control() && !c.is_whitespace() && !fonts.has_glyph(font, *c))
+            .collect()
+    });
+    if missing.is_empty() {
+        return;
+    }
+    let families = ui.fonts(|fonts| {
+        [
+            egui::FontFamily::Proportional,
+            egui::FontFamily::Monospace,
+            egui::FontFamily::Name("DrawCraft Serif".into()),
+            egui::FontFamily::Name("DrawCraft Monospace".into()),
+        ]
+        .into_iter()
+        .filter(|family| fonts.definitions().families.contains_key(family))
+        .map(|family| egui::InsertFontFamily {
+            family,
+            priority: egui::FontPriority::Lowest,
+        })
+        .collect::<Vec<_>>()
+    });
+    for face in drawcraft_render::resolve_native_fallback_faces(&missing, format) {
+        let name = format!("DrawCraft fallback {}:{}", face.data.id(), face.index);
+        // Context::add_font deduplicates the stable face ID and applies it on
+        // a safe pass; existing named fonts and their priorities are retained.
+        if !ui.fonts(|fonts| fonts.definitions().font_data.contains_key(&name)) {
+            ui.ctx().add_font(egui::FontInsert {
+                name,
+                data: egui::FontData::from_blob(std::sync::Arc::new(face.data), face.index),
+                families: families.clone(),
+            });
+            ui.ctx().request_repaint();
+        }
+    }
+}
+
 /// The desktop decides when to commit, while the engine owns saved content and selection.
 pub(super) enum EditAction {
     Continue,
@@ -423,6 +482,82 @@ mod tests {
             out.textures_delta.clear();
             assert_eq!(editor.selection_bounds, Some(expected), "{text:?}");
         }
+    }
+
+    /// The native canvas editor can borrow installed fallback glyphs from
+    /// the same font resolver that already paints saved Telugu text.
+    #[test]
+    fn native_editor_recovers_available_telugu_glyph() {
+        // This regression exercises available system faces, not a requirement
+        // that every Linux installation ship a specific optional script font.
+        if drawcraft_render::resolve_native_fallback_faces("త", Default::default()).is_empty() {
+            eprintln!("Telugu fallback unavailable on this test host");
+            return;
+        }
+        let ctx = egui::Context::default();
+        crate::configure_fonts(&ctx);
+        let screen = UiRect::from_min_size(Pos2::ZERO, Vec2::new(800., 600.));
+        let mut editor = TextEditor::new(Point::new(100., 100.));
+        editor.content = "తెలుగు".into();
+        for _ in 0..3 {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| editor.paint(ui, screen, Color32::BLACK),
+            );
+            out.textures_delta.clear();
+        }
+        let mut has = false;
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                has = ui.fonts_mut(|fonts| fonts.has_glyph(&FontId::proportional(20.), 'త'));
+            },
+        );
+        out.textures_delta.clear();
+        assert!(
+            has,
+            "installed Telugu glyph should be available to source editor"
+        );
+        // Newly typed/pasted content must discover missing faces too, rather
+        // than requiring them to be present when opening an existing box.
+        let fresh = egui::Context::default();
+        crate::configure_fonts(&fresh);
+        let mut new_editor = TextEditor::new(Point::new(100., 100.));
+        for events in [
+            vec![],
+            vec![],
+            vec![egui::Event::Text("తెలుగు".into())],
+            vec![],
+            vec![],
+        ] {
+            let mut out = fresh.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    focused: true,
+                    events,
+                    ..Default::default()
+                },
+                |ui| new_editor.paint(ui, screen, Color32::BLACK),
+            );
+            out.textures_delta.clear();
+        }
+        assert!(new_editor.content.contains('త'));
+        let mut available = false;
+        let mut out = fresh.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| available = ui.fonts_mut(|fonts| fonts.has_glyph(&FontId::proportional(20.), 'త')),
+        );
+        out.textures_delta.clear();
+        assert!(available);
     }
 
     /// A Serif edit must not silently use the proportional Inter family.
