@@ -9,6 +9,9 @@ use std::{
 use tiny_skia::{FilterQuality, Pixmap, PixmapPaint, PixmapRef, Transform};
 
 /// The enabled static raster formats plus SVG. Animated imports show the first frame only.
+/// TGA may need its filename suffix; DDS supports the decoder's compressed variants,
+/// not every DDS container. HDR/EXR are converted to the existing bounded RGBA8
+/// scene representation and all formats remain subject to image import limits.
 pub const SUPPORTED_EXTENSIONS: &[&str] = &[
     "png", "jpg", "jpeg", "webp", "svg", "gif", "bmp", "tif", "tiff", "ico", "pnm", "pbm", "pgm",
     "ppm", "pam", "tga", "qoi", "hdr", "ff", "dds", "exr",
@@ -264,6 +267,71 @@ mod tests {
             assert!(imported.asset.pixels()[0] > 160);
         }
         assert!(decode_image(b"not an image", Some("jpg")).is_err());
+    }
+
+    /// Exercise the less common advertised decoders with actual encoded data.
+    #[test]
+    fn decodes_additional_static_formats() {
+        for (format, extension) in [
+            (ImageFormat::Tga, "tga"),
+            (ImageFormat::Pnm, "pnm"),
+            (ImageFormat::Hdr, "hdr"),
+            (ImageFormat::Farbfeld, "ff"),
+            (ImageFormat::OpenExr, "exr"),
+        ] {
+            let image = DynamicImage::ImageRgba8(RgbaImage::from_pixel(
+                16,
+                8,
+                image::Rgba([200, 100, 20, 255]),
+            ));
+            let image = match format {
+                ImageFormat::Pnm => DynamicImage::ImageRgb8(image.to_rgb8()),
+                ImageFormat::Hdr => DynamicImage::ImageRgb32F(image.to_rgb32f()),
+                ImageFormat::OpenExr => DynamicImage::ImageRgba32F(image.to_rgba32f()),
+                ImageFormat::Farbfeld => DynamicImage::ImageRgba16(image.to_rgba16()),
+                _ => image,
+            };
+            let mut buffer = Cursor::new(Vec::new());
+            image
+                .write_to(&mut buffer, format)
+                .unwrap_or_else(|e| panic!("{extension} fixture: {e}"));
+            let decoded = decode_image(buffer.get_ref(), Some(extension))
+                .unwrap_or_else(|e| panic!("{extension}: {e}"));
+            assert_eq!((decoded.asset.width(), decoded.asset.height()), (16, 8));
+            assert!(decoded.asset.pixels()[0] > 100, "{extension} color");
+        }
+    }
+
+    /// A minimal valid DDS DXT1/BC1 block has no external source asset or encoder.
+    #[test]
+    fn decodes_supported_dds_compressed_variant() {
+        let mut bytes = b"DDS ".to_vec();
+        let mut header = [0_u32; 31];
+        header[0] = 124; // DDS_HEADER size
+        header[1] = 0x81007; // required dimensions, pixel format, linear size
+        header[2] = 4;
+        header[3] = 4;
+        header[4] = 8; // one compressed 4x4 block
+        header[18] = 32; // DDS_PIXELFORMAT size
+        header[19] = 4; // FOURCC
+        header[20] = u32::from_le_bytes(*b"DXT1");
+        header[26] = 0x1000; // texture
+        for word in header {
+            bytes.extend_from_slice(&word.to_le_bytes());
+        }
+        // First RGB565 color is red; all two-bit pixel indices select it.
+        bytes.extend_from_slice(&[0x00, 0xf8, 0, 0, 0, 0, 0, 0]);
+        let image = decode_image(&bytes, Some("dds")).unwrap();
+        assert_eq!((image.asset.width(), image.asset.height()), (4, 4));
+        assert!(
+            image
+                .asset
+                .pixels()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|p| *p == [255, 0, 0, 255])
+        );
     }
 
     /// A supported raster signature must take priority over a misleading suffix,
