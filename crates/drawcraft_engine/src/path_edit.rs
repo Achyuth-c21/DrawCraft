@@ -158,6 +158,51 @@ mod tests {
         assert_eq!(engine.selected(), Some(original.id));
     }
 
+    /// Returning a deliberate vertex to a straight line must not silently
+    /// remove its edit handle or change the document when the user reopens it.
+    #[test]
+    fn collinear_vertex_remains_editable_through_history() {
+        for kind in [ShapeKind::Line, ShapeKind::Arrow] {
+            let mut engine = Engine::default();
+            let start = Point::new(40., 100.);
+            let mid = Point::new(100., 100.);
+            let end = Point::new(160., 100.);
+            engine.begin_shape(kind, start);
+            engine.update_shape(end);
+            let shape = engine.finish_shape().unwrap();
+            assert!(engine.insert_path_vertex_at(mid));
+            engine.begin_selection(mid);
+            engine.update_selection_drag(Point::new(100., 40.));
+            engine.finish_selection_drag();
+            let bent = engine.scene().clone();
+            engine.begin_selection(Point::new(100., 40.));
+            engine.update_selection_drag(mid);
+            engine.finish_selection_drag();
+            let straight = engine.scene().clone();
+            assert_eq!(
+                straight.segment_points(straight.shapes()[0]),
+                vec![start, mid, end]
+            );
+            assert!(engine.undo());
+            assert_eq!(engine.scene(), &bent);
+            assert!(engine.redo());
+            assert_eq!(engine.scene(), &straight);
+            engine.open_scene(straight.clone()).unwrap();
+            engine.begin_selection(start.midpoint(mid));
+            engine.finish_selection_drag();
+            assert_eq!(engine.selected(), Some(shape.id));
+            engine.begin_selection(mid);
+            engine.update_selection_drag(Point::new(100., 130.));
+            engine.finish_selection_drag();
+            assert_eq!(
+                engine.scene().segment_points(engine.scene().shapes()[0]),
+                vec![start, Point::new(100., 130.), end]
+            );
+            assert!(engine.undo());
+            assert_eq!(engine.scene(), &straight);
+        }
+    }
+
     /// Drag the stroke of a bent line as one object without changing its vertex geometry.
     #[test]
     fn moving_bent_line_preserves_all_vertices() {

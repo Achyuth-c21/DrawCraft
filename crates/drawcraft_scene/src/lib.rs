@@ -239,7 +239,9 @@ impl Scene {
         Some(shape)
     }
 
-    /// Replace only the addressed cell, preserving all geometry and other content.
+    /// Replace a cell during scene construction, preserving all track geometry.
+    /// This deliberately skips font measurement; interactive and CLI editing
+    /// must use the measured Engine::edit_table_cell path to reflow tracks.
     pub fn set_cell(&mut self, id: u64, row: usize, col: usize, text: String) -> bool {
         self.tables
             .get_mut(&id)
