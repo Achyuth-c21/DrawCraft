@@ -77,6 +77,9 @@ pub(super) struct InteractionOverlay {
     key: Option<LayerKey>,
     region: Option<RasterRegion>,
     image: Option<(u64, egui::TextureHandle)>,
+    // Effective longest side: a device limit change above source resolution
+    // does not require new pixels, but a smaller display copy can recover.
+    image_limit: u32,
     content: Option<LocalContent>,
     below: Option<egui::TextureHandle>,
     above: Option<egui::TextureHandle>,
@@ -122,21 +125,34 @@ impl InteractionOverlay {
         // Retain decoded-resolution pixels when the backend supports them;
         // use a smaller display copy only when required, never on geometry changes.
         if shape.kind == ShapeKind::Image
-            && !self.image.as_ref().is_some_and(|(id, texture)| {
-                *id == shape.id && texture.resolution().iter().all(|n| *n <= limit as usize)
-            })
             && let Some(asset) = engine.scene().image(shape.id)
         {
-            self.image = image_texture_pixels(asset, limit).map(|image| {
-                (
-                    shape.id,
-                    ui.ctx().load_texture(
-                        "drawcraft.selected-image",
-                        image,
-                        egui::TextureOptions::LINEAR,
-                    ),
-                )
-            });
+            let effective_limit = limit.min(asset.width().max(asset.height()));
+            // A previously reduced image still fits a larger device, but
+            // should recover its highest supported resolution instead of staying blurry.
+            if !self
+                .image
+                .as_ref()
+                .is_some_and(|(id, _)| *id == shape.id && self.image_limit == effective_limit)
+            {
+                let previous = self.image.take();
+                self.image = image_texture_pixels(asset, limit).map(|pixels| {
+                    let texture = if let Some((_, mut texture)) =
+                        previous.filter(|(id, _)| *id == shape.id)
+                    {
+                        texture.set(pixels, egui::TextureOptions::LINEAR);
+                        texture
+                    } else {
+                        ui.ctx().load_texture(
+                            "drawcraft.selected-image",
+                            pixels,
+                            egui::TextureOptions::LINEAR,
+                        )
+                    };
+                    (shape.id, texture)
+                });
+                self.image_limit = effective_limit;
+            }
         }
         if self.key != Some(key) {
             // Split by scene order so overlap with existing shapes remains identical during dragging.
@@ -1570,6 +1586,29 @@ mod tests {
         );
         out.textures_delta.clear();
         assert!(overlay.image.as_ref().unwrap().1.resolution()[0] <= 2048);
+        let texture_id = overlay.image.as_ref().unwrap().1.id();
+        // A more capable graphics backend must recover the original pixels,
+        // not keep the reduced image indefinitely while it remains selected.
+        for (index, limit) in [4096, 1024, 4096, 4096].into_iter().enumerate() {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    max_texture_side: Some(limit),
+                    ..Default::default()
+                },
+                |ui| overlay.paint(ui, screen, Color32::BLACK, &engine, shape),
+            );
+            let uploaded = out.textures_delta.set.contains_key(&texture_id);
+            out.textures_delta.clear();
+            let image = &overlay.image.as_ref().unwrap().1;
+            assert_eq!(image.resolution()[0], 3000_usize.min(limit));
+            assert_eq!(image.id(), texture_id, "reuse the selected image handle");
+            assert_eq!(
+                uploaded,
+                index < 3,
+                "only upload when effective size changes"
+            );
+        }
         // Navigation uses the same bounded preview path, without touching source data.
         let mut navigation = NavigationOverlay::default();
         let mut out = ctx.run_ui(
