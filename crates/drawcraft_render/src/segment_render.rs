@@ -63,6 +63,71 @@ mod tests {
     use crate::render_shapes;
     use drawcraft_scene::Scene;
 
+    /// Patterned shafts retain the solid head used in the live canvas.
+    /// Draw the stroke once so the head/shaft overlap cannot darken opacity.
+    #[test]
+    fn patterned_arrow_retains_solid_head_and_uniform_alpha() {
+        let mut scene = Scene::default();
+        let arrow = scene
+            .add_segment(
+                ShapeKind::Arrow,
+                Segment {
+                    start: Point::new(20., 50.),
+                    end: Point::new(100., 50.),
+                },
+            )
+            .unwrap();
+        let solid = drawcraft_scene::ObjectStyle {
+            width: 2.,
+            opacity: 50,
+            ..Default::default()
+        };
+        assert!(scene.set_style(arrow.id, solid));
+        let reference = render_shapes(&scene, None, None, 120, 100, 1., [0, 0, 0, 255]).unwrap();
+        for line in [
+            drawcraft_scene::style::LineStyle::Dashed,
+            drawcraft_scene::style::LineStyle::Dotted,
+        ] {
+            assert!(scene.set_style(arrow.id, drawcraft_scene::ObjectStyle { line, ..solid }));
+            let raster = render_shapes(&scene, None, None, 120, 100, 1., [0, 0, 0, 255]).unwrap();
+            // Compare the head away from the centerline, where only the two
+            // wings contribute; an exported pattern must not remove its ink.
+            for y in (40..48).chain(52..60) {
+                for x in 86..106 {
+                    assert_eq!(
+                        raster.pixel(x, y),
+                        reference.pixel(x, y),
+                        "{line:?} head at {x},{y}"
+                    );
+                }
+            }
+            assert!(
+                raster.pixels().iter().all(|p| p.alpha() <= 128),
+                "overlap double-blended"
+            );
+            // The shared outline also reaches actual SVG consumers, including
+            // head opacity. Check pixels after parsing the exported vector.
+            let elements =
+                crate::vector_export::render_svg_elements(&scene, [0, 0, 0, 255]).unwrap();
+            let svg = format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="120" height="100" viewBox="0 0 120 100">{elements}</svg>"#
+            );
+            let tree = resvg::usvg::Tree::from_str(&svg, &resvg::usvg::Options::default()).unwrap();
+            let mut exported = Pixmap::new(120, 100).unwrap();
+            resvg::render(&tree, Transform::identity(), &mut exported.as_mut());
+            assert!(exported.pixels().iter().all(|p| p.alpha() <= 128));
+            for y in (40..48).chain(52..60) {
+                for x in 86..106 {
+                    assert_eq!(
+                        exported.pixel(x, y),
+                        raster.pixel(x, y),
+                        "{line:?} SVG head at {x},{y}"
+                    );
+                }
+            }
+        }
+    }
+
     /// A reversed arrow has its head at the final point, and its draft equals the committed pixels.
     #[test]
     fn reverse_arrow_and_line_render_correctly() {

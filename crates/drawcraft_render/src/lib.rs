@@ -335,6 +335,16 @@ fn vector_paths(
     let ink = style.ink(color, fade);
     if shape.kind.is_segment() {
         let points = scene.segment_points(shape);
+        // The approved live arrowhead follows the actual final segment, not
+        // the jittered stroke samples. Patterned shafts use a solid head.
+        let head = (shape.kind == ShapeKind::Arrow && points.len() >= 2).then(|| {
+            let segment = drawcraft_scene::segment::Segment {
+                start: points[points.len() - 2],
+                end: points[points.len() - 1],
+            };
+            let [a, b] = segment.arrow_wings();
+            [a, segment.end, b]
+        });
         let points = if shape.kind == ShapeKind::Arrow
             && style.roughness != Roughness::Architect
             && points.len() >= 2
@@ -345,7 +355,32 @@ fn vector_paths(
         } else {
             rough_path(&points, style.roughness)
         };
-        if let Some(path) = segment_render::path(shape.kind, &points) {
+        if let Some(head) = head.filter(|_| style.line != LineStyle::Solid) {
+            // A single path-wide dash previously patterned the head as well.
+            // Stroke the patterned shaft and solid wings into one filled
+            // outline so their overlap receives opacity exactly once.
+            let mut outline = PathBuilder::new();
+            let mut shaft_stroke = styled_stroke(style);
+            if let Some(path) = segment_render::path(ShapeKind::Line, &points)
+                && let Some(dash) = shaft_stroke.dash.take()
+                && let Some(dashed) = path.dash(&dash, 1.)
+                && let Some(stroked) = dashed.stroke(&shaft_stroke, 1.)
+            {
+                outline.push_path(&stroked);
+            }
+            let head_stroke = styled_stroke(ObjectStyle {
+                line: LineStyle::Solid,
+                ..style
+            });
+            if let Some(path) = segment_render::path(ShapeKind::Line, &head)
+                && let Some(stroked) = path.stroke(&head_stroke, 1.)
+            {
+                outline.push_path(&stroked);
+            }
+            if let Some(path) = outline.finish() {
+                emit(path, ink, None, Transform::identity());
+            }
+        } else if let Some(path) = segment_render::path(shape.kind, &points) {
             emit(path, ink, Some(styled_stroke(style)), Transform::identity());
         }
         return;
