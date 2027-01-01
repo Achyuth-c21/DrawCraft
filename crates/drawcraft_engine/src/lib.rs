@@ -190,7 +190,7 @@ impl Engine {
             let (bounds, angle) = self.draft_segment(drag).0.geometry()?;
             Some((drag.kind, bounds, angle))
         } else {
-            // Preserve the original unrotated preview for the three area shapes.
+            // Area and table drafts share normalized bounds and an unrotated preview.
             Some((drag.kind, drag.bounds(), 0.))
         }
     }

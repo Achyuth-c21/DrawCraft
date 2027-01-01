@@ -704,7 +704,7 @@ impl eframe::App for DrawCraft {
             self.active = Icon::Select;
         } else if self
             .shape_canvas
-            // Map all three shape tools to the same canvas gesture handler.
+            // Map the shape, path, Pen and table tools to the shared canvas gesture handler.
             .interact(
                 ui,
                 screen,
@@ -1013,7 +1013,7 @@ impl DrawCraft {
     ) {
         let top = title_rect.top();
         let p = ui.painter().clone();
-        // Title panel: hamburger menu plus the placeholder name and folder.
+        // Title panel: hamburger menu plus the current document name and folder.
         panel(&p, title_rect, colors, scale);
         let menu = Rect::from_min_size(
             title_rect.min + Vec2::splat(PAD) * scale,
