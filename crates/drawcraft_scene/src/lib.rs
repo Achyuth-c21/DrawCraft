@@ -199,6 +199,17 @@ impl Scene {
                         .is_some_and(|stroke| stroke.contains(**r, point, radius))
                 } else if r.kind.is_segment() && self.bends.contains_key(&r.id) {
                     let points = self.segment_points(**r);
+                    // Deleting both targets freezes their endpoints; an
+                    // exactly coincident free arrow must still be pickable at
+                    // its stored position, instead of becoming inaccessible.
+                    if r.kind == ShapeKind::Arrow
+                        && points.len() == 2
+                        && self.attachments(r.id) == [None, None]
+                        && points[0].distance(points[1]) < 2.
+                        && points[0].distance(point) <= radius
+                    {
+                        return true;
+                    }
                     points.windows(2).enumerate().any(|(i, pair)| {
                         let kind = if i + 2 == points.len() {
                             r.kind
@@ -456,7 +467,10 @@ impl Scene {
     pub fn restore_polyline(&mut self, original: Shape, points: &[Point]) -> bool {
         let changed = self.set_shape_bounds(original.id, original.bounds)
             | self.set_shape_angle(original.id, original.angle);
-        if points.len() == 2 {
+        // Only an ordinary two-point segment is represented by bounds/angle.
+        // Collapsed connector pairs retain explicit offsets even after
+        // detachment; removing them here invents a new two-point arrow on cancel.
+        if points.len() == 2 && points[0].distance(points[1]) >= 2. {
             self.bends.remove(&original.id).is_some() || changed
         } else {
             let center = original.bounds.center();

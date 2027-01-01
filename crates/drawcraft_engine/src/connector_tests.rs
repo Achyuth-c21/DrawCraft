@@ -165,6 +165,47 @@ fn overlapping_targets_and_free_arrows() {
     close(segment.end, Point::new(100., 200.));
 }
 
+/// Freeze coincident endpoints when both targets disappear, but keep the
+/// free arrow recoverable through the ordinary selection and vertex gesture.
+#[test]
+fn detached_collapsed_arrow_can_be_recovered() {
+    let (mut e, a, b, arrow) = setup();
+    e.move_object(b, -200., 0.).unwrap();
+    assert!(e.delete_object(a));
+    assert!(e.delete_object(b));
+    assert_eq!(e.scene().attachments(arrow), [None, None]);
+    let collapsed = e.scene().clone();
+    let anchor = points(&e, arrow)[0];
+    close(anchor, points(&e, arrow)[1]);
+    let near = Point::new(anchor.x, anchor.y + 3.);
+    e.clear_selection();
+    e.begin_selection(near);
+    e.finish_selection_drag();
+    assert_eq!(
+        e.selected(),
+        Some(arrow),
+        "frozen arrow must remain selectable"
+    );
+    // Canceling a recovered endpoint must retain the stored collapsed offsets.
+    e.begin_selection(near);
+    e.update_selection_drag(Point::new(anchor.x + 40., anchor.y + 30.));
+    e.cancel_selection_drag();
+    assert_eq!(e.scene(), &collapsed);
+    e.begin_selection(near);
+    e.update_selection_drag(Point::new(anchor.x + 40., anchor.y + 30.));
+    e.finish_selection_drag();
+    let recovered = points(&e, arrow);
+    assert!(
+        recovered[0].distance(recovered[1]) >= 2.,
+        "endpoint drag must recover a real arrow, not translate the collapsed path"
+    );
+    assert!(recovered.iter().any(|p| p.distance(anchor) < 1e-8));
+    assert!(e.undo());
+    assert_eq!(e.scene(), &collapsed);
+    assert!(e.redo());
+    assert_eq!(points(&e, arrow), recovered);
+}
+
 /// Triangle side anchors use the real sloped outline, and a bent arrow retains its middle vertex.
 #[test]
 fn triangle_zoom_and_bends() {

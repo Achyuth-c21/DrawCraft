@@ -36,13 +36,25 @@ pub fn hit_handle_at_radius(points: &[Point], point: Point, radius: f64) -> Opti
             .min_by(|a, b| a.1.total_cmp(&b.1))
             .map(|(i, _)| i)
     }
+    // A two-endpoint connector may legitimately collapse below the minimum
+    // free-path length. There is no meaningful body-drag gap in that state:
+    // retain the ordinary vertex hit radius so an endpoint can recover it.
+    let collapsed_pair = points.len() == 2 && points[0].distance(points[1]) < 2.;
     nearest(
         points.iter().copied().enumerate().map(|(i, p)| {
             let previous = i
                 .checked_sub(1)
                 .map_or(f64::INFINITY, |j| p.distance(points[j]));
             let next = points.get(i + 1).map_or(f64::INFINITY, |q| p.distance(*q));
-            (i, p, radius.min(previous.min(next) / 6.))
+            (
+                i,
+                p,
+                if collapsed_pair {
+                    radius
+                } else {
+                    radius.min(previous.min(next) / 6.)
+                },
+            )
         }),
         point,
     )
