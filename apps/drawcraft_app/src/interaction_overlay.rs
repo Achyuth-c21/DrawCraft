@@ -332,7 +332,8 @@ impl InteractionOverlay {
 pub(super) struct NavigationOverlay {
     // Rigid collective moves share their press-time local content. The boolean
     // distinguishes this gesture from ordinary navigation at the same revision.
-    key: Option<(u64, Color32, bool, u32)>,
+    // Display DPI (unlike camera zoom) can change mid-gesture and must refresh local pixels.
+    key: Option<(u64, Color32, bool, u32, u32)>,
     textures: std::collections::HashMap<u64, (egui::TextureHandle, (f64, f64))>,
 }
 
@@ -345,8 +346,8 @@ impl NavigationOverlay {
 
     /// Vector/image-only navigation is already final-quality, so do not fall back
     /// to an expensive full-canvas repaint just because the user's fingers stopped.
-    pub(super) fn can_keep(&self, engine: &Engine, color: Color32, limit: u32) -> bool {
-        self.key == Some((engine.revision(), color, false, limit))
+    pub(super) fn can_keep(&self, engine: &Engine, color: Color32, limit: u32, dpi: f32) -> bool {
+        self.key == Some((engine.revision(), color, false, limit, dpi.to_bits()))
             && engine
                 .scene()
                 .shapes()
@@ -360,13 +361,17 @@ impl NavigationOverlay {
         // Moving a group only translates text/table/image content, while vector
         // paths (including refreshed connectors) use current geometry every frame.
         let collective = engine.collective_move_revision();
-        // A backend limit change invalidates temporary object textures only.
+        // A backend limit or display-density change invalidates temporary pixels.
+        // Do not key on camera zoom: those textures intentionally survive each
+        // navigation gesture, but the previous key missed OS DPI changes entirely.
         let limit = ui.input(|i| u32::try_from(i.max_texture_side).unwrap_or(u32::MAX));
+        let dpi = ui.ctx().pixels_per_point();
         let key = (
             collective.unwrap_or_else(|| engine.revision()),
             color,
             collective.is_some(),
             limit,
+            dpi.to_bits(),
         );
         if self.key != Some(key) {
             self.clear();
@@ -421,7 +426,7 @@ impl NavigationOverlay {
                                 .map(|image| (image, (b.width(), b.height())))
                         } else {
                             // Modest supersampling keeps nearby content readable during the gesture.
-                            let density = (view.density(ui.ctx().pixels_per_point()) * 1.5).max(1.);
+                            let density = (view.density(dpi) * 1.5).max(1.);
                             drawcraft_render::render_local_content(
                                 scene,
                                 shape,
@@ -1341,6 +1346,51 @@ mod tests {
                 .all(|n| *n <= 2048)
         );
         assert_eq!(engine.scene().shapes()[0], shape);
+    }
+
+    /// Moving a window between display densities during navigation must refresh
+    /// the text raster, without reallocating it on unchanged frames.
+    #[test]
+    fn navigation_content_follows_display_density() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(800., 600.));
+        let mut engine = Engine::default();
+        let shape = engine
+            .add_text("Density test".into(), CanvasRect::new(10., 10., 200., 50.))
+            .unwrap();
+        let mut overlay = NavigationOverlay::default();
+        let mut paint = |dpi| {
+            let mut input = egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            input
+                .viewports
+                .get_mut(&egui::ViewportId::ROOT)
+                .unwrap()
+                .native_pixels_per_point = Some(dpi);
+            let mut out = ctx.run_ui(input, |ui| {
+                assert_eq!(ui.ctx().pixels_per_point(), dpi);
+                overlay.paint(ui, screen.into(), Color32::BLACK, &engine);
+            });
+            let texture = &overlay.textures.get(&shape.id).unwrap().0;
+            let id = texture.id();
+            let size = texture.resolution();
+            let uploaded = out.textures_delta.set.iter().any(|(tex, _)| *tex == id);
+            out.textures_delta.clear();
+            (id, size, uploaded)
+        };
+        let first = paint(1.);
+        assert!(first.2);
+        let unchanged = paint(1.);
+        assert_eq!(unchanged.0, first.0);
+        assert!(!unchanged.2);
+        let higher = paint(2.);
+        assert!(higher.1[0] > first.1[0]);
+        assert!(higher.2);
+        let stable = paint(2.);
+        assert_eq!(stable.0, higher.0);
+        assert!(!stable.2);
     }
 
     /// Mesh corner positions and original texture coordinates match the shared rotation geometry.

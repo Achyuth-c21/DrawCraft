@@ -1174,6 +1174,8 @@ impl ShapeCanvas {
                 &self.engine,
                 color,
                 ui.input(|i| u32::try_from(i.max_texture_side).unwrap_or(u32::MAX)),
+                // Retain navigation pixels only at the same display density.
+                ui.ctx().pixels_per_point(),
             );
         if (vector_only || (navigation && !self.engine.is_shape_drawing()))
             && self.text_editor.is_none()
