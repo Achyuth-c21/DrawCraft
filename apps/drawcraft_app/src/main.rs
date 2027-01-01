@@ -479,10 +479,10 @@ impl eframe::App for DrawCraft {
                         self.start_file_action(action, ui.ctx());
                     }
                 }
-                Ok(Some(FileResult::Opened(path, scene))) => {
-                    match self.shape_canvas.open_document(scene.clone()) {
+                Ok(Some(FileResult::Opened(path, scene, baseline))) => {
+                    match self.shape_canvas.open_document(scene) {
                         Ok(()) => {
-                            self.files.saved(path, scene);
+                            self.files.saved(path, *baseline);
                             self.active = Icon::Select;
                         }
                         Err(message) => self.file_notice = Some(message),
@@ -1099,7 +1099,10 @@ impl DrawCraft {
             FileAction::SaveAs => drawcraft_scene::Scene::default(),
             FileAction::Save if !self.files.is_named() => drawcraft_scene::Scene::default(),
             FileAction::Save | FileAction::SaveTo(_) => self.shape_canvas.document_snapshot(),
-            _ => self.shape_canvas.document_scene().clone(),
+            // Open/New/Close never use the current scene in the worker. Keep
+            // the live document untouched until the operation succeeds, without
+            // cloning a potentially huge drawing just to discard that clone.
+            _ => drawcraft_scene::Scene::default(),
         }
     }
 
@@ -2103,6 +2106,127 @@ mod stability_ui_consistency_tests {
         assert_eq!(
             confirmed.text(confirmed.shapes()[0].id),
             Some("Unsaved draft")
+        );
+    }
+
+    /// Opening or leaving a drawing needs no snapshot of the document being replaced.
+    #[test]
+    fn non_save_file_actions_do_not_clone_current_drawing() {
+        let mut app = DrawCraft::default();
+        let mut scene = drawcraft_scene::Scene::default();
+        scene
+            .add_shape(
+                drawcraft_scene::ShapeKind::Rectangle,
+                drawcraft_scene::Rect::new(1., 2., 100., 100.),
+            )
+            .unwrap();
+        app.shape_canvas.open_document(scene.clone()).unwrap();
+        for action in [
+            FileAction::Open,
+            FileAction::OpenPath("next.drawcraft".into()),
+            FileAction::New,
+            FileAction::Close,
+        ] {
+            assert!(app.file_action_scene(&action).shapes().is_empty());
+            assert_eq!(app.shape_canvas.document_scene(), &scene);
+        }
+    }
+
+    /// Optional stress test: reproduce the former UI-thread clones using a
+    /// larger editable document made from the user's actual board, not random rectangles.
+    #[test]
+    #[ignore = "explicit native opening measurement with DRAWCRAFT_BENCH_DOCUMENT"]
+    fn measure_native_open_preparation() {
+        use std::{hint::black_box, time::Instant};
+        let path = std::env::var_os("DRAWCRAFT_BENCH_DOCUMENT").expect("drawing path");
+        let source = drawcraft_storage::load(std::path::Path::new(&path)).unwrap();
+        let mut large = drawcraft_scene::Scene::default();
+        for i in 0..20 {
+            large
+                .append_fragment(
+                    &source,
+                    drawcraft_scene::Point::new(f64::from(i % 5) * 1200., f64::from(i / 5) * 1200.),
+                )
+                .unwrap();
+        }
+        let mut app = DrawCraft::default();
+        app.shape_canvas.open_document(large.clone()).unwrap();
+        let action = FileAction::OpenPath(path.into());
+        let mut former = Vec::new();
+        let mut current = Vec::new();
+        for _ in 0..10 {
+            let started = Instant::now();
+            // Former implementation: clone current scene before Open and clone the
+            // incoming scene during the first UI frame. Dropping those clones is
+            // included in the measured copy overhead, not disk decoding or painting.
+            let old = black_box(app.shape_canvas.document_scene().clone());
+            let incoming = black_box(large.clone());
+            drop(old);
+            drop(incoming);
+            former.push(started.elapsed().as_secs_f64() * 1000.);
+            let started = Instant::now();
+            let empty = black_box(app.file_action_scene(&action));
+            assert!(empty.shapes().is_empty());
+            current.push(started.elapsed().as_secs_f64() * 1000.);
+        }
+        former.sort_by(f64::total_cmp);
+        current.sort_by(f64::total_cmp);
+        println!(
+            "{} editable objects; former two UI copies median {:.3} ms; new request preparation median {:.3} ms; new saved baseline prepared by worker",
+            large.shapes().len(),
+            former[5],
+            current[5]
+        );
+        assert_eq!(app.shape_canvas.document_scene(), &large);
+        // Exercise real CBOR file opening through the same worker and canvas
+        // installation used by the desktop, on a temporary copy only.
+        let dir = std::env::temp_dir().join(format!(
+            "drawcraft-native-open-bench-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+        let path = dir.join("large.drawcraft");
+        drawcraft_storage::save(&path, &large).unwrap();
+        let mut files = DocumentFiles::default();
+        let ctx = egui::Context::default();
+        let started = Instant::now();
+        files.start(
+            FileAction::OpenPath(path.clone()),
+            drawcraft_scene::Scene::default(),
+            &ctx,
+        );
+        let opened = loop {
+            if let Some(result) = files.poll() {
+                break result.unwrap().unwrap();
+            }
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(60),
+                "native open worker did not finish"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        };
+        let worker_ms = started.elapsed().as_secs_f64() * 1000.;
+        let FileResult::Opened(path, scene, baseline) = opened else {
+            panic!("expected drawing");
+        };
+        let started = Instant::now();
+        app.shape_canvas.open_document(scene).unwrap();
+        files.saved(path.clone(), *baseline);
+        let install_ms = started.elapsed().as_secs_f64() * 1000.;
+        assert_eq!(app.shape_canvas.document_scene(), &large);
+        assert!(!files.dirty(app.shape_canvas.document_scene()));
+        println!(
+            "native file {} bytes; background open {:.2} ms; UI install {:.2} ms",
+            path.metadata().unwrap().len(),
+            worker_ms,
+            install_ms
         );
     }
 

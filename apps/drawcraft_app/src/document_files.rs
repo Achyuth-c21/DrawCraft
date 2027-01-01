@@ -25,7 +25,9 @@ pub(super) enum FileResult {
     // The chooser has accepted a path; only now may the UI commit its live editor.
     SaveDestination(PathBuf),
     Saved(PathBuf, Scene),
-    Opened(PathBuf, Scene),
+    // The worker prepares the saved baseline as well as the scene, so the UI
+    // can install a large drawing without copying all its objects on that frame.
+    Opened(PathBuf, Scene, Box<Scene>),
     Close,
 }
 
@@ -182,7 +184,11 @@ fn open_native(path: PathBuf) -> Result<Option<FileResult>, String> {
     // Keep the file manager's actual filename and content; never rebuild an unknown format.
     let scene = drawcraft_storage::load(&path)
         .map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
-    Ok(Some(FileResult::Opened(path, scene)))
+    Ok(Some(FileResult::Opened(
+        path,
+        scene.clone(),
+        Box::new(scene),
+    )))
 }
 
 #[cfg(test)]
@@ -203,11 +209,12 @@ mod tests {
             .unwrap();
         drawcraft_storage::save(&path, &scene).unwrap();
         let result = execute(FileAction::OpenPath(path.clone()), None, Scene::default()).unwrap();
-        let Some(FileResult::Opened(opened, loaded)) = result else {
+        let Some(FileResult::Opened(opened, loaded, baseline)) = result else {
             panic!("expected document")
         };
         assert_eq!(opened, path.canonicalize().unwrap());
         assert_eq!(scene, loaded);
+        assert_eq!(loaded, *baseline);
         assert!(
             execute(
                 FileAction::OpenPath(dir.join("missing.drawcraft")),
@@ -303,9 +310,10 @@ mod stability_path_tests {
             let alias = dir.join(format!("{name}.alias.drawcraft"));
             std::os::unix::fs::symlink(&target, &alias).unwrap();
             let opened = open_native(alias.clone()).unwrap().unwrap();
-            let FileResult::Opened(path, mut loaded) = opened else {
+            let FileResult::Opened(path, mut loaded, baseline) = opened else {
                 panic!("not a drawing")
             };
+            assert_eq!(loaded, *baseline);
             loaded
                 .add_shape(ShapeKind::Circle, Rect::new(50., 50., 90., 90.))
                 .unwrap();
