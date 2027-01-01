@@ -881,7 +881,7 @@ impl ShapeCanvas {
         }
         ui.input(|input| {
             // Read actual press/release positions, keeping a drag anchored to its first point.
-            for event in &input.events {
+            for (index, event) in input.events.iter().enumerate() {
                 match event {
                     egui::Event::PointerButton {
                         pos,
@@ -905,6 +905,17 @@ impl ShapeCanvas {
                         self.engine.update_shape(view.unproject(*pos));
                         // Resolve a pen click versus a drawn stroke before choosing the next tool.
                         if self.finish_pointer_gesture(kind) {
+                            // The tool switches immediately after this release.
+                            // Route only later events through Select; replaying
+                            // the whole frame would duplicate the drawing press.
+                            if index + 1 < input.events.len() {
+                                self.selection_events(
+                                    input,
+                                    &input.events[index + 1..],
+                                    view,
+                                    occupied,
+                                );
+                            }
                             return true;
                         }
                     }
@@ -973,88 +984,7 @@ impl ShapeCanvas {
             self.engine.escape_selection();
             return;
         }
-        ui.input(|input| {
-            // Text reflow is anchor-relative: process only the final motion per frame.
-            let mut text_motion = None;
-            let mut matching_midpoint_clicks = false;
-            for event in &input.events {
-                match event {
-                    egui::Event::PointerButton {
-                        pos,
-                        button: egui::PointerButton::Primary,
-                        pressed: true,
-                        ..
-                    } if screen.contains(*pos) && !occupied.iter().any(|r| r.contains(*pos)) => {
-                        self.engine.begin_selection(view.unproject(*pos));
-                    }
-                    // Use the shared selection dispatcher instead of movement alone.
-                    egui::Event::PointerMoved(pos) => {
-                        if self.engine.is_text_resizing() {
-                            text_motion = Some(view.unproject(*pos));
-                        } else {
-                            self.engine.update_selection_with_table(
-                                view.unproject(*pos),
-                                drawcraft_render::measure_text,
-                            );
-                        }
-                    }
-                    egui::Event::PointerButton {
-                        pos,
-                        button: egui::PointerButton::Primary,
-                        pressed: false,
-                        ..
-                    } => {
-                        text_motion = None;
-                        if self.engine.is_text_resizing() {
-                            self.engine.update_formatted_text_resize(
-                                view.unproject(*pos),
-                                drawcraft_render::measure_styled_text,
-                            );
-                        } else {
-                            self.engine.update_selection_with_table(
-                                view.unproject(*pos),
-                                drawcraft_render::measure_text,
-                            );
-                        }
-                        // Record the actual unmoved midpoint press, not just the
-                        // shape selected after release. A missed click or drag
-                        // invalidates the previous midpoint candidate.
-                        let click = self
-                            .engine
-                            .pending_midpoint_click()
-                            .filter(|_| input.pointer.button_clicked(egui::PointerButton::Primary));
-                        matching_midpoint_clicks =
-                            click.is_some() && click == self.previous_midpoint_click;
-                        self.previous_midpoint_click = click;
-                        // Finish the active gesture, whether it moves or resizes the shape.
-                        self.engine.finish_selection_drag();
-                    }
-                    _ => {}
-                }
-            }
-            if let Some(point) = text_motion {
-                self.engine
-                    .update_formatted_text_resize(point, drawcraft_render::measure_styled_text);
-            }
-            // A double-click on a path midpoint inserts a vertex only after the release.
-            // Respect the same panel exclusions as ordinary drawing/selection.
-            if matching_midpoint_clicks
-                && input
-                    .pointer
-                    .button_double_clicked(egui::PointerButton::Primary)
-                && let Some(pos) = input.pointer.interact_pos()
-                && screen.contains(pos)
-                && !occupied.iter().any(|r| r.contains(pos))
-            {
-                self.engine.insert_path_vertex_at(view.unproject(pos));
-                self.previous_midpoint_click = None;
-            }
-            // Losing the release must not leave a movement gesture stuck to the pointer.
-            if !input.pointer.primary_down() {
-                // Cancel either a move or resize, not just movement.
-                self.engine.cancel_selection_drag();
-            }
-        });
+        ui.input(|input| self.selection_events(input, &input.events, view, occupied));
         // Use the rotated handle geometry to choose a cursor, while leaving panel cursors alone.
         if let Some(pos) = ui.input(|i| i.pointer.hover_pos())
             && screen.contains(pos)
@@ -1088,6 +1018,99 @@ impl ShapeCanvas {
                 ui.ctx()
                     .set_cursor_icon(resize_cursor(target, self.engine.selected_angle()));
             }
+        }
+    }
+
+    /// Process Select events once, including the tail of a frame in which a
+    /// one-shot drawing tool returned to Select. Keep the same gesture and
+    /// undo dispatch for both full frames and remaining events.
+    fn selection_events(
+        &mut self,
+        input: &egui::InputState,
+        events: &[egui::Event],
+        view: View,
+        occupied: &[Rect],
+    ) {
+        let screen = view.screen;
+        // Text reflow is anchor-relative: process only the final motion per frame.
+        let mut text_motion = None;
+        let mut matching_midpoint_clicks = false;
+        for event in events {
+            match event {
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    ..
+                } if screen.contains(*pos) && !occupied.iter().any(|r| r.contains(*pos)) => {
+                    self.engine.begin_selection(view.unproject(*pos));
+                }
+                // Use the shared selection dispatcher instead of movement alone.
+                egui::Event::PointerMoved(pos) => {
+                    if self.engine.is_text_resizing() {
+                        text_motion = Some(view.unproject(*pos));
+                    } else {
+                        self.engine.update_selection_with_table(
+                            view.unproject(*pos),
+                            drawcraft_render::measure_text,
+                        );
+                    }
+                }
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    ..
+                } => {
+                    text_motion = None;
+                    if self.engine.is_text_resizing() {
+                        self.engine.update_formatted_text_resize(
+                            view.unproject(*pos),
+                            drawcraft_render::measure_styled_text,
+                        );
+                    } else {
+                        self.engine.update_selection_with_table(
+                            view.unproject(*pos),
+                            drawcraft_render::measure_text,
+                        );
+                    }
+                    // Record the actual unmoved midpoint press, not just the
+                    // shape selected after release. A missed click or drag
+                    // invalidates the previous midpoint candidate.
+                    let click = self
+                        .engine
+                        .pending_midpoint_click()
+                        .filter(|_| input.pointer.button_clicked(egui::PointerButton::Primary));
+                    matching_midpoint_clicks =
+                        click.is_some() && click == self.previous_midpoint_click;
+                    self.previous_midpoint_click = click;
+                    // Finish the active gesture, whether it moves or resizes the shape.
+                    self.engine.finish_selection_drag();
+                }
+                _ => {}
+            }
+        }
+        if let Some(point) = text_motion {
+            self.engine
+                .update_formatted_text_resize(point, drawcraft_render::measure_styled_text);
+        }
+        // A double-click on a path midpoint inserts a vertex only after the release.
+        // Respect the same panel exclusions as ordinary drawing/selection.
+        if matching_midpoint_clicks
+            && input
+                .pointer
+                .button_double_clicked(egui::PointerButton::Primary)
+            && let Some(pos) = input.pointer.interact_pos()
+            && screen.contains(pos)
+            && !occupied.iter().any(|r| r.contains(pos))
+        {
+            self.engine.insert_path_vertex_at(view.unproject(pos));
+            self.previous_midpoint_click = None;
+        }
+        // Losing the release must not leave a movement gesture stuck to the pointer.
+        if !input.pointer.primary_down() {
+            // Cancel either a move or resize, not just movement.
+            self.engine.cancel_selection_drag();
         }
     }
 
@@ -2913,6 +2936,53 @@ mod tests {
             canvas.engine.scene().table(shape.id).unwrap().cell(0, 0),
             Some("")
         );
+    }
+
+    /// A one-shot drawing may finish before the last pointer events of a
+    /// frame. The following Select gesture must move the new object, not vanish.
+    #[test]
+    fn one_shot_drawing_dispatches_remaining_selection_events() {
+        let ctx = egui::Context::default();
+        let mut canvas = ShapeCanvas::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(800., 600.));
+        let button = |x, y, pressed| egui::Event::PointerButton {
+            pos: Pos2::new(x, y),
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut result = false;
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                focused: true,
+                events: vec![
+                    button(100., 100., true),
+                    egui::Event::PointerMoved(Pos2::new(200., 200.)),
+                    button(200., 200., false),
+                    button(150., 150., true),
+                    egui::Event::PointerMoved(Pos2::new(190., 170.)),
+                    button(190., 170., false),
+                ],
+                ..Default::default()
+            },
+            |ui| result = canvas.interact(ui, screen, &[], Some(ShapeKind::Rectangle)),
+        );
+        out.textures_delta.clear();
+        assert!(result);
+        assert_eq!(canvas.engine.scene().shapes().len(), 1);
+        let shape = canvas.engine.scene().shapes()[0];
+        assert_eq!(
+            shape.bounds,
+            drawcraft_scene::Rect::new(140., 120., 240., 220.)
+        );
+        assert!(canvas.engine.undo());
+        assert_eq!(
+            canvas.engine.scene().shapes()[0].bounds,
+            drawcraft_scene::Rect::new(100., 100., 200., 200.)
+        );
+        assert!(canvas.engine.undo());
+        assert!(canvas.engine.scene().shapes().is_empty());
     }
 
     /// All ordinary shape previews keep the same background texture during a drag.
