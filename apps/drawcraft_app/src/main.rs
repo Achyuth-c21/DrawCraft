@@ -1773,6 +1773,79 @@ mod stability_cancel_file_tests {
 mod stability_toolbar_focus_tests {
     use super::*;
 
+    /// Actual Tab traversal displays the focused toolbar control's outline
+    /// and never focuses the disabled Export button.
+    #[test]
+    fn tab_traversal_moves_visible_focus_and_skips_disabled_controls() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800., 600.));
+        let colors = Palette::new(false);
+        let rects = [100., 165., 230.]
+            .map(|x| Rect::from_min_size(Pos2::new(x, 100.), Vec2::new(BUTTON_W, BUTTON_H)));
+        let ids = std::cell::Cell::new([egui::Id::NULL; 3]);
+        let run = |events| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    focused: true,
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    ids.set([
+                        ui.scope_id().with("Grid"),
+                        ui.scope_id().with("shape-slot"),
+                        ui.scope_id().with("Export"),
+                    ]);
+                    button(ui, rects[0], Icon::Grid, "", "Grid", (false, true), colors);
+                    button(
+                        ui,
+                        rects[1],
+                        Icon::Rectangle,
+                        "",
+                        "Rectangle",
+                        (false, true),
+                        colors,
+                    );
+                    button(
+                        ui,
+                        rects[2],
+                        Icon::Export,
+                        "",
+                        "Export",
+                        (false, false),
+                        colors,
+                    );
+                },
+            );
+            out.textures_delta.clear();
+            out.shapes
+        };
+        let tab = |pressed| egui::Event::Key {
+            key: egui::Key::Tab,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        run(vec![]);
+        let mut visited = [false; 2];
+        for _ in 0..6 {
+            run(vec![tab(true), tab(false)]);
+            let shapes = run(vec![]);
+            let focused = ctx.memory(|m| m.focused());
+            let ids = ids.get();
+            assert_ne!(focused, Some(ids[2]));
+            for i in 0..2 {
+                if focused == Some(ids[i]) {
+                    visited[i] = true;
+                    assert!(shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.rect == rects[i] && r.stroke.width > 0. && r.stroke.color == colors.active_border)));
+                }
+            }
+        }
+        assert_eq!(visited, [true, true]);
+    }
+
     /// The shared shape slot has one identity even when its displayed icon changes.
     /// A keyboard-focused toolbar button must visibly expose that focus.
     #[test]
