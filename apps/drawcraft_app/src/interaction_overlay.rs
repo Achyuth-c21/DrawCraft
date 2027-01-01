@@ -276,6 +276,10 @@ impl InteractionOverlay {
             .as_ref()
             .is_some_and(|c| c.key == key && c.table.as_ref() == table)
         {
+            // A changed layout needs new pixels, not a new texture identity.
+            // Preserve the handle for the same object so resizing avoids repeated
+            // texture registration and disposal while keeping the raster accurate.
+            let previous = self.content.take();
             self.content = drawcraft_render::render_local_content(
                 engine.scene(),
                 shape,
@@ -288,11 +292,18 @@ impl InteractionOverlay {
                     [pixmap.width() as usize, pixmap.height() as usize],
                     pixmap.data(),
                 );
-                let texture = ui.ctx().load_texture(
-                    "drawcraft.live-content",
-                    image,
-                    egui::TextureOptions::LINEAR,
-                );
+                let texture = if let Some(mut content) =
+                    previous.filter(|c| c.key.id == key.id && c.key.kind == key.kind)
+                {
+                    content.texture.set(image, egui::TextureOptions::LINEAR);
+                    content.texture
+                } else {
+                    ui.ctx().load_texture(
+                        "drawcraft.live-content",
+                        image,
+                        egui::TextureOptions::LINEAR,
+                    )
+                };
                 LocalContent {
                     key,
                     table: table.cloned(),
@@ -1182,6 +1193,58 @@ mod tests {
             layer = Some(id);
         }
         eprintln!("60 long text resize/paint frames: {:?}", start.elapsed());
+        engine.finish_selection_drag();
+    }
+
+    /// Resizing math content must update the existing local texture, not allocate
+    /// a fresh texture identity on every pointer sample.
+    #[test]
+    fn math_resize_retains_local_texture_identity() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(800., 600.));
+        let mut engine = Engine::default();
+        let text = r"Math $\frac{1}{2}$ with more text".to_owned();
+        let (w, h) = drawcraft_render::text_size(&text);
+        let original = engine
+            .add_text(
+                text,
+                CanvasRect::from_origin_size(Point::new(100., 100.), (w, h)),
+            )
+            .unwrap();
+        let outline = transform::selection_bounds(original.bounds);
+        let anchor = Point::new(outline.x1, outline.center().y);
+        engine.begin_selection(anchor);
+        let mut overlay = InteractionOverlay::default();
+        let mut previous = None;
+        for width in [120., 150., 180.] {
+            engine.update_selection_with_table(
+                Point::new(anchor.x + width - w, anchor.y),
+                drawcraft_render::measure_reflow_text,
+            );
+            let shape = engine.scene().shapes()[0];
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| overlay.paint(ui, screen, Color32::BLACK, &engine, shape),
+            );
+            let id = overlay.content.as_ref().unwrap().texture.id();
+            let uploaded = out
+                .textures_delta
+                .set
+                .iter()
+                .any(|(texture, _)| *texture == id);
+            let freed = out.textures_delta.free.clone();
+            out.textures_delta.clear();
+            // Each changed layout still needs pixels, but must reuse its texture.
+            assert!(uploaded);
+            if let Some(old) = previous {
+                assert_eq!(id, old);
+                assert!(!freed.contains(&old));
+            }
+            previous = Some(id);
+        }
         engine.finish_selection_drag();
     }
 
