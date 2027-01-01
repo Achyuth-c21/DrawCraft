@@ -117,7 +117,10 @@ impl Engine {
     /// Only fully enclosed geometry qualifies; singleton results use the existing single-selection path.
     pub(super) fn complete_marquee(&mut self, rect: Rect) {
         let minimum = self.selection_metrics.world_size(3.);
-        if rect.width() < minimum || rect.height() < minimum {
+        // The threshold distinguishes a click from deliberate pointer travel,
+        // not the aspect ratio of the marquee. Requiring both axes to exceed
+        // it rejected long narrow drags containing a straight line.
+        if rect.width().max(rect.height()) < minimum {
             return;
         }
         self.multi_selected = self
@@ -253,6 +256,39 @@ mod tests {
             engine.scene().shapes()[0].bounds,
             originals[0].bounds + delta
         );
+    }
+
+    /// A deliberate long, narrow drag may fully enclose a straight path.
+    /// Minimum movement rejects clicks, not one-axis selection geometry.
+    #[test]
+    fn thin_marquee_selects_only_fully_enclosed_straight_paths() {
+        let mut engine = Engine::default();
+        engine.begin_shape(ShapeKind::Line, Point::new(20., 50.));
+        engine.update_shape(Point::new(100., 50.));
+        let horizontal = engine.finish_shape().unwrap();
+        engine.begin_shape(ShapeKind::Line, Point::new(200., 40.));
+        engine.update_shape(Point::new(200., 100.));
+        let vertical = engine.finish_shape().unwrap();
+        engine.begin_shape(ShapeKind::Rectangle, Point::new(30., 48.));
+        engine.update_shape(Point::new(60., 60.));
+        engine.finish_shape().unwrap();
+        let before = engine.scene().clone();
+        engine.begin_selection(Point::new(0., 49.5));
+        engine.update_move(Point::new(120., 50.5));
+        engine.finish_selection_drag();
+        let h = engine.selected();
+        engine.begin_selection(Point::new(199.5, 20.));
+        engine.update_move(Point::new(200.5, 120.));
+        engine.finish_selection_drag();
+        let v = engine.selected();
+        assert_eq!((h, v), (Some(horizontal.id), Some(vertical.id)));
+        // A tiny incidental motion does not select or create history.
+        engine.begin_selection(Point::new(0., 0.));
+        engine.update_move(Point::new(1., 1.));
+        engine.finish_selection_drag();
+        assert_eq!(engine.selected(), None);
+        assert!(engine.multi_selected().is_empty());
+        assert_eq!(engine.scene(), &before);
     }
 
     /// A click on an existing object starts a possible move, not an edit.
