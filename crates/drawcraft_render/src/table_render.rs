@@ -145,6 +145,40 @@ mod tests {
         assert!(crate::measure_text("one\ntwo", None).1 > crate::measure_text("one", None).1);
     }
 
+    /// Local preview padding must hold the entire thick table border. Grid
+    /// crossings in the same stroke should preserve the requested alpha.
+    #[test]
+    fn thick_table_local_preview_preserves_border_and_alpha() {
+        let mut scene = Scene::default();
+        let shape = scene
+            .add_table(Table::new(2, 2).unwrap(), Rect::new(30., 30., 190., 130.))
+            .unwrap();
+        let style = drawcraft_scene::ObjectStyle {
+            width: 12.,
+            opacity: 50,
+            ..Default::default()
+        };
+        assert!(scene.set_style(shape.id, style));
+        let (preview, extent) =
+            crate::render_local_content(&scene, shape, 1., [0, 0, 0, 255], 2048).unwrap();
+        let left = (extent.0 - shape.bounds.width()) / 2.;
+        let top = (extent.1 - shape.bounds.height()) / 2.;
+        assert!(
+            left >= 7. && top >= 7.,
+            "full thickness plus antialias margin"
+        );
+        // Both border and grid crossings should be fully inside the local raster.
+        assert_eq!(preview.pixel(0, 0).unwrap().alpha(), 0);
+        let table = scene.table(shape.id).unwrap();
+        let cell = table.cell_bounds(shape.bounds, 1, 1).unwrap();
+        let x = (left + cell.x0 - shape.bounds.x0) as u32;
+        let y = (top + cell.y0 - shape.bounds.y0) as u32;
+        let crossing = preview.pixel(x, y).unwrap().alpha();
+        let track = preview.pixel(x, y - 15).unwrap().alpha();
+        assert_eq!(crossing, track, "grid intersection must not double blend");
+        assert_eq!(track, 128);
+    }
+
     /// Grid lines remain visible; hidden and overflowing cell content cannot erase adjacent cells.
     #[test]
     fn table_renders_and_hides_only_active_cell() {

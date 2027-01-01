@@ -463,7 +463,16 @@ pub fn render_local_content(
     // actual backend limit. Round density down if f32 conversion would
     // otherwise produce an extra pixel beyond the limit.
     let max_side = max_side.clamp(1, 4096);
-    let wanted = f64::from(density).min(f64::from(max_side) / (w + 4.).max(h + 4.));
+    let style = scene.style(shape.id);
+    // The old two-point margin clipped wider table borders during selection.
+    // Allow half the actual stroke plus antialias margin on each side;
+    // text retains its original padding and the same hardware limit.
+    let padding = if shape.kind == ShapeKind::Table {
+        f64::from(style.width).max(2.) + 2.
+    } else {
+        4.
+    };
+    let wanted = f64::from(density).min(f64::from(max_side) / (w + padding).max(h + padding));
     let mut density = wanted as f32;
     if f64::from(density) > wanted {
         density = density.next_down();
@@ -471,17 +480,16 @@ pub fn render_local_content(
     if density <= 0. {
         return None;
     }
-    let width = (((w + 4.) * f64::from(density)).ceil() as u32).clamp(1, max_side);
-    let height = (((h + 4.) * f64::from(density)).ceil() as u32).clamp(1, max_side);
+    let width = (((w + padding) * f64::from(density)).ceil() as u32).clamp(1, max_side);
+    let height = (((h + padding) * f64::from(density)).ceil() as u32).clamp(1, max_side);
     let extent = (
         f64::from(width) / f64::from(density),
         f64::from(height) / f64::from(density),
     );
-    // Preserve a margin for the two-point stroke and center the local object on the texture.
+    // Center the local object within its style-aware raster margin.
     shape.bounds = Rect::from_center_size(Point::new(extent.0 / 2., extent.1 / 2.), (w, h));
     shape.angle = 0.;
     let mut pixmap = Pixmap::new(width, height)?;
-    let style = scene.style(shape.id);
     let color = style.ink(color, 1.);
     let mut paint = Paint::default();
     paint.set_color_rgba8(color[0], color[1], color[2], color[3]);
