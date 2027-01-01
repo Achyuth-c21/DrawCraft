@@ -27,9 +27,12 @@ impl RotationDrag {
         if !point.is_finite() || offset.hypot() < 1. {
             return None;
         }
-        Some(
-            (self.original.angle + offset.y.atan2(offset.x) - self.bearing)
-                .rem_euclid(std::f64::consts::TAU),
-        )
+        let delta = offset.y.atan2(offset.x) - self.bearing;
+        // A stationary pointer (or a return to its original bearing) owns
+        // the exact saved angle, even if imported geometry is not normalized.
+        if delta == 0. {
+            return Some(self.original.angle);
+        }
+        Some((self.original.angle + delta).rem_euclid(std::f64::consts::TAU))
     }
 }

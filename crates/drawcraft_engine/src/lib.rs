@@ -504,10 +504,10 @@ impl Engine {
         }
         self.cancel_selection_drag();
         self.begin_selection_gesture(point);
-        // Marquee and a possible body move only change selection chrome on
-        // press. Resizes/rotation/vertices retain their existing press-time
-        // snapshot; a move captures it just before the first actual translation.
-        if self.movement.is_none() {
+        // Marquee, possible body move and rotation only change interaction
+        // state on press. A move or rotation captures history immediately
+        // before its first actual mutation; other transforms retain their snapshots.
+        if self.movement.is_none() && self.rotating.is_none() {
             self.history.selection_start = Some(self.scene.clone());
         }
     }
@@ -1087,11 +1087,18 @@ impl Engine {
                 }
             }
         } else if let Some(drag) = self.rotating {
-            if let Some(angle) = drag.angle(point)
-                && self.scene.set_shape_angle(drag.original.id, angle)
-            {
-                // Preserve the live object cache while updating its transform.
-                self.transform_changed();
+            if let Some(angle) = drag.angle(point) {
+                // The first real rotation captures the entire before-state,
+                // including any attached connectors; a stationary click is free.
+                if self.history.selection_start.is_none() {
+                    if angle == drag.original.angle {
+                        return;
+                    }
+                    self.history.selection_start = Some(self.scene.clone());
+                }
+                if self.scene.set_shape_angle(drag.original.id, angle) {
+                    self.transform_changed();
+                }
             }
         } else if let Some(drag) = self.resizing {
             // Text width must use update_selection_with_table with a font measurement callback.
@@ -1351,6 +1358,52 @@ mod tests {
             assert!(engine.insert_path_vertex_at(Point::new(500., 100. + 6. / zoom)));
             assert_eq!(engine.scene().segment_points(line).len(), 3);
         }
+    }
+
+    /// Clicking a rotation handle only selects a possible transform; save history
+    /// on actual angular motion, preserving redo, cancel, and the exact angle.
+    #[test]
+    fn rotation_snapshot_waits_for_angular_motion() {
+        let mut engine = Engine::default();
+        engine.begin_shape(ShapeKind::Rectangle, Point::new(100., 100.));
+        engine.update_shape(Point::new(200., 200.));
+        let shape = engine.finish_shape().unwrap();
+        engine.begin_shape(ShapeKind::Rectangle, Point::new(400., 400.));
+        engine.update_shape(Point::new(450., 450.));
+        engine.finish_shape().unwrap();
+        assert!(engine.undo());
+        engine.begin_selection(shape.bounds.center());
+        engine.finish_selection_drag();
+        let before = engine.scene().clone();
+        let revision = engine.revision();
+        let handle = transform::rotation_handle(shape.bounds);
+        engine.begin_selection(handle);
+        assert!(engine.rotating.is_some());
+        assert!(
+            engine.history.selection_start.is_none(),
+            "press must not snapshot"
+        );
+        engine.update_selection_drag(handle);
+        assert!(engine.history.selection_start.is_none());
+        engine.cancel_selection_drag();
+        assert_eq!(engine.scene(), &before);
+        assert_eq!(engine.revision(), revision);
+        assert!(engine.can_redo());
+        engine.begin_selection(handle);
+        engine.update_selection_drag(Point::new(300., 150.));
+        assert!(engine.history.selection_start.is_some());
+        assert_ne!(engine.scene(), &before);
+        engine.cancel_selection_drag();
+        assert_eq!(engine.scene(), &before);
+        assert!(engine.can_redo());
+        engine.begin_selection(handle);
+        engine.update_selection_drag(Point::new(300., 150.));
+        engine.finish_selection_drag();
+        let rotated = engine.scene().clone();
+        assert!(engine.undo());
+        assert_eq!(engine.scene(), &before);
+        assert!(engine.redo());
+        assert_eq!(engine.scene(), &rotated);
     }
 
     /// Escape restores a resized rectangle and cancels an unfinished rotation.
