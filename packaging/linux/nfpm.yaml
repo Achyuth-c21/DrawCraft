@@ -1,4 +1,4 @@
-# nFPM builds DEB and RPM from precisely the same staged desktop distribution.
+# nFPM builds DEB, RPM and Arch packages from one staged desktop distribution.
 name: drawcraft
 arch: ${NFPM_ARCH}
 platform: linux
@@ -55,6 +55,24 @@ overrides:
       - hicolor-icon-theme
     recommends:
       - mesa-vulkan-drivers
+  archlinux:
+    depends:
+      - glibc>=${GLIBC_VERSION}
+      - gcc-libs
+      - fontconfig
+      - libx11
+      - libxcb
+      - libxcursor
+      - libxi
+      - libxkbcommon
+      - libxkbcommon-x11
+      - wayland
+      - vulkan-icd-loader
+      - mesa
+      - xdg-desktop-portal
+      - shared-mime-info
+      - desktop-file-utils
+      - hicolor-icon-theme
 contents:
   - src: '@STAGE@/usr/bin/drawcraft'
     dst: /usr/bin/drawcraft

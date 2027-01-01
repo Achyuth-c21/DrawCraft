@@ -1,49 +1,202 @@
-# Build-only checks. No push to master/release, signing secrets or installation on the user's computer.
+# Linux-only release candidates. All artifacts are verified before collection;
+# this workflow does not sign or publish a release automatically.
 name: Linux package verification
 on:
   workflow_dispatch:
   push:
-    branches: [master, feat/25-cross-platform-packaging]
+    branches: [master]
     paths: ['packaging/**', 'assets/logo/**', 'apps/**', 'crates/**', 'Cargo.*', '.github/workflows/desktop-packaging.yml']
 permissions:
   contents: read
+
 jobs:
   linux:
+    name: Linux native ${{ matrix.arch }}
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
         include:
           - runner: ubuntu-24.04
             arch: x86_64
+            nfpm_asset: x86_64
             nfpm_sha256: 494554fc9105c0bcea5c5e8e6cb9b4ac155ff5b22f27501c9e9e8d8803ca1c15
           - runner: ubuntu-24.04-arm
-            arch: arm64
+            arch: aarch64
+            nfpm_asset: arm64
             nfpm_sha256: c8fbda66464c76d0dff238ac6edbca5d818c14b333a10611f7dd9a492b7cefde
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - name: Native build prerequisites on hosted runner
+      - name: Native build and packaging prerequisites
         env:
-          NFPM_ARCH: ${{ matrix.arch }}
+          NFPM_ASSET: ${{ matrix.nfpm_asset }}
           NFPM_SHA256: ${{ matrix.nfpm_sha256 }}
         run: |
           sudo apt-get update
-          sudo apt-get install -y binutils desktop-file-utils shared-mime-info pkg-config libwayland-dev libxkbcommon-dev libfontconfig1-dev libdbus-1-dev libx11-dev
+          sudo apt-get install -y binutils desktop-file-utils shared-mime-info pkg-config libwayland-dev libxkbcommon-dev libfontconfig1-dev libdbus-1-dev libx11-dev rpm zstd zsync squashfs-tools
           rustup update stable
-          # Verify the pinned nFPM release before running it in this build job.
           mkdir -p "$RUNNER_TEMP/nfpm"
-          curl -fLsS https://github.com/goreleaser/nfpm/releases/download/v2.49.2/nfpm_2.49.2_Linux_${NFPM_ARCH}.tar.gz -o "$RUNNER_TEMP/nfpm.tar.gz"
+          curl -fLsS --retry 3 "https://github.com/goreleaser/nfpm/releases/download/v2.49.2/nfpm_2.49.2_Linux_${NFPM_ASSET}.tar.gz" -o "$RUNNER_TEMP/nfpm.tar.gz"
           echo "$NFPM_SHA256  $RUNNER_TEMP/nfpm.tar.gz" | sha256sum -c -
           tar -xzf "$RUNNER_TEMP/nfpm.tar.gz" -C "$RUNNER_TEMP/nfpm" nfpm
           echo "$RUNNER_TEMP/nfpm" >> "$GITHUB_PATH"
-      - run: cargo +stable test --locked -j2 -p drawcraft_app -p drawcraft_engine -p drawcraft_storage -p drawcraft_cli -p drawcraft_export -p drawcraft_scene -p drawcraft_render -p drawcraft_math
-      - run: |
-          bash packaging/linux/package.sh
+      - name: Test all implemented crates
+        run: cargo +stable test --locked -j2 -p drawcraft_app -p drawcraft_engine -p drawcraft_storage -p drawcraft_cli -p drawcraft_export -p drawcraft_scene -p drawcraft_render -p drawcraft_math
+      - name: Build native Linux packages
+        run: |
+          bash packaging/linux/package.sh --formats "tar deb rpm archlinux appimage"
           bash packaging/linux/verify.sh target/packages/*.tar.gz
+      - name: Check packaged executables and metadata
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          cd target/packages
+          for file in *.deb; do
+            dpkg-deb -f "$file" Package Version Architecture
+            dpkg-deb -c "$file" > deb-contents.txt
+            grep 'usr/bin/drawcraft$' deb-contents.txt
+            grep 'usr/bin/drawcraft-cli$' deb-contents.txt
+          done
+          for file in *.rpm; do
+            rpm -K "$file"
+            rpm -qpl "$file" > rpm-contents.txt
+            grep -Fx /usr/bin/drawcraft rpm-contents.txt
+            grep -Fx /usr/bin/drawcraft-cli rpm-contents.txt
+          done
+          tar --zstd -tf ./*.pkg.tar.zst > arch-contents.txt
+          grep -E '(^|/)usr/bin/drawcraft$' arch-contents.txt
+          grep -E '(^|/)usr/bin/drawcraft-cli$' arch-contents.txt
+          grep -E '(^|/)\.PKGINFO$' arch-contents.txt
+          rm -f deb-contents.txt rpm-contents.txt arch-contents.txt
+          sha256sum ./*.deb ./*.rpm ./*.tar.gz ./*.pkg.tar.zst ./*.AppImage ./*.AppImage.zsync > "SHA256SUMS-linux-$ARCH.txt"
+          sha256sum -c "SHA256SUMS-linux-$ARCH.txt"
       - uses: actions/upload-artifact@v6
         with:
           name: drawcraft-linux-${{ matrix.arch }}
           path: target/packages/*
+          compression-level: 0
+          if-no-files-found: error
+
+  flatpak:
+    name: Linux Flatpak ${{ matrix.arch }}
+    needs: linux
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86_64
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v6
+        with:
+          name: drawcraft-linux-${{ matrix.arch }}
+          path: native
+      - name: Install Flatpak on the hosted runner
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y flatpak
+      - name: Build and verify Flatpak bundle
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          (cd native && sha256sum -c "SHA256SUMS-linux-$ARCH.txt")
+          mkdir -p target/flatpak
+          archive="$(find native -maxdepth 1 -name '*.tar.gz' -print -quit)"
+          test -n "$archive"
+          name="$(basename "$archive" .tar.gz)"
+          bash packaging/linux/package-flatpak.sh "$archive" "target/flatpak/$name.flatpak"
+          (cd target/flatpak && sha256sum ./*.flatpak > "SHA256SUMS-flatpak-$ARCH.txt")
+      - uses: actions/upload-artifact@v6
+        with:
+          name: drawcraft-flatpak-${{ matrix.arch }}
+          path: target/flatpak/*
+          compression-level: 0
+          if-no-files-found: error
+
+  linux-riscv64:
+    name: Linux RISC-V 64 (cross build)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_LINKER: riscv64-linux-gnu-gcc
+      PKG_CONFIG_SYSROOT_DIR: /
+      PKG_CONFIG_LIBDIR: /usr/lib/riscv64-linux-gnu/pkgconfig:/usr/share/pkgconfig
+      PKG_CONFIG_ALLOW_CROSS: "1"
+      QEMU_LD_PREFIX: /usr/riscv64-linux-gnu
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      # The sibling Craft releases use this pinned, public cross-toolchain
+      # setup to resolve matching Ubuntu amd64 and riscv64 sysroots.
+      - uses: storytold/craft-common-actions/actions/install-riscv64-cross@b765162b2b531f1398507175814d2a1c78c132e1
+      - name: Cross-build prerequisites and native packaging tools
+        run: |
+          sudo apt-get install -y libfontconfig1-dev:riscv64 shared-mime-info rpm
+          rustup update stable
+          rustup target add --toolchain stable riscv64gc-unknown-linux-gnu
+          mkdir -p "$RUNNER_TEMP/nfpm"
+          curl -fLsS --retry 3 https://github.com/goreleaser/nfpm/releases/download/v2.49.2/nfpm_2.49.2_Linux_x86_64.tar.gz -o "$RUNNER_TEMP/nfpm.tar.gz"
+          echo "494554fc9105c0bcea5c5e8e6cb9b4ac155ff5b22f27501c9e9e8d8803ca1c15  $RUNNER_TEMP/nfpm.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/nfpm.tar.gz" -C "$RUNNER_TEMP/nfpm" nfpm
+          echo "$RUNNER_TEMP/nfpm" >> "$GITHUB_PATH"
+      - name: Cross-compile desktop and CLI
+        run: cargo +stable build --locked --release --target riscv64gc-unknown-linux-gnu -j2 -p drawcraft_app -p drawcraft_cli
+      - name: Build and verify RISC-V packages under QEMU
+        run: |
+          bash packaging/linux/package.sh --arch riscv64 --bin-dir target/riscv64gc-unknown-linux-gnu/release --formats "tar deb rpm"
+          DRAWCRAFT_VERIFY_EMULATOR=qemu-riscv64 bash packaging/linux/verify.sh target/packages/*.tar.gz
+          dpkg-deb -f target/packages/*.deb Package Version Architecture
+          rpm -qp --qf '%{NAME} %{VERSION} %{ARCH}\n' target/packages/*.rpm
+          (cd target/packages && sha256sum ./*.deb ./*.rpm ./*.tar.gz > SHA256SUMS-linux-riscv64.txt)
+      - uses: actions/upload-artifact@v6
+        with:
+          name: drawcraft-linux-riscv64
+          path: target/packages/*
+          compression-level: 0
+          if-no-files-found: error
+
+  release-files:
+    name: Collect verified Linux release files
+    needs: [linux, flatpak, linux-riscv64]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v6
+        with:
+          pattern: drawcraft-*
+          merge-multiple: true
+          path: release
+      - name: Verify full release matrix
+        run: |
+          set -euo pipefail
+          cd release
+          for checks in SHA256SUMS-*.txt; do sha256sum -c "$checks"; done
+          for arch in x86_64 aarch64; do
+            for format in deb rpm tar.gz pkg.tar.zst AppImage AppImage.zsync flatpak; do
+              compgen -G "drawcraft-*-linux-$arch.$format" >/dev/null
+            done
+          done
+          for format in deb rpm tar.gz; do
+            compgen -G "drawcraft-*-linux-riscv64.$format" >/dev/null
+          done
+          # One manifest for the complete set of distributable binaries.
+          sha256sum drawcraft-* > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+      - uses: actions/upload-artifact@v6
+        with:
+          name: DrawCraft-verified-Linux-release
+          path: release/*
+          compression-level: 0
           if-no-files-found: error

@@ -25,17 +25,29 @@ package manager, verify the icon in Files, double-click a native drawing with th
 app closed and again while another unsaved drawing is open. Uninstallation should
 remove the OS registration but never user drawings or the Library.
 
-The workflow builds and verifies native Linux x86-64 and ARM64 RPM, DEB and
-tar.gz artifacts on master. It does not publish a release automatically.
+## GitHub release build matrix
 
-## Distribution roadmap
+The Linux-only GitHub workflow builds and verifies the same staged app and CLI
+for the distribution formats used by the sibling FigCraft and GridCraft releases:
 
-The FigCraft and GridCraft Linux release assets provide the reference matrix:
-x86-64/ARM64 AppImage (and zsync), DEB, RPM, Flatpak, Arch pkg.tar.zst, and
-tar.gz; RISC-V 64-bit DEB/RPM/tar.gz. DrawCraft currently verifies native
-DEB/RPM/tar.gz for x86-64 and ARM64 through CI. AppImage, Flatpak, Arch
-packaging and RISC-V cross-build/runtime testing still need their own
-verified builders; signed/OCI artifacts require separate signing and registry
-setup. Do not advertise these formats or architectures until the artifacts
-are built and tested. Windows/macOS and FreeBSD are outside the current
-Linux-only release scope.
+| CPU | Packages |
+| --- | --- |
+| x86-64 | DEB, RPM, tar.gz, AppImage + zsync, Arch pkg.tar.zst, Flatpak |
+| ARM64 (aarch64) | DEB, RPM, tar.gz, AppImage + zsync, Arch pkg.tar.zst, Flatpak |
+| RISC-V 64 | DEB, RPM, tar.gz |
+
+Native x86-64 and ARM64 tests run on their own hosted Ubuntu runners. RISC-V
+builds use a pinned cross-toolchain setup from the sibling Craft release
+infrastructure and run headless CLI/document smoke checks under QEMU.
+This does not claim native RISC-V desktop GPU/hardware testing. AppImage uses
+pinned official appimagetool/runtime digests, and the Flatpak bundle is
+installed and tested only on its disposable runner. Flatpak document access
+is granted to Documents, Downloads and Pictures; other files use portals.
+AppImage exposes the bundled CLI with `DrawCraft.AppImage cli --help` and makes
+no automatic changes to the user's desktop registration.
+
+Every package is an Actions artifact until all build and smoke checks pass.
+A final job collects the complete Linux package matrix and SHA-256 checksums.
+Publishing a GitHub Release, signing keys and OCI registries are separate
+release operations; do not claim signed or published artifacts merely because
+a build was configured. Windows/macOS and FreeBSD remain out of scope.
