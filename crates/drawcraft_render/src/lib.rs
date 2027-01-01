@@ -324,6 +324,60 @@ pub fn render_scene_view(
     Some(pixmap)
 }
 
+/// Construct the single shared segment path. Patterned shafts and solid
+/// heads are materialized as one outline so opacity is applied only once.
+fn segment_vector_path(
+    kind: ShapeKind,
+    points: &[Point],
+    style: ObjectStyle,
+) -> Option<(tiny_skia::Path, Option<Stroke>)> {
+    // The approved live arrowhead follows the actual final segment, not
+    // the jittered stroke samples. Patterned shafts use a solid head.
+    let head = (kind == ShapeKind::Arrow && points.len() >= 2).then(|| {
+        let segment = drawcraft_scene::segment::Segment {
+            start: points[points.len() - 2],
+            end: points[points.len() - 1],
+        };
+        let [a, b] = segment.arrow_wings();
+        [a, segment.end, b]
+    });
+    let points =
+        if kind == ShapeKind::Arrow && style.roughness != Roughness::Architect && points.len() >= 2
+        {
+            let mut rough = rough_path(&points[..points.len() - 1], style.roughness);
+            rough.push(*points.last().unwrap());
+            rough
+        } else {
+            rough_path(points, style.roughness)
+        };
+    if let Some(head) = head.filter(|_| style.line != LineStyle::Solid) {
+        // A single path-wide dash previously patterned the head as well.
+        // Stroke the patterned shaft and solid wings into one filled
+        // outline so their overlap receives opacity exactly once.
+        let mut outline = PathBuilder::new();
+        let mut shaft_stroke = styled_stroke(style);
+        if let Some(path) = segment_render::path(ShapeKind::Line, &points)
+            && let Some(dash) = shaft_stroke.dash.take()
+            && let Some(dashed) = path.dash(&dash, 1.)
+            && let Some(stroked) = dashed.stroke(&shaft_stroke, 1.)
+        {
+            outline.push_path(&stroked);
+        }
+        let head_stroke = styled_stroke(ObjectStyle {
+            line: LineStyle::Solid,
+            ..style
+        });
+        if let Some(path) = segment_render::path(ShapeKind::Line, &head)
+            && let Some(stroked) = path.stroke(&head_stroke, 1.)
+        {
+            outline.push_path(&stroked);
+        }
+        outline.finish().map(|path| (path, None))
+    } else {
+        segment_render::path(kind, &points).map(|path| (path, Some(styled_stroke(style))))
+    }
+}
+
 /// The same styled vector paths feed both canvas rasterization and SVG export.
 fn vector_paths(
     scene: &Scene,
@@ -335,54 +389,10 @@ fn vector_paths(
     let style = scene.style(shape.id);
     let ink = style.ink(color, fade);
     if shape.kind.is_segment() {
-        let points = scene.segment_points(shape);
-        // The approved live arrowhead follows the actual final segment, not
-        // the jittered stroke samples. Patterned shafts use a solid head.
-        let head = (shape.kind == ShapeKind::Arrow && points.len() >= 2).then(|| {
-            let segment = drawcraft_scene::segment::Segment {
-                start: points[points.len() - 2],
-                end: points[points.len() - 1],
-            };
-            let [a, b] = segment.arrow_wings();
-            [a, segment.end, b]
-        });
-        let points = if shape.kind == ShapeKind::Arrow
-            && style.roughness != Roughness::Architect
-            && points.len() >= 2
+        if let Some((path, stroke)) =
+            segment_vector_path(shape.kind, &scene.segment_points(shape), style)
         {
-            let mut rough = rough_path(&points[..points.len() - 1], style.roughness);
-            rough.push(*points.last().unwrap());
-            rough
-        } else {
-            rough_path(&points, style.roughness)
-        };
-        if let Some(head) = head.filter(|_| style.line != LineStyle::Solid) {
-            // A single path-wide dash previously patterned the head as well.
-            // Stroke the patterned shaft and solid wings into one filled
-            // outline so their overlap receives opacity exactly once.
-            let mut outline = PathBuilder::new();
-            let mut shaft_stroke = styled_stroke(style);
-            if let Some(path) = segment_render::path(ShapeKind::Line, &points)
-                && let Some(dash) = shaft_stroke.dash.take()
-                && let Some(dashed) = path.dash(&dash, 1.)
-                && let Some(stroked) = dashed.stroke(&shaft_stroke, 1.)
-            {
-                outline.push_path(&stroked);
-            }
-            let head_stroke = styled_stroke(ObjectStyle {
-                line: LineStyle::Solid,
-                ..style
-            });
-            if let Some(path) = segment_render::path(ShapeKind::Line, &head)
-                && let Some(stroked) = path.stroke(&head_stroke, 1.)
-            {
-                outline.push_path(&stroked);
-            }
-            if let Some(path) = outline.finish() {
-                emit(path, ink, None, Transform::identity());
-            }
-        } else if let Some(path) = segment_render::path(shape.kind, &points) {
-            emit(path, ink, Some(styled_stroke(style)), Transform::identity());
+            emit(path, ink, stroke, Transform::identity());
         }
         return;
     }
@@ -569,6 +579,85 @@ pub fn render_local_content_styled(
             (style, 1.),
         ),
         _ => return None,
+    }
+    Some((pixmap, extent))
+}
+
+/// Rasterize the shared arrow outline as a local white coverage mask.
+/// The live GPU painter may tint this once; separate shaft/head strokes
+/// cannot correctly composite a translucent arrow at their intersection.
+/// Points and returned bounds are relative to the caller's arrow origin.
+pub fn render_arrow_mask(
+    points: &[Point],
+    style: ObjectStyle,
+    density: f32,
+    max_side: u32,
+) -> Option<(Pixmap, Rect)> {
+    // The local drawing geometry must fit tiny-skia's f32 path coordinates.
+    // Huge or collapsed invalid projections must not allocate a mask.
+    if !density.is_finite()
+        || density <= 0.
+        || max_side < 4
+        || points.len() < 2
+        || points
+            .iter()
+            .any(|p| !(p.x as f32).is_finite() || !(p.y as f32).is_finite())
+    {
+        return None;
+    }
+    let (path, stroke) = segment_vector_path(ShapeKind::Arrow, points, style)?;
+    // The materialized stroke gives its allocation bounds. Rasterize the
+    // original path with the same transform-aware stroke operation as saved
+    // arrows; pre-filling the local outline changes antialias edge rounding.
+    let bounds = if let Some(stroke) = &stroke {
+        path.stroke(stroke, 1.)?.bounds()
+    } else {
+        path.bounds()
+    };
+    let max_side = max_side.min(4096);
+    let span = bounds.width().max(bounds.height());
+    if !span.is_finite() || span <= 0. {
+        return None;
+    }
+    // Reserve one physical pixel around the stroked outline and one for
+    // rounding its bounds outward. Align the local mask to whole pixels so
+    // native-density integer translations do not filter antialiased edges twice.
+    let density = density.min((max_side - 3) as f32 / span);
+    if !density.is_finite() || density <= 0. {
+        return None;
+    }
+    let d = f64::from(density);
+    let left = (f64::from(bounds.left()) * d).floor() - 1.;
+    let top = (f64::from(bounds.top()) * d).floor() - 1.;
+    let right = (f64::from(bounds.right()) * d).ceil() + 1.;
+    let bottom = (f64::from(bounds.bottom()) * d).ceil() + 1.;
+    let width = ((right - left) as u32).clamp(1, max_side);
+    let height = ((bottom - top) as u32).clamp(1, max_side);
+    let origin = Point::new(left / d, top / d);
+    let extent = Rect::from_origin_size(
+        origin,
+        (
+            f64::from(width) / f64::from(density),
+            f64::from(height) / f64::from(density),
+        ),
+    );
+    let mut pixmap = Pixmap::new(width, height)?;
+    let mut paint = Paint::default();
+    paint.set_color_rgba8(255, 255, 255, 255);
+    paint.anti_alias = true;
+    // render_scene_view shifts world points before constructing the stroke.
+    // Use that same coordinate order for exact raster coverage; translating a
+    // prebuilt f32 path slightly changes rounding at shallow arrowhead edges.
+    let shifted: Vec<_> = points
+        .iter()
+        .map(|p| Point::new(p.x - origin.x, p.y - origin.y))
+        .collect();
+    let (path, stroke) = segment_vector_path(ShapeKind::Arrow, &shifted, style)?;
+    let matrix = Transform::from_scale(density, density);
+    if let Some(stroke) = stroke {
+        pixmap.stroke_path(&path, &paint, &stroke, matrix, None);
+    } else {
+        pixmap.fill_path(&path, &paint, FillRule::Winding, matrix, None);
     }
     Some((pixmap, extent))
 }

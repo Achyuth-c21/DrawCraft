@@ -70,6 +70,142 @@ fn image_texture_pixels(
     })
 }
 
+/// One opaque alpha mask for a translucent arrow's complete stroke. The
+/// shared CPU geometry unions shaft and head before applying the object's
+/// actual color/opacity, instead of repeatedly blending their intersection.
+struct ArrowMask {
+    points: Vec<Point>,
+    geometry: ObjectStyle,
+    density: f32,
+    dpi: f32,
+    limit: u32,
+    bounds: CanvasRect,
+    texture: egui::TextureHandle,
+}
+
+#[derive(Default)]
+struct ArrowMasks {
+    entries: std::collections::HashMap<u64, ArrowMask>,
+}
+
+impl ArrowMasks {
+    /// Preserve opaque arrows on the existing zero-upload vector path.
+    /// A local mask is needed only when their overlapping strokes have alpha.
+    fn paint(
+        &mut self,
+        ui: &egui::Ui,
+        view: View,
+        id: u64,
+        points: &[Point],
+        style: ObjectStyle,
+        theme: Color32,
+    ) -> bool {
+        let ink = style.ink(theme.to_srgba_unmultiplied(), 1.);
+        if ink[3] == 255 || ink[3] == 0 {
+            self.entries.remove(&id);
+            return ink[3] == 0;
+        }
+        let Some(&origin) = points.first() else {
+            return true;
+        };
+        // Translation and tint are applied by the quad, not by rasterization.
+        // Reuse the same coverage pixels throughout a rigid drag or color edit.
+        let geometry = ObjectStyle {
+            width: style.width,
+            line: style.line,
+            roughness: style.roughness,
+            rounded: style.rounded,
+            ..Default::default()
+        };
+        let limit = ui.input(|i| u32::try_from(i.max_texture_side).unwrap_or(u32::MAX));
+        let dpi = ui.ctx().pixels_per_point();
+        let current_density = view.density(dpi);
+        let density = if view.live_zoom {
+            self.entries
+                .get(&id)
+                .filter(|mask| mask.dpi == dpi && mask.limit == limit)
+                .map_or(current_density, |mask| mask.density)
+        } else {
+            current_density
+        };
+        if !self.entries.get(&id).is_some_and(|mask| {
+            mask.geometry == geometry
+                && mask.density == density
+                && mask.dpi == dpi
+                && mask.limit == limit
+                && mask.points.len() == points.len()
+                && mask.points.iter().zip(points).all(|(local, world)| {
+                    local.x == world.x - origin.x && local.y == world.y - origin.y
+                })
+        }) {
+            // Allocate relative points only when geometry really changes.
+            let relative: Vec<_> = points
+                .iter()
+                .map(|p| Point::new(p.x - origin.x, p.y - origin.y))
+                .collect();
+            let Some((pixmap, bounds)) =
+                drawcraft_render::render_arrow_mask(&relative, geometry, density, limit)
+            else {
+                self.entries.remove(&id);
+                return false;
+            };
+            let pixels = egui::ColorImage::from_rgba_premultiplied(
+                [pixmap.width() as usize, pixmap.height() as usize],
+                pixmap.data(),
+            );
+            let texture = if let Some(mut previous) = self.entries.remove(&id) {
+                // Change geometry pixels without creating a fresh handle.
+                previous.texture.set(pixels, egui::TextureOptions::LINEAR);
+                previous.texture
+            } else {
+                ui.ctx().load_texture(
+                    "drawcraft.arrow-coverage",
+                    pixels,
+                    egui::TextureOptions::LINEAR,
+                )
+            };
+            self.entries.insert(
+                id,
+                ArrowMask {
+                    points: relative,
+                    geometry,
+                    density,
+                    dpi,
+                    limit,
+                    bounds,
+                    texture,
+                },
+            );
+        }
+        if let Some(mask) = self.entries.get(&id) {
+            let bounds = mask.bounds + (origin - Point::ZERO);
+            let min = view.project(Point::new(bounds.x0, bounds.y0));
+            let max = view.project(Point::new(bounds.x1, bounds.y1));
+            if min.is_finite() && max.is_finite() {
+                // One quad multiplies the union coverage by the requested
+                // premultiplied color, so shaft/head overlap cannot darken it.
+                ui.painter().with_clip_rect(view.screen).image(
+                    mask.texture.id(),
+                    Rect::from_min_max(min, max),
+                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1., 1.)),
+                    rgba(ink),
+                );
+            }
+            return true;
+        }
+        false
+    }
+
+    /// Keep only masks for objects still in the current scene.
+    fn retain_scene(&mut self, scene: &drawcraft_scene::Scene) {
+        if !self.entries.is_empty() {
+            let ids: std::collections::HashSet<_> =
+                scene.shapes().iter().map(|shape| shape.id).collect();
+            self.entries.retain(|id, _| ids.contains(id));
+        }
+    }
+}
+
 /// Reuse stationary layers for a selected object; an image additionally retains its pixel texture.
 #[derive(Default)]
 pub(super) struct InteractionOverlay {
@@ -81,6 +217,8 @@ pub(super) struct InteractionOverlay {
     // does not require new pixels, but a smaller display copy can recover.
     image_limit: u32,
     content: Option<LocalContent>,
+    // Translucent arrow heads share one object coverage mask.
+    arrow_masks: ArrowMasks,
     // During one horizontal resize, source text and font family stay constant.
     native_reflow: Option<(u64, bool)>,
     below: Option<egui::TextureHandle>,
@@ -249,11 +387,18 @@ impl InteractionOverlay {
             false
         };
         // Direct GPU vectors for simple objects and bounded local textures for content.
+        self.arrow_masks.entries.retain(|id, _| *id == shape.id);
         if shape.kind.is_segment() {
             self.image = None;
             self.content = None;
             let points = engine.scene().segment_points(shape);
-            paint_segment_styled(&painter, view, shape.kind, &points, color, style);
+            if shape.kind != ShapeKind::Arrow
+                || !self
+                    .arrow_masks
+                    .paint(ui, view, shape.id, &points, style, color)
+            {
+                paint_segment_styled(&painter, view, shape.kind, &points, color, style);
+            }
             draw_layer(&self.above);
             paint_segment_handles(&painter, view, &points, color);
         } else {
@@ -404,12 +549,14 @@ pub(super) struct NavigationOverlay {
     key: Option<(u64, Color32, bool, bool, u32, u32)>,
     // Text/table entries remember whether their local pixels contain erase fade.
     textures: std::collections::HashMap<u64, (egui::TextureHandle, (f64, f64), bool)>,
+    arrow_masks: ArrowMasks,
 }
 
 impl NavigationOverlay {
     /// Release temporary content pixels after the gesture; regular editing uses its own cache.
     pub(super) fn clear(&mut self) {
         self.textures.clear();
+        self.arrow_masks.entries.clear();
         self.key = None;
     }
 
@@ -445,7 +592,10 @@ impl NavigationOverlay {
             dpi.to_bits(),
         );
         if self.key != Some(key) {
-            self.clear();
+            self.textures.clear();
+            // Unlike text layout, the arrow mask key uses relative geometry,
+            // so a scene revision alone does not invalidate unchanged pixels.
+            self.arrow_masks.retain_scene(scene);
             self.key = Some(key);
         }
         let painter = ui.painter().with_clip_rect(view.screen);
@@ -477,14 +627,14 @@ impl NavigationOverlay {
                     paint_pen_styled(&painter, view, scene.pen_points(shape), color, style)
                 }
                 ShapeKind::Line | ShapeKind::Arrow => {
-                    paint_segment_styled(
-                        &painter,
-                        view,
-                        shape.kind,
-                        &scene.segment_points(shape),
-                        color,
-                        style,
-                    );
+                    let points = scene.segment_points(shape);
+                    if shape.kind != ShapeKind::Arrow
+                        || !self
+                            .arrow_masks
+                            .paint(ui, view, shape.id, &points, style, color)
+                    {
+                        paint_segment_styled(&painter, view, shape.kind, &points, color, style);
+                    }
                 }
                 ShapeKind::Rectangle | ShapeKind::Triangle | ShapeKind::Circle => {
                     paint_area_styled(&painter, view, shape, color, style);
@@ -2119,6 +2269,69 @@ mod stability_mesh_tests {
             egui::epaint::Primitive::Mesh(mesh) => mesh.vertices.iter().all(|v| v.pos.is_finite()),
             _ => true,
         }));
+    }
+
+    /// Actual live translucency uses one bounded texture quad, and a rigid
+    /// translation or color change must not upload fresh coverage pixels.
+    #[test]
+    fn translucent_arrow_mask_reuses_pixels_during_move_and_tint() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(800., 600.));
+        let mut masks = ArrowMasks::default();
+        let points = [Point::new(20., 50.), Point::new(100., 50.)];
+        let style = ObjectStyle {
+            stroke: Some([0, 0, 255, 255]),
+            width: 12.,
+            opacity: 50,
+            ..Default::default()
+        };
+        let mut frame = |points: &[Point], style: ObjectStyle| {
+            let out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| assert!(masks.paint(ui, screen.into(), 1, points, style, Color32::BLACK)),
+            );
+            (out, masks.entries[&1].texture.id())
+        };
+        let (mut first, id) = frame(&points, style);
+        let uploads = first
+            .textures_delta
+            .set
+            .get(&id)
+            .expect("first arrow mask upload");
+        assert_eq!(uploads.len(), 1);
+        let egui::ImageData::Color(image) = &uploads[0].image;
+        assert!(image.resolution()[0] < 150 && image.resolution()[1] < 50);
+        assert!(image.pixels().iter().any(|p| p.a() == 255));
+        assert!(
+            image
+                .pixels()
+                .iter()
+                .all(|p| p.r() == p.a() && p.g() == p.a() && p.b() == p.a())
+        );
+        assert!(first.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Mesh(mesh)
+            if mesh.texture_id == id && mesh.vertices.iter().all(|v| v.color == rgba(style.ink([0,0,0,255],1.))))));
+        first.textures_delta.clear();
+        let moved = [Point::new(40., 65.), Point::new(120., 65.)];
+        let (mut translated, moved_id) = frame(&moved, style);
+        assert_eq!(id, moved_id);
+        assert!(!translated.textures_delta.set.contains_key(&id));
+        translated.textures_delta.clear();
+        let tint = ObjectStyle {
+            opacity: 30,
+            ..style
+        };
+        let (mut recolored, tint_id) = frame(&moved, tint);
+        assert_eq!(id, tint_id);
+        assert!(!recolored.textures_delta.set.contains_key(&id));
+        recolored.textures_delta.clear();
+        let changed = [moved[0], Point::new(145., 80.)];
+        let (mut resized, resized_id) = frame(&changed, tint);
+        assert_eq!(id, resized_id);
+        assert!(resized.textures_delta.set.contains_key(&id));
+        resized.textures_delta.clear();
     }
 
     /// Valid thin world geometry can become a collinear closed polygon when

@@ -63,6 +63,79 @@ mod tests {
     use crate::render_shapes;
     use drawcraft_scene::Scene;
 
+    /// The opaque local coverage texture must contain the same union as
+    /// ordinary saved-arrow rendering, including patterned shafts.
+    #[test]
+    fn local_arrow_mask_matches_committed_stroke_coverage() {
+        use drawcraft_scene::{ObjectStyle, style::LineStyle};
+        let points = [Point::new(0., 0.), Point::new(80., 0.)];
+        for line in [LineStyle::Solid, LineStyle::Dashed, LineStyle::Dotted] {
+            let style = ObjectStyle {
+                width: 12.,
+                line,
+                stroke: Some([255; 4]),
+                ..Default::default()
+            };
+            let (mask, bounds) = crate::render_arrow_mask(&points, style, 1., 4096).unwrap();
+            let mut scene = Scene::default();
+            let shape = scene
+                .add_segment(
+                    ShapeKind::Arrow,
+                    Segment {
+                        start: points[0],
+                        end: points[1],
+                    },
+                )
+                .unwrap();
+            assert!(scene.set_style(shape.id, style));
+            let expected = crate::render_scene_view(
+                &scene,
+                None,
+                None,
+                crate::RenderViewport {
+                    width: mask.width(),
+                    height: mask.height(),
+                    pixels_per_point: 1.,
+                    origin: bounds.origin(),
+                },
+                [255; 4],
+            )
+            .unwrap();
+            let differences: Vec<_> = mask
+                .pixels()
+                .iter()
+                .zip(expected.pixels())
+                .enumerate()
+                .filter_map(|(i, (a, b))| (a != b).then_some((i, a.alpha(), b.alpha())))
+                .collect();
+            println!(
+                "{line:?}: {} different pixels of {}, max alpha difference {}, examples {:?}",
+                differences.len(),
+                mask.pixels().len(),
+                differences
+                    .iter()
+                    .map(|(_, a, b)| a.abs_diff(*b))
+                    .max()
+                    .unwrap_or(0),
+                &differences[..differences.len().min(8)]
+            );
+            assert!(differences.is_empty(), "{line:?} coverage pixels differ");
+            // Existing display limits cap a long arrow's temporary pixels,
+            // not the source path or the user's saved geometry.
+            let (small, _) = crate::render_arrow_mask(&points, style, 5., 32).unwrap();
+            assert!(small.width() <= 32 && small.height() <= 32);
+        }
+        assert!(
+            crate::render_arrow_mask(
+                &[Point::ZERO, Point::new(1e200, 0.)],
+                ObjectStyle::default(),
+                1.,
+                4096
+            )
+            .is_none()
+        );
+    }
+
     /// Patterned shafts retain the solid head used in the live canvas.
     /// Draw the stroke once so the head/shaft overlap cannot darken opacity.
     #[test]
