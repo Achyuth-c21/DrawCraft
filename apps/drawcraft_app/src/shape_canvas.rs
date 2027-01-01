@@ -2755,6 +2755,80 @@ mod tests {
         assert!(image.pixel(border_x, border_y).unwrap().alpha() > 0);
     }
 
+    /// Completing an asynchronous image import during a text edit must commit
+    /// the draft separately and keep the imported image selected.
+    #[test]
+    fn image_import_finishes_text_before_selecting_image() {
+        let mut canvas = ShapeCanvas::default();
+        let note = canvas
+            .engine
+            .add_text(
+                "Original".into(),
+                drawcraft_scene::Rect::new(100., 100., 250., 130.),
+            )
+            .unwrap();
+        canvas.text_editor = Some(super::TextEditor::existing(note, "Edited", false));
+        let asset = drawcraft_scene::ImageAsset::from_rgba(1, 1, vec![255; 4]).unwrap();
+        canvas.add_image(asset, drawcraft_scene::Rect::new(300., 300., 340., 340.));
+        assert!(canvas.text_editor.is_none());
+        assert_eq!(canvas.engine.scene().text(note.id), Some("Edited"));
+        let selected = canvas.engine.selected().unwrap();
+        assert!(canvas.engine.scene().image(selected).is_some());
+        assert!(canvas.engine.undo());
+        assert!(canvas.engine.scene().image(selected).is_none());
+        assert_eq!(canvas.engine.scene().text(note.id), Some("Edited"));
+        assert!(canvas.engine.undo());
+        assert_eq!(canvas.engine.scene().text(note.id), Some("Original"));
+        assert!(canvas.engine.redo() && canvas.engine.redo());
+        assert!(canvas.engine.scene().image(selected).is_some());
+    }
+
+    /// Completing a delayed image import must also finish an active table
+    /// transaction so undoing the image cannot discard a cell edit.
+    #[test]
+    fn image_import_finishes_table_transaction() {
+        let mut canvas = ShapeCanvas::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(800., 600.));
+        let shape = canvas
+            .engine
+            .add_table(2, 2, drawcraft_scene::Rect::new(100., 100., 260., 190.))
+            .unwrap();
+        let cell = canvas
+            .engine
+            .scene()
+            .table(shape.id)
+            .unwrap()
+            .cell_bounds(shape.bounds, 0, 0)
+            .unwrap();
+        canvas.table_editor =
+            TableEditor::new(&canvas.engine, shape, cell.center(), canvas.view(screen));
+        assert!(canvas.table_editor.is_some());
+        canvas.engine.begin_table_edit();
+        assert!(canvas.engine.edit_table_cell(
+            shape.id,
+            0,
+            0,
+            "Cell".into(),
+            drawcraft_render::measure_text
+        ));
+        let asset = drawcraft_scene::ImageAsset::from_rgba(1, 1, vec![255; 4]).unwrap();
+        canvas.add_image(asset, drawcraft_scene::Rect::new(300., 300., 340., 340.));
+        assert!(canvas.table_editor.is_none());
+        let selected = canvas.engine.selected().unwrap();
+        assert!(canvas.engine.scene().image(selected).is_some());
+        assert!(canvas.engine.undo());
+        assert!(canvas.engine.scene().image(selected).is_none());
+        assert_eq!(
+            canvas.engine.scene().table(shape.id).unwrap().cell(0, 0),
+            Some("Cell")
+        );
+        assert!(canvas.engine.undo());
+        assert_eq!(
+            canvas.engine.scene().table(shape.id).unwrap().cell(0, 0),
+            Some("")
+        );
+    }
+
     /// All ordinary shape previews keep the same background texture during a drag.
     #[test]
     fn area_drafts_reuse_canvas_texture() {
