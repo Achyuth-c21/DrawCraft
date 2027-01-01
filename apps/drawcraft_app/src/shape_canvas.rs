@@ -1259,12 +1259,14 @@ impl ShapeCanvas {
                     // Retain navigation pixels only at the same display density.
                     ui.ctx().pixels_per_point(),
                 ));
-        if (vector_only || (navigation && !self.engine.is_shape_drawing()))
+        // Erase marks only change temporary opacity. The ordered live painter
+        // retains unmarked content and refreshes the local raster of a newly
+        // faded text/table instead of repeatedly uploading the canvas.
+        if (vector_only
+            || self.engine.erase_preview_revision().is_some()
+            || (navigation && !self.engine.is_shape_drawing()))
             && self.text_editor.is_none()
             && self.table_editor.is_none()
-            // The vector painter can fade marked geometry directly. Mixed content
-            // still follows the existing raster eraser path for exact composition.
-            && (vector_only || self.engine.erase_marks().is_empty())
         {
             self.interaction_overlay.clear();
             self.navigation_overlay.preview_style = preview;
@@ -3723,6 +3725,84 @@ mod stability_metadata_paint_tests {
 mod stability_collective_paint_tests {
     use super::*;
     use drawcraft_scene::{ImageAsset, Rect as WorldRect, Scene, table::Table};
+
+    /// Marking mixed content during an eraser sweep should not rebuild and
+    /// upload the entire viewport for every newly faded object.
+    #[test]
+    fn mixed_eraser_marks_only_refresh_local_content() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280., 800.));
+        let mut scene = Scene::default();
+        scene
+            .add_shape(ShapeKind::Rectangle, WorldRect::new(100., 100., 170., 170.))
+            .unwrap();
+        scene
+            .add_text("Note $V=IR$".into(), WorldRect::new(250., 100., 420., 150.))
+            .unwrap();
+        let table = scene
+            .add_table(
+                Table::new(2, 2).unwrap(),
+                WorldRect::new(500., 100., 700., 180.),
+            )
+            .unwrap();
+        scene.set_cell(table.id, 0, 0, "text".into());
+        scene
+            .add_image(
+                ImageAsset::from_rgba(16, 16, vec![255; 1024]).unwrap(),
+                WorldRect::new(800., 100., 900., 170.),
+            )
+            .unwrap();
+        let original = scene.clone();
+        let mut canvas = ShapeCanvas::default();
+        canvas.open_document(scene).unwrap();
+        let frame = |canvas: &mut ShapeCanvas| {
+            let start = std::time::Instant::now();
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| canvas.paint(ui, screen, Color32::BLACK),
+            );
+            let pixels = out
+                .textures_delta
+                .set
+                .values()
+                .flat_map(|values| values.iter())
+                .map(|delta| {
+                    let [w, h] = delta.image.resolution();
+                    w * h
+                })
+                .sum::<usize>();
+            out.textures_delta.clear();
+            let _ = ctx.tessellate(out.shapes, out.pixels_per_point);
+            (start.elapsed().as_secs_f64() * 1000., pixels)
+        };
+        let _ = frame(&mut canvas);
+        canvas.engine.begin_erase(Point::new(130., 130.));
+        let warm = frame(&mut canvas);
+        let mut samples = Vec::new();
+        for point in [
+            Point::new(300., 125.),
+            Point::new(550., 120.),
+            Point::new(850., 125.),
+        ] {
+            canvas.engine.pause_erase();
+            canvas.engine.erase_to(point);
+            samples.push(frame(&mut canvas));
+        }
+        assert_eq!(canvas.engine.erase_marks().len(), 4);
+        assert_eq!(canvas.engine.scene(), &original);
+        println!("mixed eraser warmup {warm:?}, subsequent marks {samples:?}");
+        assert!(
+            samples.iter().all(|(_, pixels)| *pixels < 1280 * 800),
+            "marked object must not upload a viewport-sized raster"
+        );
+        canvas.engine.finish_erase();
+        assert!(canvas.engine.scene().shapes().is_empty());
+        assert!(canvas.engine.undo());
+        assert_eq!(canvas.engine.scene(), &original);
+    }
 
     /// A rigid collective move cannot change individual text/table/image content dimensions.
     /// The existing per-object textures should upload once when the live painter starts,

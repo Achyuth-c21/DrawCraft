@@ -103,8 +103,9 @@ pub struct Engine {
     table_drag: Option<TableDrag>,
     // Last pressed eraser sample bridges gaps between fast pointer events.
     erase_anchor: Option<Point>,
-    // Keep a reversible set of marked objects until the eraser stroke is released.
-    erase_active: bool,
+    // The scene remains unchanged during a reversible erase stroke. Retain
+    // its starting revision for reusable local preview textures.
+    erase_start_revision: Option<u64>,
     erase_marks: std::collections::HashSet<u64>,
 }
 

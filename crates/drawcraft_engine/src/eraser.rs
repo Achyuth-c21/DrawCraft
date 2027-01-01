@@ -34,6 +34,12 @@ impl Engine {
         &self.erase_marks
     }
 
+    /// The document is unchanged until release. Reuse content pixels at the
+    /// starting revision while visual marks advance the ordinary render revision.
+    pub fn erase_preview_revision(&self) -> Option<u64> {
+        self.erase_start_revision
+    }
+
     /// Begin a reversible stroke: the object remains alive, but its visual opacity changes.
     pub fn begin_erase(&mut self, point: Point) {
         self.cancel_erase();
@@ -42,7 +48,7 @@ impl Engine {
         }
         self.cancel_shape();
         self.clear_selection();
-        self.erase_active = true;
+        self.erase_start_revision = Some(self.revision);
         self.erase_anchor = Some(point);
         if self.mark_erase(point) {
             self.revision = self.revision.wrapping_add(1);
@@ -51,7 +57,7 @@ impl Engine {
 
     /// Fill gaps between mouse events without deleting objects until release.
     pub fn erase_to(&mut self, point: Point) {
-        if !point.is_finite() || !self.erase_active {
+        if !point.is_finite() || self.erase_start_revision.is_none() {
             return;
         }
         let Some(start) = self.erase_anchor.replace(point) else {
@@ -94,7 +100,7 @@ impl Engine {
 
     /// Release commits every marked object in one gesture.
     pub fn finish_erase(&mut self) {
-        self.erase_active = false;
+        self.erase_start_revision = None;
         self.erase_anchor = None;
         if self.erase_marks.is_empty() {
             return;
@@ -113,7 +119,7 @@ impl Engine {
 
     /// Escape, tool change or loss of focus restores all faded objects.
     pub fn cancel_erase(&mut self) {
-        self.erase_active = false;
+        self.erase_start_revision = None;
         self.erase_anchor = None;
         if !self.erase_marks.is_empty() {
             self.erase_marks.clear();

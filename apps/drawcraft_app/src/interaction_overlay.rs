@@ -261,7 +261,7 @@ impl InteractionOverlay {
                 ShapeKind::Image => {
                     self.content = None;
                     if let Some((_, texture)) = &self.image {
-                        painter.add(tinted_image_mesh(shape, view, texture.id(), style.opacity));
+                        painter.add(tinted_image_mesh(shape, view, texture.id(), f32::from(style.opacity) / 100.));
                     }
                 }
                 ShapeKind::Text
@@ -401,8 +401,9 @@ pub(super) struct NavigationOverlay {
     // Rigid collective moves share their press-time local content. The boolean
     // distinguishes this gesture from ordinary navigation at the same revision.
     // Display DPI (unlike camera zoom) can change mid-gesture and must refresh local pixels.
-    key: Option<(u64, Color32, bool, u32, u32)>,
-    textures: std::collections::HashMap<u64, (egui::TextureHandle, (f64, f64))>,
+    key: Option<(u64, Color32, bool, bool, u32, u32)>,
+    // Text/table entries remember whether their local pixels contain erase fade.
+    textures: std::collections::HashMap<u64, (egui::TextureHandle, (f64, f64), bool)>,
 }
 
 impl NavigationOverlay {
@@ -415,7 +416,7 @@ impl NavigationOverlay {
     /// Vector/image-only navigation is already final-quality, so do not fall back
     /// to an expensive full-canvas repaint just because the user's fingers stopped.
     pub(super) fn can_keep(&self, engine: &Engine, color: Color32, limit: u32, dpi: f32) -> bool {
-        self.key == Some((engine.revision(), color, false, limit, dpi.to_bits()))
+        self.key == Some((engine.revision(), color, false, false, limit, dpi.to_bits()))
             && engine
                 .scene()
                 .shapes()
@@ -429,15 +430,17 @@ impl NavigationOverlay {
         // Moving a group only translates text/table/image content, while vector
         // paths (including refreshed connectors) use current geometry every frame.
         let collective = engine.collective_move_revision();
+        let erasing = engine.erase_preview_revision();
         // A backend limit or display-density change invalidates temporary pixels.
         // Do not key on camera zoom: those textures intentionally survive each
         // navigation gesture, but the previous key missed OS DPI changes entirely.
         let limit = ui.input(|i| u32::try_from(i.max_texture_side).unwrap_or(u32::MAX));
         let dpi = ui.ctx().pixels_per_point();
         let key = (
-            collective.unwrap_or_else(|| engine.revision()),
+            collective.or(erasing).unwrap_or_else(|| engine.revision()),
             color,
             collective.is_some(),
+            erasing.is_some(),
             limit,
             dpi.to_bits(),
         );
@@ -462,7 +465,9 @@ impl NavigationOverlay {
             // The raster eraser fades marked objects to 30% until release. Resolve
             // the same stroke and fill alpha exactly once in this temporary style
             // so live geometry can fade without touching scene data or undo history.
-            if engine.erase_marks().contains(&shape.id) {
+            let marked = engine.erase_marks().contains(&shape.id);
+            let image_opacity = f32::from(style.opacity) / 100. * if marked { 0.3 } else { 1. };
+            if marked {
                 style.stroke = Some(style.ink(color.to_srgba_unmultiplied(), 0.3));
                 style.fill = style.background(0.3);
                 style.opacity = 100;
@@ -487,9 +492,10 @@ impl NavigationOverlay {
                 ShapeKind::Image | ShapeKind::Text | ShapeKind::Table => {
                     // Images retain original pixels; text and table textures are bounded
                     // per object, never a full-canvas allocation per scroll event.
-                    if let std::collections::hash_map::Entry::Vacant(entry) =
-                        self.textures.entry(shape.id)
-                    {
+                    let refresh = self.textures.get(&shape.id).is_none_or(|(_, _, faded)| {
+                        shape.kind != ShapeKind::Image && *faded != marked
+                    });
+                    if refresh {
                         let content = if shape.kind == ShapeKind::Image {
                             scene
                                 .image(shape.id)
@@ -498,9 +504,10 @@ impl NavigationOverlay {
                         } else {
                             // Modest supersampling keeps nearby content readable during the gesture.
                             let density = (view.density(dpi) * 1.5).max(1.);
-                            drawcraft_render::render_local_content(
+                            drawcraft_render::render_local_content_styled(
                                 scene,
                                 shape,
+                                style,
                                 density,
                                 color.to_array(),
                                 limit,
@@ -514,26 +521,40 @@ impl NavigationOverlay {
                             })
                         };
                         if let Some((image, extent)) = content {
-                            entry.insert((
-                                ui.ctx().load_texture(
-                                    "drawcraft.navigation-content",
-                                    image,
-                                    egui::TextureOptions::LINEAR,
-                                ),
-                                extent,
-                            ));
+                            if let Some((texture, old_extent, faded)) =
+                                self.textures.get_mut(&shape.id)
+                            {
+                                // A newly marked text/table needs only its own
+                                // faded pixels, with the existing handle intact.
+                                texture.set(image, egui::TextureOptions::LINEAR);
+                                *old_extent = extent;
+                                *faded = marked;
+                            } else {
+                                self.textures.insert(
+                                    shape.id,
+                                    (
+                                        ui.ctx().load_texture(
+                                            "drawcraft.navigation-content",
+                                            image,
+                                            egui::TextureOptions::LINEAR,
+                                        ),
+                                        extent,
+                                        marked,
+                                    ),
+                                );
+                            }
                         }
                     }
-                    if let Some((texture, extent)) = self.textures.get(&shape.id) {
+                    if let Some((texture, extent, _)) = self.textures.get(&shape.id) {
                         let padded = Shape {
                             bounds: CanvasRect::from_center_size(b.center(), *extent),
                             ..shape
                         };
                         // Local content already includes opacity; only original image pixels need tint.
                         let opacity = if shape.kind == ShapeKind::Image {
-                            style.opacity
+                            image_opacity
                         } else {
-                            100
+                            1.
                         };
                         painter.add(tinted_image_mesh(padded, view, texture.id(), opacity));
                     }
@@ -941,11 +962,11 @@ fn tinted_image_mesh(
     shape: Shape,
     view: View,
     texture: egui::TextureId,
-    opacity: u8,
+    opacity: f32,
 ) -> egui::Mesh {
     let mut mesh = image_mesh(shape, view, texture);
     for vertex in &mut mesh.vertices {
-        vertex.color = Color32::WHITE.gamma_multiply(f32::from(opacity) / 100.);
+        vertex.color = Color32::WHITE.gamma_multiply(opacity);
     }
     mesh
 }
@@ -1790,6 +1811,109 @@ mod tests {
                 .all(|n| *n <= 2048)
         );
         assert_eq!(engine.scene().shapes()[0], shape);
+    }
+
+    /// Mixed erase previews preserve the image's existing opacity multiplied
+    /// by the fade, and newly marked text gets only a local faded raster.
+    #[test]
+    fn mixed_erase_preview_preserves_fade_and_cancels_without_document_change() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(800., 600.));
+        let view = View::from(screen);
+        let mut scene = drawcraft_scene::Scene::default();
+        let image = scene
+            .add_image(
+                ImageAsset::from_rgba(4, 4, vec![255; 64]).unwrap(),
+                CanvasRect::new(100., 100., 200., 200.),
+            )
+            .unwrap();
+        let text = scene
+            .add_text(
+                "Note $V=IR$".into(),
+                CanvasRect::new(300., 100., 450., 150.),
+            )
+            .unwrap();
+        scene.set_style(
+            image.id,
+            ObjectStyle {
+                opacity: 50,
+                ..Default::default()
+            },
+        );
+        let original_style = ObjectStyle {
+            stroke: Some([200, 30, 60, 255]),
+            opacity: 70,
+            ..Default::default()
+        };
+        scene.set_style(text.id, original_style);
+        let mut engine = Engine::default();
+        engine.open_scene(scene.clone()).unwrap();
+        let mut overlay = NavigationOverlay::default();
+        let paint = |engine: &Engine, overlay: &mut NavigationOverlay| {
+            ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| overlay.paint(ui, view, Color32::BLACK, engine),
+            )
+        };
+        engine.begin_erase(Point::new(150., 150.));
+        let mut out = paint(&engine, &mut overlay);
+        let image_id = overlay.textures[&image.id].0.id();
+        let text_id = overlay.textures[&text.id].0.id();
+        let expected_opacity = Color32::WHITE.gamma_multiply(0.15);
+        let actual_tint = out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Mesh(mesh) if mesh.texture_id == image_id && mesh.vertices.iter().all(|v| v.color == expected_opacity)));
+        out.textures_delta.clear();
+        assert!(
+            actual_tint,
+            "50 percent image opacity multiplied by 30 percent fade"
+        );
+        engine.pause_erase();
+        engine.erase_to(Point::new(350., 125.));
+        let mut out = paint(&engine, &mut overlay);
+        let updates: Vec<_> = out.textures_delta.set.keys().copied().collect();
+        let actual = out
+            .textures_delta
+            .set
+            .get(&text_id)
+            .and_then(|d| d.last())
+            .map(|d| d.image.clone());
+        out.textures_delta.clear();
+        assert_eq!(updates, vec![text_id]);
+        let faded_style = ObjectStyle {
+            stroke: Some(original_style.ink(Color32::BLACK.to_srgba_unmultiplied(), 0.3)),
+            fill: original_style.background(0.3),
+            opacity: 100,
+            ..original_style
+        };
+        let (expected, _) = drawcraft_render::render_local_content_styled(
+            engine.scene(),
+            text,
+            faded_style,
+            1.5,
+            Color32::BLACK.to_array(),
+            2048,
+        )
+        .unwrap();
+        let egui::ImageData::Color(actual) = actual.unwrap();
+        assert_eq!(
+            *actual,
+            egui::ColorImage::from_rgba_premultiplied(
+                [expected.width() as usize, expected.height() as usize],
+                expected.data()
+            )
+        );
+        engine.cancel_erase();
+        assert_eq!(engine.scene(), &scene);
+        assert!(engine.erase_marks().is_empty());
+        assert!(engine.erase_preview_revision().is_none());
+        assert!(!engine.can_undo());
+        let mut out = paint(&engine, &mut overlay);
+        let image_id = overlay.textures[&image.id].0.id();
+        let restored_tint = out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Mesh(mesh) if mesh.texture_id == image_id && mesh.vertices.iter().all(|v| v.color == Color32::WHITE.gamma_multiply(0.5))));
+        out.textures_delta.clear();
+        assert!(restored_tint);
     }
 
     /// Moving a window between display densities during navigation must refresh
