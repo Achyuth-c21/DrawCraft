@@ -358,12 +358,6 @@ impl ShapeCanvas {
         if self.camera != previous && self.camera.zoom == previous.zoom {
             self.begin_zoom_preview(now);
         }
-        if self.live_zoom {
-            ui.ctx()
-                .request_repaint_after(std::time::Duration::from_secs_f64(
-                    (self.zoom_until - now).max(0.001),
-                ));
-        }
         if self.camera != previous {
             ui.ctx().request_repaint();
         }
@@ -1172,7 +1166,22 @@ impl ShapeCanvas {
 
     /// Paint the transparent drawing layer between the background and floating panels.
     pub(super) fn paint(&mut self, ui: &egui::Ui, screen: Rect, color: Color32) {
-        let view = self.view(screen);
+        // Settling belongs to rendering: editor/modal input can bypass the
+        // navigation handler, which previously stranded the preview density.
+        let now = ui.input(|i| i.time);
+        self.live_zoom &= now < self.zoom_until;
+        if self.live_zoom {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_secs_f64(
+                    (self.zoom_until - now).max(0.001),
+                ));
+        }
+        let mut view = self.view(screen);
+        // Native editors use the committed raster, not the live navigation
+        // painter. They need sharp pixels immediately, not quarter-density ink.
+        if self.text_editor.is_some() || self.table_editor.is_some() {
+            view.live_zoom = false;
+        }
         // Simple geometry is already supported by the existing vector painter. Previously
         // cold selection, deselection and first draft rebuilt viewport-sized CPU textures
         // despite the document ink being unchanged. Keep these scenes vector-only through
@@ -2351,6 +2360,41 @@ mod tests {
         );
         assert!(canvas.engine.undo());
         assert!(canvas.engine.scene().shapes().is_empty());
+    }
+
+    /// An editor suppresses vector navigation, so its stationary background
+    /// must render sharply even if the previous zoom gesture has not settled.
+    #[test]
+    fn editor_background_does_not_keep_low_density_zoom_preview() {
+        let ctx = egui::Context::default();
+        let mut canvas = ShapeCanvas::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(800., 600.));
+        let text = canvas
+            .engine
+            .add_text(
+                "Note".into(),
+                drawcraft_scene::Rect::new(100., 100., 180., 130.),
+            )
+            .unwrap();
+        canvas.zoom_step(screen, 50, 0.);
+        canvas.text_editor = Some(TextEditor::existing(text, "Note", false));
+        let frame = |canvas: &mut ShapeCanvas, time| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |ui| canvas.paint(ui, screen, Color32::BLACK),
+            );
+            out.textures_delta.clear();
+            canvas.raster_region.unwrap().density
+        };
+        assert_eq!(frame(&mut canvas, 0.05), 1.5);
+        assert_eq!(frame(&mut canvas, 0.3), 1.5);
+        // Painting can occur while navigation input is blocked; settling must
+        // not depend on the navigation handler being invoked.
+        assert!(!canvas.live_zoom);
     }
 
     /// Exercise placement and independent cell input through actual native pointer and text events.
