@@ -1,4 +1,4 @@
-//! UI-only hover menu for choosing a shape without expanding the existing toolbar.
+//! UI-only shape menu for choosing a shape without expanding the existing toolbar.
 
 use super::{GAP, Icon, PAD, Palette, paint_icon, panel};
 use eframe::egui::{self, Align2, CornerRadius, FontId, Pos2, Rect, Sense, StrokeKind, Vec2};
@@ -19,8 +19,8 @@ pub(super) struct ShapePicker {
     pub(super) chosen: Icon,
     // Track hover continuity while moving from the toolbar into the popup.
     open: bool,
-    // Keyboard navigation keeps the popup open independently of pointer hover.
-    keyboard_open: bool,
+    // Explicit keyboard or touch activation keeps the popup open without hover.
+    explicit_open: bool,
     // Geometry computed once before canvas input; show paints only this menu.
     menu: Option<Rect>,
 }
@@ -30,9 +30,9 @@ impl Default for ShapePicker {
         Self {
             // Preserve the original Rectangle toolbar slot when the app starts.
             chosen: Icon::Rectangle,
-            // Do not display the menu until the pointer hovers over its button.
+            // Do not display the menu until hover or explicit activation.
             open: false,
-            keyboard_open: false,
+            explicit_open: false,
             menu: None,
         }
     }
@@ -61,7 +61,7 @@ impl ShapePicker {
     /// Dismiss the popup and release its occupied region together.
     pub(super) fn close(&mut self) {
         self.open = false;
-        self.keyboard_open = false;
+        self.explicit_open = false;
         self.menu = None;
     }
 
@@ -109,24 +109,51 @@ impl ShapePicker {
             Pos2::new(anchor.right().max(menu.right()), menu.top()),
         );
         let slot = ui.scope_id().with("shape-slot");
+        // A touchscreen loses its hover position as soon as a finger lifts.
+        // Latch the same menu on a touch of its slot; the next touch can pick
+        // a row, and the existing outside-press/Escape dismissal still applies.
+        if ui.input(|i| {
+            i.events.iter().any(|event| {
+                matches!(
+                    event, egui::Event::Touch { phase: egui::TouchPhase::Start, pos, .. }
+                        if anchor.contains(*pos)
+                )
+            })
+        }) {
+            self.explicit_open = true;
+        }
+        if ui.input(|i| {
+            i.events.iter().any(|event| {
+                matches!(
+                    event,
+                    egui::Event::Touch {
+                        phase: egui::TouchPhase::Cancel,
+                        ..
+                    }
+                )
+            })
+        }) {
+            self.close();
+            return None;
+        }
         if ui.memory(|m| m.has_focus(slot))
             && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown))
         {
             // Keep the existing hover design: Down from the focused slot opens
             // the alternatives and focuses the first row without a new button.
-            self.keyboard_open = true;
+            self.explicit_open = true;
             if let Some((icon, _)) = alternative_shapes(self.chosen).next() {
                 ui.memory_mut(|m| m.request_focus(ui.scope_id().with(("shape-picker", icon))));
             }
         }
-        if self.keyboard_open
+        if self.explicit_open
             && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
         {
             self.close();
             ui.memory_mut(|m| m.request_focus(slot));
             return None;
         }
-        if self.keyboard_open
+        if self.explicit_open
             && ui.input(|i| {
                 i.pointer.any_pressed()
                     && i.pointer.interact_pos().is_some_and(|p| {
@@ -137,7 +164,7 @@ impl ShapePicker {
             self.close();
         }
         let hover = ui.input(|i| i.pointer.hover_pos());
-        self.open = self.keyboard_open
+        self.open = self.explicit_open
             || hover.is_some_and(|point| {
                 anchor.contains(point)
                     || (self.open && (menu.contains(point) || bridge.contains(point)))
@@ -147,7 +174,7 @@ impl ShapePicker {
         self.menu.map(|menu| menu.union(bridge))
     }
 
-    /// Show the popup on hover, keep it open across the narrow gap to the popup, and close on selection.
+    /// Paint the same popup for hover, keyboard or touch and close on selection.
     pub(super) fn show(&mut self, ui: &mut egui::Ui, colors: Palette) -> Option<Icon> {
         // Paint the exact menu already calculated for this frame's input exclusion.
         let menu = self.menu?;
@@ -204,8 +231,8 @@ impl ShapePicker {
             if response.clicked() {
                 // Choosing a shape switches tools; only a subsequent canvas drag creates an object.
                 self.chosen = icon;
-                // Preserve keyboard focus on the stable shared slot after choosing.
-                if self.keyboard_open {
+                // Return explicit navigation focus to the stable slot after choosing.
+                if self.explicit_open {
                     ui.memory_mut(|m| m.request_focus(ui.scope_id().with("shape-slot")));
                 }
                 self.close();
@@ -281,6 +308,92 @@ mod stability_popup_navigation_tests {
             out.textures_delta.clear();
             assert_eq!(open, expected, "{w}x{h}");
         }
+    }
+
+    /// Touch input has no hover between taps. Keep the same popup available
+    /// after lifting the first finger, then select an actual alternative row.
+    #[test]
+    fn touch_tap_keeps_shape_alternatives_available() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800., 600.));
+        let toolbar = Rect::from_min_size(Pos2::new(100., 20.), Vec2::new(500., 60.));
+        let anchor = Rect::from_min_size(Pos2::new(200., 26.), Vec2::new(48., 48.));
+        let mut picker = ShapePicker::default();
+        let colors = Palette::new(false);
+        let touch = |pos, phase| {
+            let pressed = phase == egui::TouchPhase::Start;
+            // Match the native integration: touch plus its primary pointer events.
+            let mut events = vec![
+                egui::Event::Touch {
+                    device_id: egui::TouchDeviceId(1),
+                    id: egui::TouchId(1),
+                    phase,
+                    pos,
+                    force: None,
+                },
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ];
+            if !pressed {
+                events.push(egui::Event::PointerGone);
+            }
+            events
+        };
+        let mut frame = |events| {
+            let mut chosen = None;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    focused: true,
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    picker.occupied_rect(ui, anchor, toolbar);
+                    super::super::button(
+                        ui,
+                        anchor,
+                        picker.chosen,
+                        "",
+                        shape_name(picker.chosen),
+                        (false, true),
+                        colors,
+                    );
+                    chosen = picker.show(ui, colors);
+                },
+            );
+            out.textures_delta.clear();
+            (picker.open, chosen, picker.menu)
+        };
+        frame(vec![]);
+        assert!(frame(touch(anchor.center(), egui::TouchPhase::Start)).0);
+        let released = frame(touch(anchor.center(), egui::TouchPhase::End));
+        assert!(
+            released.0,
+            "lifting the finger must not dismiss the alternatives"
+        );
+        assert!(frame(vec![]).0);
+        let first_row = released.2.unwrap().min + Vec2::new(PAD + 20., PAD + ROW_HEIGHT * 0.5);
+        assert!(frame(touch(first_row, egui::TouchPhase::Start)).0);
+        assert_eq!(
+            frame(touch(first_row, egui::TouchPhase::End)).1,
+            Some(Icon::Triangle)
+        );
+        assert!(!frame(vec![]).0);
+        // Outside taps and canceled touches dismiss rather than leaving a
+        // permanently occupied invisible menu region.
+        assert!(frame(touch(anchor.center(), egui::TouchPhase::Start)).0);
+        assert!(frame(touch(anchor.center(), egui::TouchPhase::End)).0);
+        let outside = Pos2::new(600., 300.);
+        assert!(!frame(touch(outside, egui::TouchPhase::Start)).0);
+        frame(touch(outside, egui::TouchPhase::End));
+        assert!(frame(touch(anchor.center(), egui::TouchPhase::Start)).0);
+        assert!(!frame(touch(anchor.center(), egui::TouchPhase::Cancel)).0);
     }
 
     #[test]
