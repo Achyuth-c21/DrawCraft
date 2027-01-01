@@ -400,3 +400,47 @@ fn collective_rotation_preserves_geometry_connectors_and_history() {
         assert_eq!(*e.scene(), rotated);
     }
 }
+
+/// Moving a large group with a bound arrow updates all members once, and
+/// cancel/undo/redo preserve both exact stored geometry and endpoint bindings.
+#[test]
+fn collective_batch_move_with_connector_cancel_and_history() {
+    let (mut e, a, b, arrow) = setup();
+    let mut ids = vec![a, b, arrow];
+    for i in 0..64 {
+        let x = 500. + f64::from(i) * 20.;
+        ids.push(
+            draw(
+                &mut e,
+                ShapeKind::Rectangle,
+                Point::new(x, 0.),
+                Point::new(x + 10., 10.),
+            )
+            .id,
+        );
+    }
+    assert!(e.group_objects(&ids));
+    let original = e.scene().clone();
+    let anchor = Point::new(50., 50.);
+    let delta = Point::new(25., 40.).to_vec2();
+    e.clear_selection();
+    e.begin_selection(anchor);
+    e.update_selection_drag(anchor + delta);
+    for p in points(&e, arrow)
+        .into_iter()
+        .zip(original.segment_points(*original.shapes().iter().find(|s| s.id == arrow).unwrap()))
+    {
+        close(p.0, p.1 + delta);
+    }
+    assert_eq!(e.scene().attachments(arrow), original.attachments(arrow));
+    e.cancel_selection_drag();
+    assert_eq!(e.scene(), &original);
+    e.begin_selection(anchor);
+    e.update_selection_drag(anchor + delta);
+    e.finish_selection_drag();
+    let moved = e.scene().clone();
+    assert!(e.undo());
+    assert_eq!(e.scene(), &original);
+    assert!(e.redo());
+    assert_eq!(e.scene(), &moved);
+}

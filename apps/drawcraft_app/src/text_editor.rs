@@ -704,6 +704,13 @@ mod tests {
                         .unwrap();
                     assert_eq!(data.index, expected.index);
                     assert_eq!(data.bytes(), expected.data.as_ref());
+                    // Greek/Cyrillic fallback must match the saved renderer.
+                    let family = fonts
+                        .definitions()
+                        .families
+                        .get(&egui::FontFamily::Name("DrawCraft Rouge Script".into()))
+                        .unwrap();
+                    assert_eq!(&family[..2], &["DrawCraft Rouge Script", "Inter Regular"]);
                 });
                 editor.paint(ui, screen, Color32::BLACK);
             },

@@ -799,7 +799,10 @@ fn paint_area_styled(
     let b = shape.bounds;
     let p = |x, y| screen_point(shape, view, Point::new(x, y));
     let stroke = egui::Stroke::new(view.length(style.width), style_color(style, color));
-    if b.width() <= 0. || b.height() <= 0. {
+    if b.width() <= 0.
+        || b.height() <= 0.
+        || (stroke.color.a() == 0 && style.background(1.).is_none_or(|fill| fill[3] == 0))
+    {
         return;
     }
     let points = match shape.kind {
@@ -873,7 +876,10 @@ fn paint_area_styled(
         });
         points.clear();
         points.extend([start, end]);
-        styled_path(painter, points, stroke, style.line);
+        // A degenerate projected fill has no area; never tessellate an invisible stroke.
+        if stroke.color.a() > 0 {
+            styled_path(painter, points, stroke, style.line);
+        }
         return;
     }
     if let Some(fill) = style.background(1.) {
@@ -961,6 +967,10 @@ fn paint_pen_styled(
     style: ObjectStyle,
 ) {
     let color = style_color(style, color);
+    // No need to project or tessellate an invisible pen.
+    if color.a() == 0 {
+        return;
+    }
     let width = view.length(style.width);
     let positions: Vec<_> = points.map(|p| view.project(p)).collect();
     // The endpoint caps bypass styled_path, so keep nonfinite screen coordinates
@@ -1009,6 +1019,10 @@ fn paint_segment_styled(
 ) {
     let project = |point: Point| view.project(point);
     let stroke = egui::Stroke::new(view.length(style.width), style_color(style, color));
+    // An invisible shaft and head cannot contribute any canvas pixels.
+    if stroke.color.a() == 0 {
+        return;
+    }
     if points.len() >= 2 {
         let rough = if kind == ShapeKind::Arrow && style.roughness != Roughness::Architect {
             let mut p = rough_path(&points[..points.len() - 1], style.roughness);
@@ -1215,6 +1229,56 @@ pub(super) fn paint_handles(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Transparent fill-free paths must emit no vector primitives, even when
+    /// their geometry collapses at a distant zoom level.
+    #[test]
+    fn invisible_geometry_emits_no_canvas_primitives() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::Vec2::new(800., 600.));
+        let style = ObjectStyle {
+            stroke: Some([0, 0, 0, 0]),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                let painter = ui.painter();
+                let shape = Shape {
+                    id: 1,
+                    kind: ShapeKind::Rectangle,
+                    bounds: CanvasRect::new(100., 100., 100.0001, 105.),
+                    angle: 0.,
+                };
+                paint_area_styled(painter, screen.into(), shape, Color32::BLACK, style);
+                paint_pen_styled(
+                    painter,
+                    screen.into(),
+                    [Point::new(10., 10.), Point::new(20., 30.)].into_iter(),
+                    Color32::BLACK,
+                    style,
+                );
+                paint_segment_styled(
+                    painter,
+                    screen.into(),
+                    ShapeKind::Arrow,
+                    &[Point::new(10., 10.), Point::new(20., 30.)],
+                    Color32::BLACK,
+                    style,
+                );
+            },
+        );
+        out.textures_delta.clear();
+        assert!(
+            !out.shapes
+                .iter()
+                .any(|s| matches!(s.shape, egui::Shape::Path(_) | egui::Shape::Circle(_))),
+            "invisible object emitted geometry"
+        );
+    }
     use drawcraft_scene::{ImageAsset, ShapeKind};
 
     /// The live painter submits the same ellipse trace points as shared world geometry.

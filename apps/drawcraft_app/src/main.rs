@@ -613,6 +613,8 @@ impl eframe::App for DrawCraft {
             // The same modal surfaces that block canvas gestures must also
             // dismiss the selection menu rather than leave actions behind them.
             self.active == Icon::Select
+                // A card drag owns pointer input, including secondary clicks.
+                && !library_panel::LibraryPanel::dragging(ui.ctx())
                 && !self.files.busy()
                 && !self.image_import.busy()
                 && !self.export.open()
@@ -683,15 +685,15 @@ impl eframe::App for DrawCraft {
             self.shape_canvas.clear_selection();
             ui.ctx().request_repaint();
         }
+        // A Library drag owns the pointer, including the release frame.
+        let library_dragging = library_panel::LibraryPanel::dragging(ui.ctx());
         // Native Wayland bypasses egui's modal event handling, so apply the same
         // gate as navigation before forwarding any gesture into the canvas.
         #[cfg(target_os = "linux")]
         if let Some(factor) = native_factor {
             self.shape_canvas
-                .add_native_pinch(factor, blocked || property_popup);
+                .add_native_pinch(factor, blocked || property_popup || library_dragging);
         }
-        // A Library drag owns the pointer, including the release frame.
-        let library_dragging = library_panel::LibraryPanel::dragging(ui.ctx());
         let navigation = !blocked
             && !property_popup
             && !library_dragging
@@ -704,6 +706,8 @@ impl eframe::App for DrawCraft {
         // Grid and content use the transform after this frame's navigation events.
         self.paint_canvas(ui, screen, colors);
         if blocked || navigation || property_popup || library_dragging {
+            // No stale eraser cursor should remain underneath a modal or Library drag.
+            self.shape_canvas.clear_eraser_cursor();
             // No document changes during file dialogs or camera-only navigation.
         } else if self.shape_canvas.interact_laser(
             ui,
@@ -859,7 +863,32 @@ impl eframe::App for DrawCraft {
         if !self.export.open()
             && let Some(fragment) = self.library.paint(ui, screen, utility_rect, colors)
         {
-            if let Err(message) = self.shape_canvas.insert_library(&fragment, screen) {
+            // Place click-insertions in the uncovered canvas, not underneath the
+            // right Library panel or top/bottom toolbar. Drop positions remain exact.
+            let right = self.library.bounds(screen, utility_rect).left() - 12.;
+            let available = Rect::from_min_max(
+                Pos2::new(
+                    screen.left() + 12.,
+                    title_rect
+                        .bottom()
+                        .max(tools_rect.bottom())
+                        .max(utility_rect.bottom())
+                        + 12.,
+                ),
+                Pos2::new(
+                    right.min(screen.right() - 12.),
+                    zoom_rect.top().min(history_rect.top()) - 12.,
+                ),
+            );
+            let available = if available.is_positive() {
+                available
+            } else {
+                screen
+            };
+            if let Err(message) = self
+                .shape_canvas
+                .insert_library(&fragment, screen, available)
+            {
                 self.file_notice = Some(message);
             } else {
                 self.active = Icon::Select;
@@ -1401,6 +1430,11 @@ fn configure_fonts(ctx: &egui::Context) {
             .get(&fallback_kind)
             .cloned()
             .unwrap_or_default();
+        // Rouge Script lacks Greek/Cyrillic glyphs. Match Parley's Inter
+        // fallback before the default egui faces so live text doesn't jump.
+        if kind == drawcraft_scene::style::TextFamily::RougeScript {
+            family.insert(0, "Inter Regular".into());
+        }
         if let Some(face) = drawcraft_render::resolve_text_face(kind) {
             fonts.font_data.insert(
                 name.to_owned(),

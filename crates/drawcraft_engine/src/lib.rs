@@ -814,9 +814,11 @@ impl Engine {
         }
         // Connected paths can change more than the selected object's bounds during a move.
         // Restore the already-captured scene snapshot instead of reconstructing affected paths.
-        if let Some(before) = self.history.selection_start.take()
+        // Verify ownership before consuming the snapshot; a direct cancel_move
+        // during resize must leave that gesture's undo state intact.
+        if matches!(self.movement, Some(SelectionDrag::Move { .. }))
+            && let Some(before) = self.history.selection_start.take()
             && (before.has_connectors() || self.scene.has_connectors())
-            && matches!(self.movement, Some(SelectionDrag::Move { .. }))
         {
             self.movement = None;
             self.scene = before;
@@ -1655,6 +1657,25 @@ mod tests {
         engine.cancel_selection_drag();
         assert_eq!(engine.scene().shapes(), &[original]);
         assert_eq!(engine.selected(), Some(original.id));
+    }
+
+    /// Direct move cancellation must not consume another gesture's resize snapshot.
+    #[test]
+    fn cancel_move_preserves_active_resize_history() {
+        let mut e = Engine::default();
+        e.begin_shape(ShapeKind::Rectangle, Point::new(10., 10.));
+        e.update_shape(Point::new(60., 60.));
+        let original = e.finish_shape().unwrap();
+        e.begin_selection(transform::corner_handle(
+            original.bounds,
+            transform::Corner::BottomRight,
+        ));
+        e.update_selection_drag(Point::new(120., 120.));
+        assert!(e.history.selection_start.is_some());
+        e.cancel_move();
+        assert!(e.history.selection_start.is_some());
+        e.cancel_selection_drag();
+        assert_eq!(e.scene().shapes(), &[original]);
     }
 
     /// Edge resize changes only the applicable dimension, with the opposite side fixed.

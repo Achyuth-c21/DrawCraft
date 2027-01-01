@@ -69,32 +69,70 @@ fn decode_clipboard(text: &str) -> Result<Option<drawcraft_scene::Scene>, String
 
 /// Rotated object bounds projected into the current canvas view. Groups remain
 /// intact because their visual bounds are the union of their member shapes.
-fn library_visual_bounds(shape: &drawcraft_scene::Shape, view: View) -> Rect {
+fn library_visual_bounds(
+    scene: &drawcraft_scene::Scene,
+    shape: &drawcraft_scene::Shape,
+    view: View,
+) -> Rect {
     let center = shape.bounds.center();
     let (sin, cos) = shape.angle.sin_cos();
     let half_w = shape.bounds.width() * 0.5;
     let half_h = shape.bounds.height() * 0.5;
     let ext_x = half_w * cos.abs() + half_h * sin.abs();
     let ext_y = half_w * sin.abs() + half_h * cos.abs();
-    view.project_rect(drawcraft_scene::Rect::new(
+    let mut bounds = drawcraft_scene::Rect::new(
         center.x - ext_x,
         center.y - ext_y,
         center.x + ext_x,
         center.y + ext_y,
-    ))
+    );
+    // Open paths may extend outside the area enclosure (especially arrowheads).
+    if shape.kind.is_segment() {
+        let mut points = scene.segment_points(*shape);
+        if shape.kind == ShapeKind::Arrow && points.len() >= 2 {
+            let n = points.len();
+            points.extend(
+                drawcraft_scene::segment::Segment {
+                    start: points[n - 2],
+                    end: points[n - 1],
+                }
+                .arrow_wings(),
+            );
+        }
+        for point in points {
+            bounds = bounds.union_pt(point);
+        }
+    } else if shape.kind == ShapeKind::Pen {
+        for point in scene.pen_points(*shape) {
+            bounds = bounds.union_pt(point);
+        }
+    }
+    let style = scene.style(shape.id);
+    // The old 12-point gap measured geometric edges only; two thick strokes
+    // could still overlap. Include visible stroke ink (mitered triangles need extra room).
+    let ink = if style.ink([0, 0, 0, 255], 1.)[3] > 0 {
+        view.length(style.width)
+            * if shape.kind == ShapeKind::Triangle {
+                2.
+            } else {
+                0.5
+            }
+    } else {
+        0.
+    };
+    view.project_rect(bounds).expand(ink)
 }
 
-/// Find a nearby unoccupied click position. The small bounded ring search
-/// handles normal repeated/mixed-size inserts; if the visible area is full,
-/// use the closest safe edge of the existing drawing instead of stacking.
+/// Find an unoccupied position in the actual unobstructed canvas area.
+/// A crowded view can place the item beside its neighbors, then reveal it by panning.
 fn library_click_position(
     fragment: &drawcraft_scene::Scene,
     existing: &drawcraft_scene::Scene,
     view: View,
-    screen: Rect,
+    available: Rect,
 ) -> Pos2 {
     const GAP: f32 = 12.;
-    let center = screen.center();
+    let center = available.center();
     let Some(raw) = fragment
         .shapes()
         .iter()
@@ -106,13 +144,12 @@ fn library_click_position(
     let Some(visual) = fragment
         .shapes()
         .iter()
-        .map(|s| library_visual_bounds(s, view))
+        .map(|s| library_visual_bounds(fragment, s, view))
         .reduce(|a, b| a.union(b))
     else {
         return center;
     };
-    // append_fragment centers the original, unrotated union. Retain that
-    // anchor even when a rotated member shifts the visual bounding box.
+    // append_fragment centers the original, unrotated union.
     let candidate = visual.translate(center - view.project(raw.center()));
     if !candidate.is_finite() || !candidate.is_positive() {
         return center;
@@ -120,28 +157,34 @@ fn library_click_position(
     let obstacles: Vec<Rect> = existing
         .shapes()
         .iter()
-        .map(|s| library_visual_bounds(s, view).expand(GAP * 0.5))
+        .map(|s| library_visual_bounds(existing, s, view).expand(GAP * 0.5))
         .filter(|r| r.is_finite() && r.is_positive())
         .collect();
     let free = |offset: Vec2| {
         let bounds = candidate.translate(offset).expand(GAP * 0.5);
         !obstacles.iter().any(|r| r.intersects(bounds))
     };
-    if free(Vec2::ZERO) {
+    // An oversized fragment cannot fully fit; allow it to straddle the available
+    // viewport as long as its center is visible and all existing objects are avoided.
+    let visible = |offset: Vec2| {
+        let r = candidate.translate(offset);
+        available.contains_rect(r)
+            || ((r.width() > available.width() || r.height() > available.height())
+                && available.contains(r.center()))
+    };
+    if free(Vec2::ZERO) && visible(Vec2::ZERO) {
         return center;
     }
     let step = candidate.size() + Vec2::splat(GAP + 0.5);
     for ring in 1_i32..=8 {
         let mut best: Option<Vec2> = None;
-        // Favor rightward placement for ties, but use all four directions
-        // and the corners before placing anything farther away.
         for x in (-ring..=ring).rev() {
             for y in -ring..=ring {
                 if x.abs().max(y.abs()) != ring {
                     continue;
                 }
                 let delta = Vec2::new(x as f32 * step.x, y as f32 * step.y);
-                if screen.contains_rect(candidate.translate(delta))
+                if visible(delta)
                     && free(delta)
                     && best.is_none_or(|p| delta.length_sq() < p.length_sq())
                 {
@@ -153,8 +196,6 @@ fn library_click_position(
             return center + delta;
         }
     }
-    // A crowded viewport may have no room. Place next to its obstacle
-    // envelope rather than falling back to the original overlapping center.
     let Some(envelope) = obstacles.iter().copied().reduce(|a, b| a.union(b)) else {
         return center;
     };
@@ -250,11 +291,18 @@ impl ShapeCanvas {
         &mut self,
         scene: &drawcraft_scene::Scene,
         screen: Rect,
+        available: Rect,
     ) -> Result<(), String> {
         self.finish_document_input();
         let view = self.view(screen);
-        let at = library_click_position(scene, self.engine.scene(), view, screen);
-        self.engine.insert_fragment(scene, view.unproject(at))
+        let at = library_click_position(scene, self.engine.scene(), view, available);
+        self.engine.insert_fragment(scene, view.unproject(at))?;
+        // If a crowded/zoomed canvas required an offscreen placement, reveal
+        // the new object without changing any saved scene coordinates.
+        if !available.contains(at) {
+            self.camera.pan(available.center() - at);
+        }
+        Ok(())
     }
 
     /// Library drops reuse the same engine operation as clicks, with a live canvas point.
@@ -424,6 +472,9 @@ impl ShapeCanvas {
     ) -> bool {
         let now = ui.input(|i| i.time);
         self.live_zoom = now < self.zoom_until;
+        // Search and other text controls own Space while typing. Keep explicit
+        // Hand/middle-button navigation independent from keyboard focus.
+        let keyboard_free = !ui.ctx().egui_wants_keyboard_input();
         if self.text_editor.is_some() || self.table_editor.is_some() {
             self.pan_drag = None;
             self.native_pinch = None;
@@ -496,7 +547,7 @@ impl ShapeCanvas {
                     } if allowed(*pos)
                         && (*button == egui::PointerButton::Middle
                             || (*button == egui::PointerButton::Primary
-                                && (hand || i.key_down(egui::Key::Space)))) =>
+                                && (hand || (keyboard_free && i.key_down(egui::Key::Space))))) =>
                     {
                         self.engine.cancel_shape();
                         self.engine.cancel_selection_drag();
@@ -537,7 +588,7 @@ impl ShapeCanvas {
         });
         if self.pan_drag.is_some() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-        } else if (hand || ui.input(|i| i.key_down(egui::Key::Space)))
+        } else if (hand || (keyboard_free && ui.input(|i| i.key_down(egui::Key::Space))))
             && ui.input(|i| i.pointer.hover_pos().is_some_and(allowed))
         {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
@@ -1152,6 +1203,10 @@ impl ShapeCanvas {
     }
 
     /// The eraser's visible contact ring is drawn independently of scene rendering.
+    pub(super) fn clear_eraser_cursor(&mut self) {
+        self.eraser_cursor = None;
+    }
+
     pub(super) fn paint_eraser_cursor(&self, ui: &egui::Ui, screen: Rect, color: Color32) {
         if let Some((pos, pressed)) = self.eraser_cursor {
             let painter = ui.painter().with_clip_rect(screen);
@@ -1774,6 +1829,108 @@ fn resize_cursor(target: drawcraft_scene::transform::ResizeTarget, angle: f64) -
 mod tests {
     use super::*;
     use drawcraft_scene::transform::{Edge, ResizeTarget};
+    /// An open right-hand panel and thick strokes must not hide or overlap click inserts.
+    #[test]
+    fn library_placement_respects_ink_and_reveals_oversized_copies() {
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1000., 800.));
+        let available = Rect::from_min_max(Pos2::new(12., 100.), Pos2::new(560., 700.));
+        let mut fragment = drawcraft_scene::Scene::default();
+        let shape = fragment
+            .add_shape(
+                ShapeKind::Rectangle,
+                drawcraft_scene::Rect::new(0., 0., 60., 60.),
+            )
+            .unwrap();
+        assert!(fragment.set_style(
+            shape.id,
+            drawcraft_scene::ObjectStyle {
+                width: 32.,
+                ..Default::default()
+            }
+        ));
+        let mut canvas = ShapeCanvas::default();
+        for _ in 0..4 {
+            canvas.insert_library(&fragment, screen, available).unwrap();
+        }
+        let scene = canvas.document_scene();
+        let view = canvas.view(screen);
+        let ink: Vec<_> = scene
+            .shapes()
+            .iter()
+            .map(|s| library_visual_bounds(scene, s, view))
+            .collect();
+        for (i, r) in ink.iter().enumerate() {
+            assert!(available.contains_rect(*r));
+            assert!(
+                ink[..i]
+                    .iter()
+                    .all(|p| !p.expand(5.).intersects(r.expand(5.)))
+            );
+        }
+        let mut large = drawcraft_scene::Scene::default();
+        large
+            .add_shape(
+                ShapeKind::Rectangle,
+                drawcraft_scene::Rect::new(0., 0., 1500., 1300.),
+            )
+            .unwrap();
+        canvas.insert_library(&large, screen, available).unwrap();
+        let first = *canvas.document_scene().shapes().last().unwrap();
+        assert!(available.contains(canvas.view(screen).project(first.bounds.center())));
+        canvas.insert_library(&large, screen, available).unwrap();
+        let second = *canvas.document_scene().shapes().last().unwrap();
+        assert!(available.contains(canvas.view(screen).project(second.bounds.center())));
+        assert!(first.bounds.intersect(second.bounds).area() <= 0.);
+    }
+
+    /// Typing Space in the Library search must not start canvas panning.
+    #[test]
+    fn focused_text_field_owns_space_instead_of_canvas_pan() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800., 600.));
+        let mut canvas = ShapeCanvas::default();
+        let mut query = String::new();
+        let id = egui::Id::unique("review-search-focus");
+        let mut frame = |events| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    focused: true,
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.add(egui::TextEdit::singleline(&mut query).id(id))
+                        .request_focus();
+                    assert!(ui.ctx().egui_wants_keyboard_input());
+                    canvas.interact_navigation(ui, screen, &[], false);
+                },
+            );
+            out.textures_delta.clear();
+        };
+        frame(vec![]);
+        let at = Pos2::new(300., 300.);
+        frame(vec![
+            egui::Event::Key {
+                key: egui::Key::Space,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::PointerMoved(at),
+            egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        frame(vec![egui::Event::PointerMoved(at + Vec2::new(80., 40.))]);
+        assert_eq!(canvas.camera, Camera::default());
+        assert!(canvas.pan_drag.is_none());
+    }
+
     /// Reproducible headless CPU-frame benchmark; excludes display compositor/GPU latency.
     #[test]
     #[ignore = "explicit performance measurement"]

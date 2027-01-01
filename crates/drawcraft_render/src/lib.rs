@@ -542,6 +542,16 @@ pub fn render_local_content_styled(
     // text retains its original padding and the same hardware limit.
     let padding = if shape.kind == ShapeKind::Table {
         f64::from(style.width).max(2.) + 2.
+    } else if shape.kind == ShapeKind::Text
+        && style.text.family == drawcraft_scene::style::TextFamily::RougeScript
+    {
+        // Preserve the exact ink extent of the script face during local compositing.
+        text_render::script_ink_padding(
+            scene.text(shape.id)?,
+            shape,
+            scene.text_wraps(shape.id),
+            style.text,
+        )
     } else {
         4.
     };
@@ -1042,6 +1052,67 @@ mod property_render_tests {
         assert!(pixmap.pixel(20, 50).unwrap().alpha() > 100);
         assert!(pixmap.pixel(32, 50).unwrap().alpha() > 100);
         assert_eq!(pixmap.pixel(24, 50).unwrap().alpha(), 0);
+    }
+
+    /// The exact text that reproduced the clipping must retain every ink pixel
+    /// in its local texture at both 1x and 2x display densities.
+    #[test]
+    fn rouge_script_local_texture_preserves_swashes() {
+        use drawcraft_scene::style::{TextFamily, TextFormat};
+        let text = "fjgyL love you";
+        let format = TextFormat {
+            family: TextFamily::RougeScript,
+            size: 72.,
+            ..Default::default()
+        };
+        let (w, h) = measure_styled_text(text, None, format);
+        let mut scene = Scene::default();
+        let shape = scene
+            .add_text(text.into(), Rect::new(0., 0., w, h))
+            .unwrap();
+        let style = ObjectStyle {
+            text: format,
+            ..Default::default()
+        };
+        assert!(scene.set_style(shape.id, style));
+        for density in [1., 2.] {
+            let (local, extent) =
+                render_local_content(&scene, shape, density, [0, 0, 0, 255], 4096).unwrap();
+            let pad = 16.;
+            let moved = Rect::from_center_size(
+                Point::new(extent.0 / 2. + pad, extent.1 / 2. + pad),
+                (w, h),
+            );
+            scene.set_shape_bounds(shape.id, moved);
+            let margin = (pad * density as f64) as u32;
+            let full = render_scene(
+                &scene,
+                None,
+                None,
+                local.width() + 2 * margin,
+                local.height() + 2 * margin,
+                density,
+                [0, 0, 0, 255],
+            )
+            .unwrap();
+            let ink = |p: &Pixmap| {
+                p.data()
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .filter(|px| px[3] > 0)
+                    .count()
+            };
+            assert_eq!(
+                ink(&local),
+                ink(&full),
+                "local texture clipped script ink at {density}x"
+            );
+            for x in 0..local.width() {
+                assert_eq!(local.pixel(x, 0).unwrap().alpha(), 0);
+                assert_eq!(local.pixel(x, local.height() - 1).unwrap().alpha(), 0);
+            }
+        }
     }
 
     #[test]

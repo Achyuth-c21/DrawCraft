@@ -441,6 +441,49 @@ pub(super) fn uses_paragraph_layout(text: &str, wrapped: bool, format: TextForma
     wrapped || format != TextFormat::default() || contains_rendered_equations(text, None, format)
 }
 
+/// Derive symmetric local texture padding from the actual script-font ink,
+/// including overhanging descenders, swashes and any inline equation boxes.
+/// Use the same shaped outlines as the committed renderer, not a guessed font multiplier.
+pub(super) fn script_ink_padding(
+    text: &str,
+    mut shape: Shape,
+    wrapped: bool,
+    format: TextFormat,
+) -> f64 {
+    let w = shape.bounds.width();
+    let h = shape.bounds.height();
+    shape.bounds = drawcraft_scene::Rect::new(0., 0., w, h);
+    shape.angle = 0.;
+    let mut overhang = 0_f64;
+    visit_layout(
+        text,
+        shape,
+        1.,
+        wrapped.then_some(w),
+        false,
+        format,
+        [0., 0., 0., 1.],
+        |part| {
+            let bounds = match part {
+                TextVector::Glyphs(path, matrix) => path.transform(matrix).map(|p| p.bounds()),
+                TextVector::Equation {
+                    tree, transform, ..
+                } => tiny_skia::Rect::from_xywh(0., 0., tree.size().width(), tree.size().height())
+                    .and_then(|b| b.transform(transform)),
+            };
+            if let Some(b) = bounds {
+                overhang = overhang
+                    .max(-f64::from(b.left()))
+                    .max(-f64::from(b.top()))
+                    .max(f64::from(b.right()) - w)
+                    .max(f64::from(b.bottom()) - h);
+            }
+        },
+    );
+    // Two logical points of existing antialias padding on both sides.
+    2. * (overhang.ceil() + 2.)
+}
+
 /// Render a standalone text box. Constrained boxes reflow at their fixed width without glyph scaling.
 pub(super) fn paint(
     pixmap: &mut Pixmap,

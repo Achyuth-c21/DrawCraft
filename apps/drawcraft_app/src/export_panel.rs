@@ -637,7 +637,9 @@ mod tests {
             .add_text("$x^2$".into(), WorldRect::new(50., 0., 100., 40.))
             .unwrap();
         assert!(group.group_shapes(&[a.id, b.id]));
-        app.shape_canvas.insert_library(&group, screen).unwrap();
+        app.shape_canvas
+            .insert_library(&group, screen, screen)
+            .unwrap();
         click(&mut app);
         let snapshot = app
             .export

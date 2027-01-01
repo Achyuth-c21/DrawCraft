@@ -695,7 +695,7 @@ impl LibraryPanel {
                                             if hovered {
                                                 // Only the icon appears on hover; no extra border around it.
                                                 let del =
-                                                    ui.interact(trash, delete_id, Sense::click());
+                                                    ui.interact(trash, delete_id, Sense::click_and_drag());
                                                 del.widget_info(|| {
                                                     egui::WidgetInfo::labeled(
                                                         egui::Role::Button,
@@ -732,6 +732,9 @@ impl LibraryPanel {
                                             // is cloned until a deliberate primary-button drag starts.
                                             if response
                                                 .drag_started_by(egui::PointerButton::Primary)
+                                                // The delete icon overlaps the card; inspect the original press,
+                                                // not the current pointer after it has moved off the icon.
+                                                && !ui.input(|i| i.pointer.press_origin().is_some_and(|p| trash.contains(p)))
                                             {
                                                 let thumbnail = self
                                                     .thumbnails
@@ -817,6 +820,8 @@ impl LibraryPanel {
                 if self.store(move |items| items.push(item)) {
                     self.pending = None;
                     self.set_open(true);
+                    // Saving while the Library was already open still returns to Search.
+                    self.focus_search = true;
                 }
             } else if cancel {
                 self.pending = None;
@@ -938,7 +943,7 @@ mod tests {
                     // A click follows the existing center path; a drag must never count as a click.
                     if let Some(fragment) = library.paint(ui, screen, utility, Palette::new(false))
                     {
-                        canvas.insert_library(&fragment, screen).unwrap();
+                        canvas.insert_library(&fragment, screen, screen).unwrap();
                     }
                     if let Some((fragment, at)) =
                         library.finish_drag(ui, screen, &occupied, enabled)
@@ -972,6 +977,33 @@ mod tests {
             run(library, canvas, vec![egui::Event::PointerMoved(dest)], true);
             assert!(LibraryPanel::dragging(&ctx));
         };
+        // Dragging off the overlapping trash button must cancel deletion,
+        // not initiate a card payload or insert a component.
+        let trash = panel.min
+            + Vec2::new(
+                PAD + (panel.width() - 2. * PAD - 12.) / 3. - 13.5,
+                HEADER + CARD_HEIGHT - 13.5,
+            );
+        run(
+            &mut library,
+            &mut canvas,
+            vec![egui::Event::PointerMoved(trash)],
+            true,
+        );
+        run(&mut library, &mut canvas, vec![button(trash, true)], true);
+        run(
+            &mut library,
+            &mut canvas,
+            vec![egui::Event::PointerMoved(at)],
+            true,
+        );
+        assert!(
+            !LibraryPanel::dragging(&ctx),
+            "trash press started a card drag"
+        );
+        run(&mut library, &mut canvas, vec![button(at, false)], true);
+        assert_eq!(library.items.len(), 1);
+        assert!(canvas.document_scene().shapes().is_empty());
         begin(&mut library, &mut canvas, at);
         assert!(canvas.document_scene().shapes().is_empty());
         run(&mut library, &mut canvas, vec![button(at, false)], true);
@@ -1120,7 +1152,7 @@ mod tests {
             let mut placed: Vec<Rect> = Vec::new();
             for fragment in [&small, &small, &large, &small, &large, &small] {
                 let start = canvas.document_scene().shapes().len();
-                canvas.insert_library(fragment, screen).unwrap();
+                canvas.insert_library(fragment, screen, screen).unwrap();
                 let view = canvas.view(screen);
                 let new_shapes = &canvas.document_scene().shapes()[start..];
                 let bounds = new_shapes
