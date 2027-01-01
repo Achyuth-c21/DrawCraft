@@ -66,7 +66,24 @@ impl TextLayout {
         format: TextFormat,
         equations: &[drawcraft_math::InlineEquation],
     ) -> Layout<()> {
-        let mut builder = self.context.ranged_builder(&mut self.fonts, text, 1., true);
+        // A tab is spacing, not an outline glyph. Parley's shaper can give
+        // it a missing-glyph advance/outline, unlike the native editor's
+        // four-space tab. Shape a single space at the same byte index and
+        // add three spaces of the actual configured font's advance.
+        // This keeps source, equation box indices and reflow ranges intact.
+        let tab_extra = text.contains('\t').then(|| {
+            let mut space = self.shape_with_equations(" ", false, format, &[]);
+            space.break_all_lines(None);
+            space.full_width() * 3.
+        });
+        let shaped_text = if tab_extra.is_some() {
+            Cow::Owned(text.replace('\t', " "))
+        } else {
+            Cow::Borrowed(text)
+        };
+        let mut builder = self
+            .context
+            .ranged_builder(&mut self.fonts, &shaped_text, 1., true);
         builder.push_default(StyleProperty::FontFamily(parley::FontFamily::Source(
             Cow::Borrowed(match format.family {
                 TextFamily::Inter => "Inter, sans-serif",
@@ -83,6 +100,12 @@ impl TextLayout {
         if wrap {
             builder.push_default(StyleProperty::OverflowWrap(parley::OverflowWrap::Anywhere));
         }
+        if let Some(extra) = tab_extra {
+            // The normalized byte ranges are identical to the source ranges.
+            for (index, _) in text.match_indices('\t') {
+                builder.push(StyleProperty::WordSpacing(extra), index..index + 1);
+            }
+        }
         for (id, item) in equations.iter().enumerate() {
             builder.push_inline_box(parley::InlineBox {
                 id: id as u64,
@@ -93,7 +116,7 @@ impl TextLayout {
                 vertical_align: Default::default(),
             });
         }
-        builder.build(text)
+        builder.build(&shaped_text)
     }
 
     /// Tables retain their existing independent layout path.
@@ -701,6 +724,85 @@ mod tests {
             );
         }
         eprintln!("50 widths: fresh shaping {fresh:?}; cached reflow {reused:?}");
+    }
+
+    /// A literal tab must advance as whitespace like the existing four-space
+    /// desktop editor tab policy, not paint a missing-glyph rectangle.
+    #[test]
+    fn tab_spacing_matches_editor_without_fallback_ink() {
+        for family in [TextFamily::Inter, TextFamily::Serif, TextFamily::Monospace] {
+            let format = TextFormat {
+                family,
+                ..TextFormat::default()
+            };
+            // Inline-box and source byte indices must survive preceding tabs.
+            for source in ["A\tB", "A\t$V=IR$\tB"] {
+                let expanded = source.replace('\t', "    ");
+                let make = |text: &str| {
+                    let (w, h) = measure_styled_text(text, None, format);
+                    let mut scene = Scene::default();
+                    let shape = scene
+                        .add_text(text.into(), Rect::new(20., 20., 20. + w, 20. + h))
+                        .unwrap();
+                    scene.set_style(
+                        shape.id,
+                        drawcraft_scene::ObjectStyle {
+                            text: format,
+                            ..Default::default()
+                        },
+                    );
+                    // Default Inter is a no-op style update; verify state, not a mutation flag.
+                    assert_eq!(scene.style(shape.id).text, format);
+                    assert_eq!(
+                        scene.text(shape.id),
+                        Some(text),
+                        "layout must not replace saved tabs"
+                    );
+                    let image =
+                        render_scene(&scene, None, None, 320, 100, 1., [0, 0, 0, 255]).unwrap();
+                    let svg =
+                        crate::vector_export::render_svg_elements(&scene, [0, 0, 0, 255]).unwrap();
+                    ((w, h), image, svg)
+                };
+                let (actual_size, actual, actual_svg) = make(source);
+                let (expected_size, expected, expected_svg) = make(&expanded);
+                println!(
+                    "{family:?} {source:?}: tab size {actual_size:?}, four spaces {expected_size:?}"
+                );
+                assert!((actual_size.0 - expected_size.0).abs() < 0.1);
+                assert_eq!(actual_size.1, expected_size.1);
+                assert_eq!(
+                    actual.data(),
+                    expected.data(),
+                    "tab must have the same visible whitespace"
+                );
+                // Different run boundaries may round serialized float coordinates
+                // by a few millionths. Compare the exported SVG's rendered pixels,
+                // not the irrelevant string spelling of those floating values.
+                let svg_pixels = |elements: &str| {
+                    let svg = format!(
+                        r#"<svg xmlns="http://www.w3.org/2000/svg" width="320" height="100">{elements}</svg>"#
+                    );
+                    let tree = resvg::usvg::Tree::from_str(&svg, &resvg::usvg::Options::default())
+                        .unwrap();
+                    let mut pixmap = tiny_skia::Pixmap::new(320, 100).unwrap();
+                    resvg::render(&tree, Transform::identity(), &mut pixmap.as_mut());
+                    pixmap
+                };
+                assert_eq!(
+                    svg_pixels(&actual_svg).data(),
+                    svg_pixels(&expected_svg).data(),
+                    "tab layout must match in exported SVG pixels"
+                );
+            }
+        }
+        // A wrapped paragraph still returns ranges into the original text.
+        let source = "A\tB then more ordinary text";
+        assert!(
+            text_reflow_lines(source, 40.)
+                .iter()
+                .all(|line| source.get(line.range.clone()).is_some())
+        );
     }
 
     /// Confirm a narrow standalone text box draws real additional lines, not squashed glyphs.
