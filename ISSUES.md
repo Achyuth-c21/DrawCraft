@@ -108,3 +108,10 @@ Do not equate these CPU times to displayed FPS. Pending: visual acceptance of ex
 - User reports that erasing is not smooth. On the same 1280×800 headless debug viewport with 30 rectangles, ten newly marked objects in a sweep previously triggered whole-canvas uploads after each new mark (mean paint 71.12 ms, 23,040,000 uploaded pixels). Root cause: marked eraser targets forced simple geometry out of the vector-only path into the full raster preview.
 - Fix: keep vector-only scenes in the existing vector painter and resolve the same 30% fade into a temporary object style, without mutating the document. Mixed image/text/table erasing still follows the existing raster path.
 - Same fixture after: mean paint 0.46 ms; zero uploaded pixels. Bench also verified ten objects remain in the document until release, only those ten are removed, and a single undo restores the original scene. CPU paint/tessellation only; not on-screen FPS or input hit-test time. Run `cargo test -p drawcraft_app --offline -j2 measure_eraser_frames -- --ignored --nocapture`. Pending manual and mixed-content verification.
+
+## Library placement — user feedback (2027-01-01)
+
+- [ ] **Drag and drop from Library onto the canvas.** Allow an item to be dragged out of the Library and dropped at the chosen canvas position, preserving its geometry and existing group structure. Keep click-to-insert available.
+- [ ] **Avoid overlapping click-to-insert placements.** The user observed that clicking a resistor in the Library, then clicking a different item, inserts both at the same canvas position. Choose a nearby unoccupied placement for each successive click insertion so the new item does not cover the preceding one. Preserve existing items, selection, and undo behavior.
+
+User requested logging only; implementation and verification are pending.

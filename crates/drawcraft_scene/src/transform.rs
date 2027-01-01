@@ -1,9 +1,11 @@
 //! Shared selection and handle geometry. Rendering and hit testing use the same positions.
 
-use crate::{Point, Rect};
+use crate::{ObjectStyle, Point, Rect, ShapeKind, style::Roughness};
 
-/// Retain the approved four-point separation from the actual rectangle.
-pub const SELECTION_PADDING: f64 = 4.;
+/// Six document units of clearance at normal zoom; the outline follows object scale.
+pub const SELECTION_PADDING: f64 = 6.;
+/// A small screen-space floor prevents the outline from touching ink at low zoom.
+pub const MIN_SELECTION_GAP: f64 = 4.;
 /// Handle half-size is four points; the hit tolerance is slightly more forgiving.
 pub const HANDLE_RADIUS: f64 = 4.;
 pub const HANDLE_HIT_RADIUS: f64 = 7.;
@@ -54,11 +56,14 @@ impl Corner {
 #[derive(Clone, Copy, Debug)]
 pub struct SelectionMetrics {
     world_per_point: f64,
+    // Ink extends beyond the geometric boundary in world units, unlike the screen gap.
+    ink_outset: f64,
 }
 impl Default for SelectionMetrics {
     fn default() -> Self {
         Self {
             world_per_point: 1.,
+            ink_outset: 0.,
         }
     }
 }
@@ -68,18 +73,42 @@ impl SelectionMetrics {
         if zoom.is_finite() && zoom > 0. {
             Self {
                 world_per_point: 1. / zoom,
+                ink_outset: 0.,
             }
         } else {
             Self::default()
         }
     }
+    /// Include the visible stroke before adding screen-space padding. Text and
+    /// images have no centered boundary stroke; their actual bounds suffice.
+    pub fn with_ink(mut self, kind: ShapeKind, style: ObjectStyle) -> Self {
+        self.ink_outset = Self::ink_outset(kind, style);
+        self
+    }
+    /// Conservative world-space ink extent for stroked geometry, including the
+    /// bounded sketch displacement; this also keeps group outlines off the ink.
+    pub fn ink_outset(kind: ShapeKind, style: ObjectStyle) -> f64 {
+        if matches!(kind, ShapeKind::Text | ShapeKind::Image) {
+            return 0.;
+        }
+        let half = f64::from(style.width) * 0.5;
+        let rough = match (kind, style.roughness) {
+            (_, Roughness::Architect) => 0.,
+            (ShapeKind::Circle, Roughness::Artist) => 3.22,
+            (ShapeKind::Circle, Roughness::Cartoonist) => 6.9,
+            (_, Roughness::Artist) => 1.4,
+            (_, Roughness::Cartoonist) => 3.,
+        };
+        half + rough
+    }
     /// Convert a fixed screen length into the document coordinates used by geometry.
     pub fn world_size(self, points: f64) -> f64 {
         points * self.world_per_point
     }
-    /// Keep a constant screen-space gap between the object and its selection outline.
+    /// Keep the gap proportional to the object when zooming in, but never
+    /// let it shrink below the visible screen-space floor when zooming out.
     pub fn selection_bounds(self, bounds: Rect) -> Rect {
-        let padding = self.world_size(SELECTION_PADDING);
+        let padding = self.ink_outset + SELECTION_PADDING.max(self.world_size(MIN_SELECTION_GAP));
         bounds.inflate(padding, padding)
     }
     /// Corner dots are centered on the visible selection outline.
@@ -210,4 +239,34 @@ pub fn reflow_bounds(original: Rect, measured: Rect, angle: f64) -> Rect {
     }
     let center = rotate_point(measured.center(), original.center(), angle);
     measured + (center - measured.center())
+}
+
+#[cfg(test)]
+mod selection_padding_tests {
+    use super::*;
+
+    /// Previously the outline crossed a two-unit stroke at 500% zoom:
+    /// its five-point half-width exceeded the old four-point padding.
+    #[test]
+    fn selection_outline_retains_gap_outside_visible_strokes() {
+        let bounds = Rect::new(20., 20., 180., 140.);
+        for zoom in [0.25, 1., 5., 20.] {
+            for width in [0.5, 2., 32.] {
+                let style = ObjectStyle {
+                    width,
+                    ..Default::default()
+                };
+                let metrics =
+                    SelectionMetrics::for_zoom(zoom).with_ink(ShapeKind::Rectangle, style);
+                let outline = metrics.selection_bounds(bounds);
+                let gap = (bounds.x0 - outline.x0 - f64::from(width) / 2.) * zoom;
+                assert!((gap - (SELECTION_PADDING * zoom).max(MIN_SELECTION_GAP)).abs() < 1e-8);
+                let corner = metrics.corner_handle(bounds, Corner::TopLeft);
+                assert_eq!(
+                    metrics.hit_resize_handle(bounds, corner),
+                    Some(Corner::TopLeft)
+                );
+            }
+        }
+    }
 }

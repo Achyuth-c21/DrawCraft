@@ -324,3 +324,79 @@ fn magnetic_preview_matches_binding_and_cancel() {
     );
     close(points(&e, arrow.id)[0], on);
 }
+
+/// Both temporary multi-selection and persistent groups rotate all members
+/// about their shared center; connected arrows and undo retain exact bindings.
+#[test]
+fn collective_rotation_preserves_geometry_connectors_and_history() {
+    for grouped in [false, true] {
+        let (mut e, a, b, arrow) = setup();
+        let ids = [a, b, arrow];
+        if grouped {
+            assert!(e.group_objects(&ids));
+        }
+        e.clear_selection();
+        // Marquee fully contains both shapes and the attached arrow.
+        e.begin_selection(Point::new(-20., -20.));
+        e.update_selection_drag(Point::new(420., 120.));
+        e.finish_selection_drag();
+        assert_eq!(e.multi_selected(), &ids);
+        let original = e.scene().clone();
+        let center = e.multi_selection_box().unwrap().center();
+        let handle = e.collective_rotation_handle().unwrap();
+        let quarter = std::f64::consts::FRAC_PI_2;
+        let target = transform::rotate_point(handle, center, quarter);
+        e.begin_selection(handle);
+        assert!(e.selection_transform_active());
+        e.update_selection_drag(handle);
+        assert!(e.history.selection_start.is_none());
+        e.update_selection_drag(target);
+        for shape in original.shapes().iter().filter(|s| !s.kind.is_segment()) {
+            let rotated = e
+                .scene()
+                .shapes()
+                .iter()
+                .find(|s| s.id == shape.id)
+                .unwrap();
+            close(
+                rotated.bounds.center(),
+                transform::rotate_point(shape.bounds.center(), center, quarter),
+            );
+            assert!((rotated.angle - quarter).abs() < 1e-8);
+            assert!((rotated.bounds.width() - shape.bounds.width()).abs() < 1e-8);
+        }
+        let original_arrow = *original.shapes().iter().find(|s| s.id == arrow).unwrap();
+        for (p, q) in original
+            .segment_points(original_arrow)
+            .into_iter()
+            .zip(points(&e, arrow))
+        {
+            close(q, transform::rotate_point(p, center, quarter));
+        }
+        assert_eq!(e.scene().attachments(arrow), original.attachments(arrow));
+        e.scene().validate().unwrap();
+        let rotated = e.scene().clone();
+        e.update_selection_drag(handle);
+        assert_eq!(
+            *e.scene(),
+            original,
+            "return to press bearing must restore exact geometry"
+        );
+        e.update_selection_drag(target);
+        e.cancel_selection_drag();
+        assert_eq!(
+            *e.scene(),
+            original,
+            "Escape must restore the complete selection"
+        );
+        assert_eq!(e.multi_selected(), &ids);
+        e.begin_selection(handle);
+        e.update_selection_drag(target);
+        e.finish_selection_drag();
+        assert_eq!(*e.scene(), rotated);
+        assert!(e.undo());
+        assert_eq!(*e.scene(), original, "one undo restores all shapes");
+        assert!(e.redo());
+        assert_eq!(*e.scene(), rotated);
+    }
+}

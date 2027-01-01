@@ -35,9 +35,7 @@ mod table_editor;
 mod color_picker;
 // Contextual object properties dispatch shared engine appearance commands.
 mod properties;
-// Contextual Group/Ungroup control uses the approved compact toolbar design.
-mod grouping;
-// The Library UI follows the approved Toolbar panel and owns only local catalog state.
+// The Library UI owns the shared right-click selection menu and local catalog state.
 mod library_panel;
 // The approved Export Image dialog routes to the dedicated file exporter.
 mod export_panel;
@@ -99,8 +97,6 @@ enum Icon {
     Plus,
     Undo,
     Redo,
-    Group,
-    Ungroup,
     Trash,
 }
 
@@ -596,11 +592,6 @@ impl eframe::App for DrawCraft {
         // The properties panel follows the selected object and shares its input exclusion rectangle.
         let props = self.shape_canvas.selected_properties(screen);
         let props_rect = props.map(|p| properties::bounds(title_rect, screen, p));
-        // The grouping control blocks the same pointer region that it paints, so clicking it never starts a marquee.
-        let group_rect = (self.active == Icon::Select)
-            .then(|| self.shape_canvas.grouping_selection(screen))
-            .flatten()
-            .map(|(anchor, _)| grouping::bounds(title_rect, screen, anchor));
         // Share the exact Library/context-menu bounds with canvas gesture routing.
         let library_rect = self
             .library
@@ -616,10 +607,21 @@ impl eframe::App for DrawCraft {
                 zoom_rect,
                 history_rect,
                 props_rect.unwrap_or(Rect::NOTHING),
-                group_rect.unwrap_or(Rect::NOTHING),
                 library_rect.unwrap_or(Rect::NOTHING),
+                popup.unwrap_or(Rect::NOTHING),
             ],
-            self.active == Icon::Select,
+            // The same modal surfaces that block canvas gestures must also
+            // dismiss the selection menu rather than leave actions behind them.
+            self.active == Icon::Select
+                && !self.files.busy()
+                && !self.image_import.busy()
+                && !self.export.open()
+                && !self.library.naming()
+                && !self.file_menu_open
+                && self.confirm_file_action.is_none()
+                && self.file_notice.is_none()
+                && !self.properties.picker_open()
+                && !egui::Popup::is_any_open(ui.ctx()),
             &self.shape_canvas,
         );
         let occupied = [
@@ -631,7 +633,6 @@ impl eframe::App for DrawCraft {
             // When the popup is closed, an empty rectangle blocks no canvas input.
             popup.unwrap_or(Rect::NOTHING),
             props_rect.unwrap_or(Rect::NOTHING),
-            group_rect.unwrap_or(Rect::NOTHING),
             library_rect.unwrap_or(Rect::NOTHING),
             self.library.context_bounds().unwrap_or(Rect::NOTHING),
         ];
@@ -841,23 +842,15 @@ impl eframe::App for DrawCraft {
         if next_preview != property_preview {
             ui.ctx().request_repaint();
         }
-        // Group and Ungroup are alternate states of one contextual action; no permanent toolbar slot is added.
-        if self.active == Icon::Select
-            && let Some((anchor, grouped)) = self.shape_canvas.grouping_selection(screen)
-        {
-            let r = grouping::bounds(title_rect, screen, anchor);
-            // Use the same feasible rectangle as input exclusion.
-            if r.is_positive()
-                && grouping::paint(ui, r, colors, grouped)
-                && self.shape_canvas.toggle_group()
-            {
-                ui.ctx().request_repaint();
-            }
-        }
         self.paint_tools_panel(ui, tools_rect, colors, button_width, scale, frame);
         self.paint_utility_panel(ui, utility_rect, colors, button_width, scale);
         if zoom_rect.is_positive() {
             self.paint_bottom_panels(ui, screen, colors, zoom_rect, history_rect);
+        }
+        // The right-click menu owns both Library and collective selection actions.
+        if !self.export.open() {
+            self.library
+                .paint_selection_context(ui, screen, colors, &mut self.shape_canvas);
         }
         // Paint the approved Library on top of the canvas and dispatch insertion through the engine.
         if !self.export.open()

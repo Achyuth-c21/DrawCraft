@@ -144,6 +144,49 @@ impl Scene {
         &self.shapes
     }
 
+    /// Move selected objects by one stacking step without changing geometry,
+    /// payloads, stable IDs or relative order within the selected set.
+    pub fn step_stacking(&mut self, ids: &[u64], forward: bool) -> bool {
+        let selected: HashSet<_> = ids.iter().copied().collect();
+        if selected.is_empty()
+            || self
+                .shapes
+                .iter()
+                .filter(|s| selected.contains(&s.id))
+                .count()
+                != selected.len()
+            || self.groups.iter().any(|group| {
+                group.iter().any(|id| selected.contains(id))
+                    && !group.iter().all(|id| selected.contains(id))
+            })
+        {
+            return false;
+        }
+        let mut changed = false;
+        // Sweep from the destination side: each selected object crosses at
+        // most one unselected neighbor, and selected neighbors never swap.
+        if forward {
+            for i in (0..self.shapes.len().saturating_sub(1)).rev() {
+                if selected.contains(&self.shapes[i].id)
+                    && !selected.contains(&self.shapes[i + 1].id)
+                {
+                    self.shapes.swap(i, i + 1);
+                    changed = true;
+                }
+            }
+        } else {
+            for i in 1..self.shapes.len() {
+                if selected.contains(&self.shapes[i].id)
+                    && !selected.contains(&self.shapes[i - 1].id)
+                {
+                    self.shapes.swap(i, i - 1);
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
     /// Read object appearance without allocating a default entry.
     pub fn style(&self, id: u64) -> ObjectStyle {
         self.styles.get(&id).copied().unwrap_or_default()

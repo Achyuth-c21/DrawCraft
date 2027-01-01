@@ -89,10 +89,56 @@ impl Engine {
 
     /// Remove the identified object, independent of stacking order or hit-testing.
     pub fn delete_object(&mut self, id: u64) -> bool {
+        self.delete_objects(&[id])
+    }
+
+    /// Delete the complete selected set as a single undoable document edit.
+    pub fn delete_selection(&mut self) -> bool {
+        let ids = if self.multi_selected.is_empty() {
+            self.selected.iter().copied().collect::<Vec<_>>()
+        } else {
+            self.multi_selected.clone()
+        };
+        self.delete_objects(&ids)
+    }
+
+    /// Change the selected objects' stacking by one step, recording only
+    /// actual order changes and retaining the selection for repeated actions.
+    pub fn step_selection_stacking(&mut self, forward: bool) -> bool {
         self.cancel_selection_drag();
-        let before = self.scene.clone();
-        if !self.scene.remove_shape(id) {
+        let ids = if self.multi_selected.is_empty() {
+            self.selected.iter().copied().collect::<Vec<_>>()
+        } else {
+            self.multi_selected.clone()
+        };
+        if ids.is_empty() {
             return false;
+        }
+        let before = self.scene.clone();
+        if !self.scene.step_stacking(&ids, forward) {
+            return false;
+        }
+        // Order affects the committed canvas and hit testing even when geometry
+        // is unchanged; invalidate rendering and record exactly one undo step.
+        self.history.record(before, &self.scene);
+        self.revision = self.revision.wrapping_add(1);
+        true
+    }
+
+    /// Both single-object CLI deletion and multi-object desktop deletion share
+    /// the same scene cleanup, connector refresh and one history snapshot.
+    fn delete_objects(&mut self, ids: &[u64]) -> bool {
+        self.cancel_selection_drag();
+        if ids.is_empty()
+            || !ids
+                .iter()
+                .all(|id| self.scene.shapes().iter().any(|s| s.id == *id))
+        {
+            return false;
+        }
+        let before = self.scene.clone();
+        for &id in ids {
+            self.scene.remove_shape(id);
         }
         self.clear_selection();
         self.finish_direct_edit(before);
@@ -131,5 +177,58 @@ impl Engine {
             self.history.record(before, &self.scene);
             self.revision = self.revision.wrapping_add(1);
         }
+    }
+}
+
+#[cfg(test)]
+mod stacking_tests {
+    use super::*;
+
+    /// Group members move together one neighbor at a time. History restores
+    /// the exact prior stacking, and a boundary click creates no undo entry.
+    #[test]
+    fn grouped_stacking_steps_preserve_membership_and_history() {
+        let mut engine = Engine::default();
+        let ids: Vec<_> = (0..5)
+            .map(|_| {
+                engine
+                    .scene
+                    .add_shape(ShapeKind::Rectangle, Rect::new(10., 10., 90., 90.))
+                    .unwrap()
+                    .id
+            })
+            .collect();
+        let [a, b, c, d, e] = ids[..] else {
+            panic!("five objects")
+        };
+        assert!(engine.scene.group_shapes(&[b, c]));
+        let original = engine.scene.clone();
+        let order = |engine: &Engine| {
+            engine
+                .scene
+                .shapes()
+                .iter()
+                .map(|s| s.id)
+                .collect::<Vec<_>>()
+        };
+        engine.multi_selected = vec![b, c];
+        assert!(engine.step_selection_stacking(true));
+        assert_eq!(order(&engine), [a, d, b, c, e]);
+        assert_eq!(engine.multi_selected(), &[b, c]);
+        assert!(engine.selection_is_group());
+        assert!(engine.step_selection_stacking(true));
+        assert_eq!(order(&engine), [a, d, e, b, c]);
+        assert!(!engine.step_selection_stacking(true));
+        assert_eq!(engine.scene.shape_at(Point::new(50., 50.)).unwrap().id, c);
+        assert!(engine.undo());
+        assert_eq!(order(&engine), [a, d, b, c, e]);
+        assert!(engine.undo());
+        assert_eq!(engine.scene, original);
+        assert!(engine.redo());
+        assert_eq!(order(&engine), [a, d, b, c, e]);
+        engine.multi_selected = vec![b, c];
+        assert!(engine.step_selection_stacking(false));
+        assert_eq!(engine.scene, original);
+        assert!(engine.scene.validate().is_ok());
     }
 }

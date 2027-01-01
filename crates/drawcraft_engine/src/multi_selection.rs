@@ -13,6 +13,15 @@ pub(super) enum SelectionDrag {
         // revision for the existing live renderer until this gesture ends.
         start_revision: u64,
     },
+    // Rotate all press-time shapes as one rigid selection around its shared center.
+    Rotate {
+        originals: Vec<Shape>,
+        center: Point,
+        handle: Point,
+        bearing: f64,
+        delta: f64,
+        start_revision: u64,
+    },
     Marquee {
         anchor: Point,
         pointer: Point,
@@ -71,7 +80,63 @@ impl Engine {
         });
     }
 
-    /// A collective translation can reuse local object pixels at the press-time revision.
+    /// Place the collective rotation dot above the shared box. During rotation,
+    /// follow the original handle about the stationary pivot instead of jumping.
+    pub fn collective_rotation_handle(&self) -> Option<Point> {
+        if let Some(SelectionDrag::Rotate {
+            center,
+            handle,
+            delta,
+            ..
+        }) = &self.movement
+        {
+            return Some(transform::rotate_point(*handle, *center, *delta));
+        }
+        let bounds = self.multi_selection_box()?;
+        Some(Point::new(
+            bounds.center().x,
+            bounds.y0
+                - self
+                    .selection_metrics
+                    .world_size(transform::ROTATION_OFFSET),
+        ))
+    }
+
+    /// Give the top dot the same screen-sized grab zone as a single object's dot.
+    pub(super) fn start_collective_rotation(&mut self, point: Point) -> bool {
+        let Some(handle) = self.collective_rotation_handle() else {
+            return false;
+        };
+        if handle.distance(point)
+            > self
+                .selection_metrics
+                .world_size(transform::HANDLE_HIT_RADIUS)
+        {
+            return false;
+        }
+        let Some(bounds) = self.multi_selection_box() else {
+            return false;
+        };
+        let center = bounds.center();
+        let offset = point - center;
+        self.movement = Some(SelectionDrag::Rotate {
+            originals: self
+                .scene
+                .shapes()
+                .iter()
+                .filter(|s| self.multi_selected.contains(&s.id))
+                .copied()
+                .collect(),
+            center,
+            handle,
+            bearing: offset.y.atan2(offset.x),
+            delta: 0.,
+            start_revision: self.revision,
+        });
+        true
+    }
+
+    /// A collective rigid transform can reuse local object pixels at the press-time revision.
     /// The normal scene revision still changes for every geometry edit and history restore.
     pub fn collective_move_revision(&self) -> Option<u64> {
         match &self.movement {
@@ -80,6 +145,7 @@ impl Engine {
                 start_revision,
                 ..
             }) if originals.len() > 1 => Some(*start_revision),
+            Some(SelectionDrag::Rotate { start_revision, .. }) => Some(*start_revision),
             _ => None,
         }
     }
@@ -94,16 +160,25 @@ impl Engine {
         }
     }
 
-    /// Shared move hit area and visible selection outline, including fixed screen padding.
-    /// Using the entire box avoids relying on whether a line, pen path or image is under the cursor.
-    pub fn multi_selection_box(&self) -> Option<Rect> {
+    /// Each selected member has an ink-aware outline, even if it is nested
+    /// inside another selected member. These are visual indicators only.
+    pub fn multi_selection_member_boxes(&self) -> impl Iterator<Item = Rect> + '_ {
         self.scene
             .shapes()
             .iter()
             .filter(|s| self.multi_selected.contains(&s.id))
-            .map(|s| world_bounds(&self.scene, *s))
+            .map(|s| {
+                self.selection_metrics
+                    .with_ink(s.kind, self.scene.style(s.id))
+                    .selection_bounds(world_bounds(&self.scene, *s))
+            })
+    }
+
+    /// Shared move hit area encloses every member's outline; the whole group
+    /// remains draggable, including its empty gaps.
+    pub fn multi_selection_box(&self) -> Option<Rect> {
+        self.multi_selection_member_boxes()
             .reduce(|a, b| a.union(b))
-            .map(|bounds| self.selection_metrics.selection_bounds(bounds))
     }
 
     /// Clear the multi-selection and report whether its chrome changed.

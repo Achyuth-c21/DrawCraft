@@ -279,8 +279,10 @@ pub fn render_scene_view(
             bounds: rectangle.bounds + offset,
             ..*rectangle
         };
-        // Reuse shared selection geometry so the four-point gap and handle hit targets agree.
-        let bounds = transform::selection_bounds(rectangle.bounds);
+        // The headless overlay uses the same ink-aware selection geometry at default zoom.
+        let metrics = transform::SelectionMetrics::default()
+            .with_ink(rectangle.kind, scene.style(rectangle.id));
+        let bounds = metrics.selection_bounds(rectangle.bounds);
         // The outline and all handles rotate together with the object around the same center.
         let selection_transform =
             object_transform(rectangle.bounds, rectangle.angle, pixels_per_point);
@@ -315,6 +317,7 @@ pub fn render_scene_view(
             paint_transform_handles(
                 &mut pixmap,
                 rectangle.bounds,
+                metrics,
                 &paint,
                 selection_transform,
                 color,
@@ -737,6 +740,7 @@ fn object_transform(bounds: Rect, angle: f64, density: f32) -> Transform {
 fn paint_transform_handles(
     pixmap: &mut Pixmap,
     bounds: Rect,
+    metrics: transform::SelectionMetrics,
     paint: &Paint<'_>,
     scale: Transform,
     color: [u8; 4],
@@ -752,7 +756,7 @@ fn paint_transform_handles(
     };
     let r = transform::HANDLE_RADIUS as f32;
     for corner in transform::Corner::ALL {
-        let p = transform::corner_handle(bounds, corner);
+        let p = metrics.corner_handle(bounds, corner);
         let (x, y) = (p.x as f32, p.y as f32);
         let (l, t, rr, b) = (x - r, y - r, x + r, y + r);
         // Small rounded corners match the old outlined square handles.
@@ -774,7 +778,7 @@ fn paint_transform_handles(
         }
     }
     // No stem: keep the approved separate rotation circle, now rotating with the selection.
-    let rotation = transform::rotation_handle(bounds);
+    let rotation = metrics.rotation_handle(bounds);
     if let Some(dot) = PathBuilder::from_circle(rotation.x as f32, rotation.y as f32, r) {
         pixmap.fill_path(&dot, &fill, tiny_skia::FillRule::Winding, scale, None);
         pixmap.stroke_path(&dot, paint, &border, scale, None);
@@ -846,7 +850,13 @@ mod tests {
             .unwrap();
         let pixmap =
             render_shapes(&scene, None, Some(rect.id), 100, 100, 1., [32, 33, 36, 255]).unwrap();
-        let outline = pixmap.pixel(6, 20).unwrap();
+        // The outline has moved outside the stroke; the old pixel is now in the gap.
+        let metrics =
+            transform::SelectionMetrics::default().with_ink(rect.kind, scene.style(rect.id));
+        let outline = pixmap
+            .pixel(metrics.selection_bounds(rect.bounds).x0 as u32, 20)
+            .unwrap();
+        assert_eq!(pixmap.pixel(6, 20).unwrap().alpha(), 0);
         // Neutral outline replaces blue; its dark stroke must still be visible.
         assert!(outline.alpha() > 0);
         assert!(outline.red() < 80);
@@ -870,10 +880,12 @@ mod tests {
             [32, 33, 36, 255],
         )
         .unwrap();
+        let metrics = transform::SelectionMetrics::default()
+            .with_ink(rectangle.kind, scene.style(rectangle.id));
         for point in transform::Corner::ALL
             .into_iter()
-            .map(|corner| transform::corner_handle(rectangle.bounds, corner))
-            .chain([transform::rotation_handle(rectangle.bounds)])
+            .map(|corner| metrics.corner_handle(rectangle.bounds, corner))
+            .chain([metrics.rotation_handle(rectangle.bounds)])
         {
             let pixel = pixmap.pixel(point.x as u32, point.y as u32).unwrap();
             // Hollow handles have an opaque light center, not a solid blue dot.
@@ -1129,7 +1141,9 @@ mod stability_handle_ink_tests {
                 ..Default::default()
             },
         );
-        let corner = transform::corner_handle(shape.bounds, transform::Corner::TopLeft);
+        let corner = transform::SelectionMetrics::default()
+            .with_ink(shape.kind, scene.style(shape.id))
+            .corner_handle(shape.bounds, transform::Corner::TopLeft);
         for (theme, expected) in [([32, 33, 36, 255], 255), ([236, 238, 242, 255], 23)] {
             let pix = render_shapes(&scene, None, Some(shape.id), 150, 150, 1., theme).unwrap();
             let pixel = pix.pixel(corner.x as u32, corner.y as u32).unwrap();

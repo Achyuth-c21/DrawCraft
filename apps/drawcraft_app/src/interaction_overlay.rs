@@ -448,7 +448,7 @@ impl InteractionOverlay {
                 }
             }
             draw_layer(&self.above);
-            paint_handles(&painter, shape, view, color);
+            paint_handles(&painter, shape, view, color, engine.scene().style(shape.id));
         }
     }
     /// Repaint only changed text/table content, not every object behind it.
@@ -577,8 +577,8 @@ impl NavigationOverlay {
     /// Render current geometry directly instead of enlarging an old canvas bitmap.
     pub(super) fn paint(&mut self, ui: &egui::Ui, view: View, color: Color32, engine: &Engine) {
         let scene = engine.scene();
-        // Moving a group only translates text/table/image content, while vector
-        // paths (including refreshed connectors) use current geometry every frame.
+        // Moving or rotating a group leaves local text/table/image pixels unchanged.
+        // Vector paths (including refreshed connectors) use current geometry each frame.
         let collective = engine.collective_move_revision();
         let erasing = engine.erase_preview_revision();
         // A backend limit or display-density change invalidates temporary pixels.
@@ -724,7 +724,7 @@ impl NavigationOverlay {
             if shape.kind.is_segment() {
                 paint_segment_handles(&painter, view, &scene.segment_points(shape), color);
             } else {
-                paint_handles(&painter, shape, view, color);
+                paint_handles(&painter, shape, view, color, engine.scene().style(shape.id));
             }
         }
     }
@@ -1150,9 +1150,15 @@ fn tinted_image_mesh(
 }
 
 /// Reproduce the shared selection geometry with vector drawing rather than rasterizing the canvas.
-pub(super) fn paint_handles(painter: &egui::Painter, shape: Shape, view: View, color: Color32) {
+pub(super) fn paint_handles(
+    painter: &egui::Painter,
+    shape: Shape,
+    view: View,
+    color: Color32,
+    style: ObjectStyle,
+) {
     // Convert the fixed screen padding and rotated square handle dimensions back to world units.
-    let metrics = view.selection_metrics();
+    let metrics = view.selection_metrics().with_ink(shape.kind, style);
     let b = metrics.selection_bounds(shape.bounds);
     let project = |p| screen_point(shape, view, p);
     let stroke = egui::Stroke::new(1., color);
@@ -1283,10 +1289,33 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| {
-                    paint_handles(ui.painter(), shape, view, Color32::BLACK);
+                    paint_handles(
+                        ui.painter(),
+                        shape,
+                        view,
+                        Color32::BLACK,
+                        ObjectStyle::default(),
+                    );
                     paint_segment_handles(ui.painter(), view, &points, Color32::BLACK);
                 },
             );
+            // Compare the actual projected selection path to the visible stroke edge.
+            // The gap grows with zoom, while the corner and rotation dots stay fixed.
+            let outline = output
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Path(p) if p.closed && p.fill == Color32::TRANSPARENT => {
+                        Some(Rect::from_points(&p.points))
+                    }
+                    _ => None,
+                })
+                .expect("selection outline");
+            let ink_left = view.project(shape.bounds.origin()).x
+                - view.length(ObjectStyle::default().width) / 2.;
+            let expected = (transform::SELECTION_PADDING as f32 * zoom)
+                .max(transform::MIN_SELECTION_GAP as f32);
+            assert!((ink_left - outline.min.x - expected).abs() < 0.001);
             let circles: Vec<_> = output
                 .shapes
                 .iter()
@@ -2246,7 +2275,13 @@ mod stability_mesh_tests {
                     ..Default::default()
                 };
                 paint_area_styled(ui.painter(), screen.into(), huge, Color32::BLACK, style);
-                paint_handles(ui.painter(), huge, screen.into(), Color32::BLACK);
+                paint_handles(
+                    ui.painter(),
+                    huge,
+                    screen.into(),
+                    Color32::BLACK,
+                    ObjectStyle::default(),
+                );
                 paint_segment_handles(
                     ui.painter(),
                     screen.into(),

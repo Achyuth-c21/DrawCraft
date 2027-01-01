@@ -512,6 +512,10 @@ impl Engine {
     /// Resolve the press without changing document geometry or history.
     fn begin_selection_gesture(&mut self, point: Point) {
         // Check handles before ordinary hit testing; they sit outside the shape itself.
+        // The collective rotation handle lives above the box and must win before deselection.
+        if self.start_collective_rotation(point) {
+            return;
+        }
         // The collective box takes priority over every individual hit area within it.
         if self
             .multi_selection_box()
@@ -536,6 +540,7 @@ impl Engine {
             if original.kind == ShapeKind::Table
                 && self
                     .selection_metrics
+                    .with_ink(original.kind, self.scene.style(original.id))
                     .hit_resize_handle(original.bounds, local)
                     .is_none()
                 && let Some(table) = self.scene.table(original.id)
@@ -595,6 +600,7 @@ impl Engine {
             if !original.kind.is_segment()
                 && self
                     .selection_metrics
+                    .with_ink(original.kind, self.scene.style(original.id))
                     .rotation_handle(original.bounds)
                     .distance(local)
                     <= self
@@ -696,6 +702,71 @@ impl Engine {
                     }
                 }
             }
+            Some(SelectionDrag::Rotate {
+                originals,
+                center,
+                bearing,
+                delta,
+                ..
+            }) => {
+                let offset = point - *center;
+                if offset.hypot() < self.selection_metrics.world_size(1.) {
+                    return;
+                }
+                // Derive each frame from the initial bearing, not the last rounded angle.
+                let next = offset.y.atan2(offset.x) - *bearing;
+                if next == *delta {
+                    return;
+                }
+                if next == 0. {
+                    // Returning to the press bearing is an exact no-op, including connectors.
+                    if let Some(before) = self.history.selection_start.take() {
+                        self.scene = before;
+                        self.revision = self.revision.wrapping_add(1);
+                    }
+                    *delta = 0.;
+                    return;
+                }
+                let moved_bounds = |shape: &Shape| {
+                    let new_center = transform::rotate_point(shape.bounds.center(), *center, next);
+                    Rect::from_center_size(new_center, shape.bounds.size())
+                };
+                // Check the complete set before mutation, so extreme geometry cannot cause
+                // a partially applied group rotation.
+                if originals.iter().any(|shape| {
+                    let b = moved_bounds(shape);
+                    !b.is_finite()
+                        || !b.center().is_finite()
+                        || b.width() <= 0.
+                        || b.height() <= 0.
+                        || !b.width().is_finite()
+                        || !b.height().is_finite()
+                }) {
+                    return;
+                }
+                let before = self
+                    .history
+                    .selection_start
+                    .get_or_insert_with(|| self.scene.clone());
+                let mut changed = false;
+                for shape in originals.iter() {
+                    if before.attachments(shape.id) != [None, None] {
+                        changed |= self.scene.rotate_connected(before, shape.id, *center, next);
+                    } else {
+                        changed |= self.scene.set_shape_bounds(shape.id, moved_bounds(shape));
+                        changed |= self.scene.set_shape_angle(
+                            shape.id,
+                            (shape.angle + next).rem_euclid(std::f64::consts::TAU),
+                        );
+                    }
+                }
+                // Refresh attached arrows only after all target shapes have rotated.
+                if changed {
+                    self.scene.refresh_connectors();
+                    self.revision = self.revision.wrapping_add(1);
+                }
+                *delta = next;
+            }
             None => {}
         }
     }
@@ -712,6 +783,17 @@ impl Engine {
 
     /// Cancel a marquee or restore the original bounds of every moved object.
     pub fn cancel_move(&mut self) {
+        // Restore all rotated members and affected connectors atomically.
+        if matches!(self.movement, Some(SelectionDrag::Rotate { .. })) {
+            self.movement = None;
+            if let Some(before) = self.history.selection_start.take()
+                && self.scene != before
+            {
+                self.scene = before;
+                self.revision = self.revision.wrapping_add(1);
+            }
+            return;
+        }
         // Connected paths can change more than the selected object's bounds during a move.
         // Restore the already-captured scene snapshot instead of reconstructing affected paths.
         if let Some(before) = self.history.selection_start.take()
@@ -744,7 +826,10 @@ impl Engine {
     /// marquee selection does not take over panel hover cursors.
     pub fn selection_transform_active(&self) -> bool {
         self.history.selection_start.is_some()
-            || matches!(self.movement, Some(SelectionDrag::Move { .. }))
+            || matches!(
+                self.movement,
+                Some(SelectionDrag::Move { .. } | SelectionDrag::Rotate { .. })
+            )
     }
 
     /// Escape first cancels an unfinished selection gesture; a later idle
@@ -796,6 +881,7 @@ impl Engine {
     /// horizontally, so its unsupported vertical edges must not start a drag.
     fn shape_resize_target(&self, shape: Shape, local: Point) -> Option<transform::ResizeTarget> {
         self.selection_metrics
+            .with_ink(shape.kind, self.scene.style(shape.id))
             .hit_resize_target(shape.bounds, local)
             .filter(|target| {
                 shape.kind != ShapeKind::Text
@@ -877,6 +963,13 @@ impl Engine {
     /// Whether the rotation handle is hovered or currently being dragged.
     pub fn rotation_handle_at(&self, point: Point) -> bool {
         self.rotating.is_some()
+            || matches!(self.movement, Some(SelectionDrag::Rotate { .. }))
+            || self.collective_rotation_handle().is_some_and(|handle| {
+                handle.distance(point)
+                    <= self
+                        .selection_metrics
+                        .world_size(transform::HANDLE_HIT_RADIUS)
+            })
             || self
                 .scene
                 .shapes()
@@ -889,6 +982,7 @@ impl Engine {
                     }
                     let local = transform::rotate_point(point, r.bounds.center(), -r.angle);
                     self.selection_metrics
+                        .with_ink(r.kind, self.scene.style(r.id))
                         .rotation_handle(r.bounds)
                         .distance(local)
                         <= self
@@ -1354,7 +1448,10 @@ mod tests {
         for zoom in [0.25, 1., 5.] {
             let mut engine = Engine::default();
             engine.set_selection_zoom(zoom);
-            let metrics = transform::SelectionMetrics::for_zoom(zoom);
+            let metrics = transform::SelectionMetrics::for_zoom(zoom).with_ink(
+                ShapeKind::Rectangle,
+                drawcraft_scene::ObjectStyle::default(),
+            );
             engine.begin_shape(ShapeKind::Rectangle, Point::new(100., 100.));
             engine.update_shape(Point::new(300., 240.));
             let original = engine.finish_shape().unwrap();

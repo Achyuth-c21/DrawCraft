@@ -109,24 +109,31 @@ impl ShapeCanvas {
             .insert_fragment(scene, self.view(screen).unproject(screen.center()))
     }
 
-    /// Project the same collective selection box used by both movement and painting.
-    pub(super) fn grouping_selection(&self, screen: Rect) -> Option<(Rect, bool)> {
+    /// Only a completed collective selection has a Group or Ungroup menu row.
+    pub(super) fn grouping_action(&self) -> Option<bool> {
         if self.text_editor.is_some()
             || self.table_editor.is_some()
             || self.engine.marquee().is_some()
+            || self.engine.multi_selected().len() < 2
         {
             return None;
         }
-        Some((
-            self.view(screen)
-                .project_rect(self.engine.multi_selection_box()?),
-            self.engine.selection_is_group(),
-        ))
+        Some(self.engine.selection_is_group())
     }
 
-    /// Dispatch the contextual button to the shared engine and its document history.
+    /// Dispatch the right-click action to the shared engine and document history.
     pub(super) fn toggle_group(&mut self) -> bool {
         self.engine.toggle_group()
+    }
+
+    /// Remove the captured selection through the shared undoable engine command.
+    pub(super) fn delete_selection(&mut self) -> bool {
+        self.engine.delete_selection()
+    }
+
+    /// Reuse the same shared selection and history for stacking changes.
+    pub(super) fn step_selection_stacking(&mut self, forward: bool) -> bool {
+        self.engine.step_selection_stacking(forward)
     }
 
     /// Read selected style and table dimensions from the shared scene.
@@ -1031,7 +1038,15 @@ impl ShapeCanvas {
             let point = view.unproject(pos);
             // Use exactly the same collective box for its hover cursor and drag hit test.
             if !self.engine.multi_selected().is_empty() {
-                if self
+                // The shared dot advertises the same grab cursor as ordinary rotation.
+                if self.engine.rotation_handle_at(point) {
+                    ui.ctx()
+                        .set_cursor_icon(if ui.input(|i| i.pointer.primary_down()) {
+                            egui::CursorIcon::Grabbing
+                        } else {
+                            egui::CursorIcon::Grab
+                        });
+                } else if self
                     .engine
                     .multi_selection_box()
                     .is_some_and(|bounds| bounds.contains(point))
@@ -1198,13 +1213,35 @@ impl ShapeCanvas {
                 egui::StrokeKind::Inside,
             );
         } else if let Some(rect) = self.engine.multi_selection_box() {
-            // The resulting single shared outline is movable; shared by temporary selection and persistent groups; no individual resize handles.
+            // A single shared box previously hid nested selected objects. Draw the
+            // individual member outlines first, skipping a duplicate of the group box.
+            // The group remains the only draggable collective region; no extra handles.
+            for member in self.engine.multi_selection_member_boxes() {
+                if member != rect {
+                    painter.rect_stroke(
+                        view.project_rect(member),
+                        0.,
+                        egui::Stroke::new(1., color),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+            }
             painter.rect_stroke(
                 view.project_rect(rect),
                 0.,
                 egui::Stroke::new(1., color),
                 egui::StrokeKind::Inside,
             );
+            // One screen-sized rotation dot for the collective selection, not one per member.
+            if let Some(handle) = self.engine.collective_rotation_handle() {
+                let surface = Color32::from_gray(if color.r() > 128 { 23 } else { 255 });
+                painter.circle(
+                    view.project(handle),
+                    drawcraft_scene::transform::HANDLE_RADIUS as f32,
+                    surface,
+                    egui::Stroke::new(1., color),
+                );
+            }
         }
     }
 
@@ -1241,8 +1278,8 @@ impl ShapeCanvas {
                     | ShapeKind::Pen
             )
         });
-        // A collective translation uses the same ordered navigation painter:
-        // its local content pixels are unchanged while positions move.
+        // Collective translation and rotation reuse the same ordered navigation painter:
+        // the local content pixels are unchanged while positions and angles move.
         let preview = self
             .property_preview
             .filter(|(id, _)| self.engine.selected() == Some(*id));
@@ -1400,7 +1437,13 @@ impl ShapeCanvas {
                     color,
                 );
             } else {
-                paint_handles(&painter, shape, view, color);
+                paint_handles(
+                    &painter,
+                    shape,
+                    view,
+                    color,
+                    self.engine.scene().style(shape.id),
+                );
             }
         }
         self.paint_draft(ui, view, color);
@@ -1626,6 +1669,140 @@ mod tests {
 
     /// Exercise the native canvas pointer path: only the arrow tip moves as
     /// it crosses the fixed screen-point snap threshold, at every zoom.
+    /// A rectangle containing an ellipse must show both selected members,
+    /// rather than a single outline that looks like only the rectangle is selected.
+    #[test]
+    fn nested_multi_selection_paints_both_outlines() {
+        let mut scene = drawcraft_scene::Scene::default();
+        let outer = scene
+            .add_shape(
+                ShapeKind::Rectangle,
+                drawcraft_scene::Rect::new(100., 100., 300., 300.),
+            )
+            .unwrap();
+        let inner = scene
+            .add_shape(
+                ShapeKind::Circle,
+                drawcraft_scene::Rect::new(150., 150., 250., 250.),
+            )
+            .unwrap();
+        let mut canvas = ShapeCanvas::default();
+        canvas.open_document(scene).unwrap();
+        canvas.engine.begin_selection(Point::new(80., 80.));
+        canvas.engine.update_selection_drag(Point::new(320., 320.));
+        canvas.engine.finish_selection_drag();
+        assert_eq!(canvas.engine.multi_selected(), &[outer.id, inner.id]);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800., 600.));
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| canvas.paint_selection_box(ui, screen, Color32::BLUE),
+        );
+        // This test inspects vector outlines, so no font texture upload is needed.
+        output.textures_delta.clear();
+        let outlines: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Rect(r) if r.stroke.color == Color32::BLUE => Some(r.rect),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(outlines.len(), 2);
+        assert!(
+            outlines
+                .iter()
+                .any(|r| r.contains_rect(outlines[0]) && r.contains_rect(outlines[1]))
+        );
+    }
+
+    /// The collective rotation dot is visible, screen-sized and actually
+    /// rotates the selected objects through the native pointer route.
+    #[test]
+    fn collective_rotation_handle_dispatches_pointer_rotation() {
+        let mut scene = drawcraft_scene::Scene::default();
+        let first = scene
+            .add_shape(
+                ShapeKind::Rectangle,
+                drawcraft_scene::Rect::new(100., 150., 160., 210.),
+            )
+            .unwrap();
+        scene
+            .add_shape(
+                ShapeKind::Circle,
+                drawcraft_scene::Rect::new(240., 150., 300., 210.),
+            )
+            .unwrap();
+        let mut canvas = ShapeCanvas::default();
+        canvas.open_document(scene.clone()).unwrap();
+        canvas.engine.begin_selection(Point::new(80., 120.));
+        canvas.engine.update_selection_drag(Point::new(320., 240.));
+        canvas.engine.finish_selection_drag();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800., 600.));
+        let ctx = egui::Context::default();
+        let run = |canvas: &mut ShapeCanvas, events| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    focused: true,
+                    ..Default::default()
+                },
+                |ui| {
+                    canvas.interact_selection(ui, screen, &[], true);
+                    canvas.paint_selection_box(ui, screen, Color32::BLUE);
+                },
+            );
+            output.textures_delta.clear();
+            output
+        };
+        let center = canvas.engine.multi_selection_box().unwrap().center();
+        let handle = canvas.engine.collective_rotation_handle().unwrap();
+        let pos = canvas.view(screen).project(handle);
+        let output = run(&mut canvas, vec![egui::Event::PointerMoved(pos)]);
+        assert!(output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Circle(c) if c.center.distance(pos) < 0.001 && (c.radius - 4.).abs() < 0.001)));
+        assert_eq!(output.platform_output.cursor_icon, egui::CursorIcon::Grab);
+        let target = canvas
+            .view(screen)
+            .project(drawcraft_scene::transform::rotate_point(
+                handle,
+                center,
+                std::f64::consts::FRAC_PI_2,
+            ));
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        run(
+            &mut canvas,
+            vec![
+                button(pos, true),
+                egui::Event::PointerMoved(target),
+                button(target, false),
+            ],
+        );
+        let rotated = canvas.engine.scene().shapes()[0];
+        assert!((rotated.angle - std::f64::consts::FRAC_PI_2).abs() < 1e-6);
+        assert!(
+            rotated
+                .bounds
+                .center()
+                .distance(drawcraft_scene::transform::rotate_point(
+                    first.bounds.center(),
+                    center,
+                    std::f64::consts::FRAC_PI_2
+                ))
+                < 1e-6
+        );
+        assert!(canvas.engine.undo());
+        assert_eq!(canvas.engine.scene(), &scene);
+    }
+
     #[test]
     fn magnetic_arrow_preview_jumps_to_edge_and_releases() {
         use drawcraft_scene::{Shape, segment::Segment};
@@ -3392,9 +3569,9 @@ mod tests {
         assert!(draw(&mut canvas) > 0, "committed ink must render");
     }
 
-    /// Real pointer clicks on the contextual control never deselect the canvas or start a marquee.
+    /// Right-click actions share the selection menu and never start a marquee.
     #[test]
-    fn grouping_button_toggles_selected_set() {
+    fn selection_context_menu_groups_ungroups_and_keeps_library_action() {
         use drawcraft_scene::{Rect as WorldRect, Scene};
         let mut scene = Scene::default();
         let a = scene
@@ -3405,16 +3582,20 @@ mod tests {
             .unwrap();
         let mut canvas = ShapeCanvas::default();
         canvas.open_document(scene).unwrap();
+        let mut library = super::super::library_panel::LibraryPanel::default();
         let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(900., 600.));
-        let title = Rect::from_min_size(Pos2::new(12., 12.), Vec2::new(252., 60.));
         let ctx = egui::Context::default();
-        let button = |pos, pressed| egui::Event::PointerButton {
+        let button = |pos, button, pressed| egui::Event::PointerButton {
             pos,
-            button: egui::PointerButton::Primary,
+            button,
             pressed,
             modifiers: egui::Modifiers::NONE,
         };
-        let run = |canvas: &mut ShapeCanvas, events| {
+        let primary = egui::PointerButton::Primary;
+        let secondary = egui::PointerButton::Secondary;
+        let run = |canvas: &mut ShapeCanvas,
+                   library: &mut super::super::library_panel::LibraryPanel,
+                   events| {
             let mut output = ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(screen),
@@ -3423,60 +3604,156 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| {
-                    let occupied = canvas
-                        .grouping_selection(screen)
-                        .map(|(anchor, _)| super::super::grouping::bounds(title, screen, anchor));
-                    let blocked = [occupied.unwrap_or(Rect::NOTHING)];
-                    canvas.interact_selection(ui, screen, &blocked, true);
-                    if let Some((anchor, grouped)) = canvas.grouping_selection(screen) {
-                        let rect = super::super::grouping::bounds(title, screen, anchor);
-                        if super::super::grouping::paint(
-                            ui,
-                            rect,
-                            super::super::Palette::new(false),
-                            grouped,
-                        ) {
-                            canvas.toggle_group();
-                        }
-                    }
+                    library.interact_context(ui, screen, &[], true, canvas);
+                    let occupied = [library.context_bounds().unwrap_or(Rect::NOTHING)];
+                    canvas.interact_selection(ui, screen, &occupied, true);
+                    library.paint_selection_context(
+                        ui,
+                        screen,
+                        super::super::Palette::new(false),
+                        canvas,
+                    );
                 },
             );
             output.textures_delta.clear();
         };
+        let click = |canvas: &mut ShapeCanvas,
+                     library: &mut super::super::library_panel::LibraryPanel,
+                     p,
+                     kind| {
+            run(
+                canvas,
+                library,
+                vec![egui::Event::PointerMoved(p), button(p, kind, true)],
+            );
+            run(canvas, library, vec![button(p, kind, false)]);
+        };
+        // A single object has only Add to Library and Delete.
+        let single = canvas.view(screen).project(Point::new(160., 180.));
+        click(&mut canvas, &mut library, single, primary);
+        click(&mut canvas, &mut library, single, secondary);
+        let single_menu = library.context_bounds().unwrap();
+        assert_eq!(single_menu.size(), Vec2::new(190., 171.));
+        // The first two stacking actions cross exactly one object and retain
+        // the active selection so both actions can be performed consecutively.
+        let bring = single_menu.min + Vec2::new(95., 65.);
+        run(
+            &mut canvas,
+            &mut library,
+            vec![egui::Event::PointerMoved(bring)],
+        );
+        click(&mut canvas, &mut library, bring, primary);
+        assert_eq!(canvas.document_scene().shapes(), &[b, a]);
+        click(&mut canvas, &mut library, single, secondary);
+        let back = library.context_bounds().unwrap().min + Vec2::new(95., 106.);
+        run(
+            &mut canvas,
+            &mut library,
+            vec![egui::Event::PointerMoved(back)],
+        );
+        click(&mut canvas, &mut library, back, primary);
+        assert_eq!(canvas.document_scene().shapes(), &[a, b]);
+        assert!(canvas.engine.undo());
+        assert_eq!(canvas.document_scene().shapes(), &[b, a]);
+        assert!(canvas.engine.redo());
+        assert_eq!(canvas.document_scene().shapes(), &[a, b]);
+        click(&mut canvas, &mut library, single, primary);
+        click(&mut canvas, &mut library, single, secondary);
+        let single_menu = library.context_bounds().unwrap();
+        let single_delete = single_menu.min + Vec2::new(95., 147.);
+        run(
+            &mut canvas,
+            &mut library,
+            vec![egui::Event::PointerMoved(single_delete)],
+        );
+        click(&mut canvas, &mut library, single_delete, primary);
+        assert_eq!(canvas.document_scene().shapes(), &[b]);
+        assert!(canvas.engine.undo());
+        assert_eq!(canvas.document_scene().shapes(), &[a, b]);
         let start = canvas.view(screen).project(Point::new(120., 140.));
         let end = canvas.view(screen).project(Point::new(295., 225.));
         run(
             &mut canvas,
-            vec![egui::Event::PointerMoved(start), button(start, true)],
+            &mut library,
+            vec![
+                egui::Event::PointerMoved(start),
+                button(start, primary, true),
+            ],
         );
-        run(&mut canvas, vec![egui::Event::PointerMoved(end)]);
-        run(&mut canvas, vec![button(end, false)]);
-        assert_eq!(canvas.engine.multi_selected(), &[a.id, b.id]);
-        let r = super::super::grouping::bounds(
-            title,
-            screen,
-            canvas.grouping_selection(screen).unwrap().0,
-        );
-        assert_eq!(r.size(), Vec2::new(124., 60.));
-        let p = r.center();
         run(
             &mut canvas,
-            vec![egui::Event::PointerMoved(p), button(p, true)],
+            &mut library,
+            vec![egui::Event::PointerMoved(end)],
         );
-        run(&mut canvas, vec![button(p, false)]);
-        assert!(canvas.engine.selection_is_group());
+        run(&mut canvas, &mut library, vec![button(end, primary, false)]);
         assert_eq!(canvas.engine.multi_selected(), &[a.id, b.id]);
-        assert_eq!(
-            super::super::grouping::bounds(
-                title,
-                screen,
-                canvas.grouping_selection(screen).unwrap().0
-            ),
-            r
+        assert!(
+            library.context_bounds().is_none(),
+            "selection alone must not show an action menu"
         );
-        run(&mut canvas, vec![button(p, true)]);
-        run(&mut canvas, vec![button(p, false)]);
-        assert!(!canvas.engine.selection_is_group());
+        let selected = canvas.view(screen).project(Point::new(160., 180.));
+        for grouped in [true, false] {
+            click(&mut canvas, &mut library, selected, secondary);
+            let rect = library
+                .context_bounds()
+                .expect("right-click selection menu");
+            assert_eq!(rect.size(), Vec2::new(190., 212.));
+            let group_row = rect.min + Vec2::new(95., 65.);
+            // Moving into a newly opened native Area lets its layout settle
+            // before the actual pointer press, like a physical mouse.
+            run(
+                &mut canvas,
+                &mut library,
+                vec![egui::Event::PointerMoved(group_row)],
+            );
+            click(&mut canvas, &mut library, group_row, primary);
+            assert_eq!(canvas.engine.selection_is_group(), grouped);
+            assert_eq!(canvas.engine.multi_selected(), &[a.id, b.id]);
+            assert!(library.context_bounds().is_none());
+        }
+        // Delete an entire selection as one history transaction, retaining
+        // the exact prior scene when Undo restores it.
+        assert!(canvas.toggle_group());
+        let before = canvas.document_scene().clone();
+        click(&mut canvas, &mut library, selected, secondary);
+        let delete_row = library.context_bounds().unwrap().min + Vec2::new(95., 188.);
+        run(
+            &mut canvas,
+            &mut library,
+            vec![egui::Event::PointerMoved(delete_row)],
+        );
+        click(&mut canvas, &mut library, delete_row, primary);
+        assert!(canvas.document_scene().shapes().is_empty());
+        assert!(canvas.engine.undo());
+        assert_eq!(canvas.document_scene(), &before);
+        assert!(canvas.engine.redo());
+        assert!(canvas.document_scene().shapes().is_empty());
+        assert!(canvas.engine.undo());
+        run(
+            &mut canvas,
+            &mut library,
+            vec![
+                egui::Event::PointerMoved(start),
+                button(start, primary, true),
+            ],
+        );
+        run(
+            &mut canvas,
+            &mut library,
+            vec![egui::Event::PointerMoved(end)],
+        );
+        run(&mut canvas, &mut library, vec![button(end, primary, false)]);
+        assert_eq!(canvas.engine.multi_selected(), &[a.id, b.id]);
+        // The original action still captures the selected fragment and opens naming.
+        click(&mut canvas, &mut library, selected, secondary);
+        let r = library.context_bounds().unwrap();
+        click(
+            &mut canvas,
+            &mut library,
+            r.min + Vec2::new(95., 24.),
+            primary,
+        );
+        assert!(library.naming());
         assert_eq!(canvas.engine.multi_selected(), &[a.id, b.id]);
     }
 }

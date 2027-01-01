@@ -1,4 +1,4 @@
-//! Approved Toolbar Library panel (frame 1346) and contextual Add to Library (3907).
+//! Approved Toolbar Library panel (frame 1346) and shared selection context menu.
 use super::{Palette, panel, shape_canvas::ShapeCanvas, title_label};
 use drawcraft_scene::Scene;
 use drawcraft_storage::library::{self, LibraryItem};
@@ -13,10 +13,28 @@ pub(super) struct LibraryPanel {
     load_failed: bool,
     notice: Option<String>,
     search: String,
-    context: Option<(Rect, Scene)>,
+    context: Option<SelectionContext>,
     pending: Option<Scene>,
     name: String,
     thumbnails: HashMap<(usize, Color32), Option<egui::TextureHandle>>,
+}
+
+/// Stable action identity is independent of how many rows are currently visible.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum SelectionAction {
+    Library,
+    Group,
+    Forward,
+    Backward,
+    Delete,
+}
+
+/// A right-click menu captures the selected fragment and the applicable group action.
+struct SelectionContext {
+    rect: Rect,
+    point: Pos2,
+    scene: Scene,
+    grouped: Option<bool>,
 }
 
 impl Default for LibraryPanel {
@@ -91,7 +109,7 @@ impl LibraryPanel {
         self.pending.is_some()
     }
     pub fn context_bounds(&self) -> Option<Rect> {
-        self.context.as_ref().map(|(r, _)| *r)
+        self.context.as_ref().map(|menu| menu.rect)
     }
 
     /// A single empty-canvas press closes the panel without consuming the canvas gesture.
@@ -133,7 +151,7 @@ impl LibraryPanel {
         }
         // A context menu with fixed controls cannot fit a smaller surface.
         // Also discard a previously visible menu if a window resize clips it.
-        let size = Vec2::new(190., 48.);
+        let size = Vec2::new(190., 171.);
         if screen.width() < size.x || screen.height() < size.y {
             self.context = None;
             return;
@@ -162,13 +180,26 @@ impl LibraryPanel {
             && screen.contains(pos)
             && !occupied.iter().any(|r| r.contains(pos))
         {
-            self.context = canvas.library_selection(screen, pos).ok().map(|scene| {
-                let at = Pos2::new(
-                    pos.x.min(screen.right() - size.x),
-                    pos.y.min(screen.bottom() - size.y),
-                );
-                (Rect::from_min_size(at, size), scene)
-            });
+            let grouped = canvas.grouping_action();
+            // Every selection has Library, stacking and Delete; only a
+            // collective selection needs the additional Group/Ungroup row.
+            let size = Vec2::new(size.x, if grouped.is_some() { 212. } else { size.y });
+            self.context = if screen.width() >= size.x && screen.height() >= size.y {
+                canvas.library_selection(screen, pos).ok().map(|scene| {
+                    let at = Pos2::new(
+                        pos.x.min(screen.right() - size.x),
+                        pos.y.min(screen.bottom() - size.y),
+                    );
+                    SelectionContext {
+                        rect: Rect::from_min_size(at, size),
+                        point: pos,
+                        scene,
+                        grouped,
+                    }
+                })
+            } else {
+                None
+            };
         }
     }
 
@@ -193,6 +224,113 @@ impl LibraryPanel {
             Err(e) => {
                 self.notice = Some(e);
                 false
+            }
+        }
+    }
+
+    /// Paint the same context surface for Library and grouping actions.
+    /// The captured selection is checked again before changing the document:
+    /// keyboard/history navigation must not group a different selection.
+    pub(super) fn paint_selection_context(
+        &mut self,
+        ui: &mut egui::Ui,
+        screen: Rect,
+        colors: Palette,
+        canvas: &mut ShapeCanvas,
+    ) {
+        let Some(menu) = &self.context else { return };
+        let mut clicked = None;
+        egui::Area::new(egui::Id::unique("library-context"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(menu.rect.min)
+            .movable(false)
+            .fade_in(false)
+            .show(ui.ctx(), |ui| {
+                let (r, _) = ui.allocate_exact_size(menu.rect.size(), Sense::hover());
+                panel(ui.painter(), r, colors, 1.);
+                let labels = [
+                    (SelectionAction::Library, Some("Add to Library")),
+                    (
+                        SelectionAction::Group,
+                        menu.grouped
+                            .map(|grouped| if grouped { "Ungroup" } else { "Group" }),
+                    ),
+                    (SelectionAction::Forward, Some("Bring Forward")),
+                    (SelectionAction::Backward, Some("Send Backward")),
+                    (SelectionAction::Delete, Some("Delete")),
+                ];
+                // Filter absent actions before numbering to keep all rows contiguous.
+                for (index, (action, label)) in labels
+                    .into_iter()
+                    .filter_map(|(action, label)| label.map(|label| (action, label)))
+                    .enumerate()
+                {
+                    let row = Rect::from_min_size(
+                        r.min + Vec2::new(6., 6. + 41. * index as f32),
+                        Vec2::new(r.width() - 12., 36.),
+                    );
+                    let response = ui.interact(
+                        row,
+                        ui.scope_id().with(("selection-action", action)),
+                        Sense::click(),
+                    );
+                    response.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label)
+                    });
+                    ui.painter().rect_filled(
+                        row,
+                        8.,
+                        if response.hovered() {
+                            colors.active
+                        } else {
+                            colors.button
+                        },
+                    );
+                    ui.painter().text(
+                        row.left_center() + Vec2::new(10., 0.),
+                        Align2::LEFT_CENTER,
+                        label,
+                        FontId::proportional(14.),
+                        colors.text,
+                    );
+                    if response.has_focus() {
+                        ui.painter().rect_stroke(
+                            row,
+                            8.,
+                            Stroke::new(1., colors.active_border),
+                            StrokeKind::Inside,
+                        );
+                    }
+                    if response.clicked() {
+                        clicked = Some(action);
+                    }
+                }
+            });
+        if let Some(action) = clicked
+            && let Some(menu) = self.context.take()
+        {
+            // Close the popup on every action. Before changing the drawing,
+            // recheck the captured selection so a stale menu cannot delete
+            // or group objects other than the ones originally right-clicked.
+            if action == SelectionAction::Library {
+                self.pending = Some(menu.scene);
+                self.name.clear();
+            } else if canvas
+                .library_selection(screen, menu.point)
+                .is_ok_and(|scene| scene == menu.scene)
+            {
+                let changed = match action {
+                    SelectionAction::Group if canvas.grouping_action() == menu.grouped => {
+                        canvas.toggle_group()
+                    }
+                    SelectionAction::Forward => canvas.step_selection_stacking(true),
+                    SelectionAction::Backward => canvas.step_selection_stacking(false),
+                    SelectionAction::Delete => canvas.delete_selection(),
+                    _ => false,
+                };
+                if changed {
+                    ui.ctx().request_repaint();
+                }
             }
         }
     }
@@ -498,58 +636,6 @@ impl LibraryPanel {
                     items.remove(index);
                 }
             });
-        }
-        if let Some((r, scene)) = &self.context {
-            let mut add = false;
-            egui::Area::new(egui::Id::unique("library-context"))
-                .order(egui::Order::Foreground)
-                .fixed_pos(r.min)
-                .movable(false)
-                .fade_in(false)
-                .show(&ctx, |ui| {
-                    let (r, _) = ui.allocate_exact_size(r.size(), Sense::hover());
-                    panel(ui.painter(), r, colors, 1.);
-                    let row = r.shrink(6.);
-                    let response =
-                        ui.interact(row, ui.scope_id().with("add-to-library"), Sense::click());
-                    response.widget_info(|| {
-                        egui::WidgetInfo::labeled(
-                            egui::Role::Button,
-                            ui.is_enabled(),
-                            "Add to Library",
-                        )
-                    });
-                    ui.painter().rect_filled(
-                        row,
-                        8.,
-                        if response.hovered() {
-                            colors.active
-                        } else {
-                            colors.button
-                        },
-                    );
-                    ui.painter().text(
-                        row.left_center() + Vec2::new(10., 0.),
-                        Align2::LEFT_CENTER,
-                        "Add to Library",
-                        FontId::proportional(14.),
-                        colors.text,
-                    );
-                    if response.has_focus() {
-                        ui.painter().rect_stroke(
-                            row,
-                            8.,
-                            Stroke::new(1., colors.active_border),
-                            StrokeKind::Inside,
-                        );
-                    }
-                    add = response.clicked();
-                });
-            if add {
-                self.pending = Some(scene.clone());
-                self.name.clear();
-                self.context = None;
-            }
         }
         if self.pending.is_some() {
             let mut save = false;

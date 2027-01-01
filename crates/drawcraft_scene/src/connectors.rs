@@ -246,6 +246,26 @@ impl Scene {
         self.write_polyline(id, &points, true)
     }
 
+    /// Rotate a connected arrow from its original points. Its current endpoints
+    /// may already have been refreshed by moving targets, so never accumulate motion.
+    pub fn rotate_connected(
+        &mut self,
+        original: &Self,
+        id: u64,
+        center: Point,
+        delta: f64,
+    ) -> bool {
+        let Some(shape) = original.shapes.iter().find(|s| s.id == id) else {
+            return false;
+        };
+        let points: Vec<_> = original
+            .segment_points(*shape)
+            .into_iter()
+            .map(|p| crate::transform::rotate_point(p, center, delta))
+            .collect();
+        self.write_polyline(id, &points, true)
+    }
+
     /// When an object disappears, freeze any attached endpoints instead of deleting surviving arrows.
     pub(crate) fn remove_connector_references(&mut self, id: u64) {
         self.connectors.remove(&id);
