@@ -5,16 +5,16 @@
 <h1 align="center">DrawCraft</h1>
 
 <p align="center">
-  <b>A collaborative whiteboard for drawing, diagramming, and visual thinking.</b>
+  <b>A native Linux whiteboard for drawing, diagramming, and visual thinking.</b>
 </p>
 
 <p align="center">
-  Sketch ideas, connect concepts, write equations, and build diagrams together<br>
+  Sketch ideas, connect concepts, write equations, and build diagrams<br>
   in a clean, customizable workspace.
 </p>
 
 <p align="center">
-  <img alt="Design stage" src="https://img.shields.io/badge/status-design%20complete-64748b?style=flat-square">
+  <img alt="Version 1.0.0" src="https://img.shields.io/badge/version-1.0.0-64748b?style=flat-square">
   <a href="LICENSE"><img alt="PolyForm Noncommercial" src="https://img.shields.io/badge/license-PolyForm%20Noncommercial-64748b?style=flat-square"></a>
 </p>
 
@@ -38,20 +38,20 @@
 | | |
 | :---: | :---: |
 | ![Shape properties](assets/previews/gallery-workflow.png) | ![Editable text](assets/previews/gallery-notes.png) |
-| <sub><b>Drawing tools.</b> Contextual stroke, fill, and style controls.</sub> | <sub><b>Text.</b> Typography controls and planned inline mathematical notation.</sub> |
+| <sub><b>Drawing tools.</b> Contextual stroke, fill, and style controls.</sub> | <sub><b>Text.</b> Typography controls and inline mathematical notation.</sub> |
 | ![Table editing](assets/previews/gallery-checklist.png) | ![Reusable object library](assets/previews/gallery-circuit.png) |
 | <sub><b>Tables.</b> Editable rows, columns, and cells.</sub> | <sub><b>Library.</b> Reuse saved objects and groups.</sub> |
 | ![Live room](assets/previews/gallery-brainstorm.png) | ![Dark canvas](assets/previews/gallery-architecture.png) |
-| <sub><b>Collaboration.</b> Named cursors, room links, and participant notifications.</sub> | <sub><b>Dark mode.</b> A consistent workspace in both themes.</sub> |
+| <sub><b>Collaboration concept.</b> Design reference; not included in 1.0.0.</sub> | <sub><b>Dark mode.</b> A consistent workspace in both themes.</sub> |
 
 ## Why DrawCraft
 
 - **A focused canvas.** Compact tools, contextual properties, and unobtrusive dialogs keep the drawing in view.
 - **Flexible drawing.** Combine shapes, connectors, freehand strokes, text, equations, images, and tables on the same canvas.
 - **Reusable work.** Store objects or groups in a persistent local Library and insert independent copies into new drawings.
-- **Shared ideas.** Host and join collaboration rooms, view live participant cursors, and share a room link.
-- **Your workspace.** Customize colors, grid spacing, zoom sensitivity, and drawing-tool shortcuts.
-- **Keep and share drawings.** Save native `.drawcraft` files, reopen recent work, and export PNG or SVG with additional formats available through Settings.
+- **Group and arrange.** Multi-select, group, rotate, delete, and reorder objects with undo/redo.
+- **Your workspace.** Use the infinite canvas, fixed screen grid, pan and zoom, and contextual appearance controls.
+- **Keep and share drawings.** Save native CBOR `.drawcraft` files, reopen drawings, and export PNG or SVG. The headless CLI shares the drawing engine.
 
 ## Design
 
@@ -59,10 +59,9 @@ The [FigCraft design document](Design/DrawCraft.figcraft) contains 23 interface 
 
 ## Project status
 
-> [!NOTE]
-> The new DrawCraft interface design is complete. Implementation has not started yet.
+DrawCraft 1.0.0 is the first integrated native Rust desktop baseline, built and tested on Fedora Linux. It includes the drawing tools, text and LaTeX, tables, local Library, images, grouping, native documents, connectors, PNG/SVG export, and CLI. The previews above include design references; not every design screen is implemented.
 
-The features and interface previews above describe the intended application, rather than an available release.
+Linux packaging is documented in [packaging/README.md](packaging/README.md). For deferred behavior and known limitations, see [ISSUES.md](ISSUES.md) and [RELEASE_1.0_CHECKLIST.md](RELEASE_1.0_CHECKLIST.md). Collaboration, the full Settings panel, and voice dictation are future work.
 
 ## License
 

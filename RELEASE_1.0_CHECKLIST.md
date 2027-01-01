@@ -57,3 +57,12 @@ Baseline: `fix/31-release-stability`, 120 local commits through `f1c78e2` before
 - Right-edge/35%-zoom text layout and host glyph coverage verified; tabs now follow the native four-space policy exactly in raster and exported SVG while retaining source bytes.
 - Actual mixed-scene translucent-arrow screenshot regression: committed and selected minimum red 127, zero dark-overlap pixels, 3421 blue pixels each outside selection handles. Fractional translation and opacity changes reuse a bounded shared coverage mask. Opaque joins and the 3-pixel triangle apex difference remain.
 - The remaining choice groups are: native screen-reader dependency feature; narrow layout/contrast; opaque arrow/triangle stroke joins; eraser/laser semantics; rare file replacement and symlink races; native checkbox parser integration; collapsed-arrow visibility. Do not call these fixed, add dependencies, change approved behavior, rewrite the renderer, or publish a release merely to reduce the count.
+
+
+## 1.0.0 release scope — January 1
+
+- The user approved leaving the 15 outstanding historical findings unchanged for this release. These are accepted/deferred, not falsely marked fixed. Prior evidence and limitations remain in CODE_REVIEW.md; the abandoned CBOR rewrite, Settings experiment, collaboration and TinyASR integration are outside this release.
+- User-tested late changes: Group/Ungroup, Add to Library, Delete, Bring Forward and Send Backward in the context menu; selection clearance scales with zoom with a minimum gap; each selected member has a visible outline; collective rotation preserves group membership and supports one-step undo/redo.
+- A local Fedora RPM replacement of the earlier stability preview was verified byte-for-byte for the desktop and CLI, with user authentication. The later selection/rotation preview passed 320 workspace tests (two existing ignored), strict scoped Clippy and a release build; repeat checks at the versioned release baseline.
+- Library drag-and-drop and non-overlapping click insertion are logged in ISSUES.md, not implemented. The user chose to leave the last reported nested-object click-selection concern alone.
+- Release target: 1.0.0, Linux only, existing PolyForm Noncommercial license unchanged. Historical branches remain available; their newer integrated implementations take precedence. Publishing and pushing require the user's explicit authorization.

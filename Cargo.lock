@@ -863,7 +863,7 @@ checksum = "d8b14ccef22fc6f5a8f4d7d768562a182c04ce9a3b3157b91390b52ddfdf1a76"
 
 [[package]]
 name = "drawcraft_app"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "drawcraft_engine",
  "drawcraft_export",
@@ -884,7 +884,7 @@ dependencies = [
 
 [[package]]
 name = "drawcraft_cli"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "clap",
  "drawcraft_engine",
@@ -896,14 +896,14 @@ dependencies = [
 
 [[package]]
 name = "drawcraft_engine"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "drawcraft_scene",
 ]
 
 [[package]]
 name = "drawcraft_export"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "base64",
  "drawcraft_render",
@@ -915,7 +915,7 @@ dependencies = [
 
 [[package]]
 name = "drawcraft_math"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "ratex-layout",
  "ratex-parser",
@@ -925,7 +925,7 @@ dependencies = [
 
 [[package]]
 name = "drawcraft_render"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "base64",
  "drawcraft_math",
@@ -939,11 +939,11 @@ dependencies = [
 
 [[package]]
 name = "drawcraft_room"
-version = "0.1.0"
+version = "1.0.0"
 
 [[package]]
 name = "drawcraft_scene"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "kurbo",
  "serde",
@@ -951,7 +951,7 @@ dependencies = [
 
 [[package]]
 name = "drawcraft_storage"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "ciborium",
  "drawcraft_scene",
