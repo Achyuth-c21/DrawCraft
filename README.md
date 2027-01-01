@@ -14,7 +14,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Achyuth-c21/DrawCraft/releases"><img alt="Version 1.0.0" src="https://img.shields.io/badge/version-1.0.0-2563eb?style=flat-square"></a>
+  <a href="packaging/RELEASING.md"><img alt="Development version 0.1.0" src="https://img.shields.io/badge/development-0.1.0-2563eb?style=flat-square"></a>
   <img alt="Written in Rust" src="https://img.shields.io/badge/written%20in-Rust-2563eb?style=flat-square&logo=rust&logoColor=white">
   <img alt="Linux" src="https://img.shields.io/badge/platform-Linux-475569?style=flat-square&logo=linux&logoColor=white">
   <img alt="Headless CLI" src="https://img.shields.io/badge/automation-CLI-087f83?style=flat-square">
@@ -70,9 +70,14 @@ open them in the desktop application, and change any of their objects.
 ## Downloads
 
 Find published packages on the [GitHub Releases page](https://github.com/Achyuth-c21/DrawCraft/releases).
+
+DrawCraft development has reset to the `0.x.y` series, starting at `0.1.0`. The
+existing `v1.0.0` release is preserved as a historical build. Development
+versions are not automatically published; see the [release workflow](packaging/RELEASING.md)
+for the one-time package transition and publishing process.
 The Linux package workflow is [visible on GitHub Actions](https://github.com/Achyuth-c21/DrawCraft/actions/workflows/desktop-packaging.yml).
 
-The 1.0.0 Linux release matrix is configured as follows. Packages become available on the Releases
+The Linux development-release matrix is configured as follows. Packages become available on the Releases
 page after build and verification are complete; a configured package is not yet a published download.
 
 | Linux architecture | DEB | RPM | AppImage | Flatpak | Arch | tar.gz |
@@ -88,16 +93,19 @@ Windows, macOS, and FreeBSD are not part of this release.
 ## Quick start
 
 Choose the matching package architecture (`uname -m` reports yours). Once a release
-is available, download the package for your distribution. These examples use the x86-64
-1.0.0 file names:
+is available, download the package for your distribution. These examples use x86-64
+development-package names. Set `VERSION` to the version actually listed on the
+Releases page (for example, `VERSION=0.1.0` once published, or `VERSION=1.0.0`
+for the historical release). If replacing a historical 1.0.0 installation with
+a 0.x package, follow the [one-time transition instructions](packaging/RELEASING.md#one-time-transition-from-the-historical-100-installation) instead.
 
 | Distribution or format | Command |
 |---|---|
-| Fedora / RPM | `sudo dnf install ./drawcraft-1.0.0-linux-x86_64.rpm` |
-| Debian / Ubuntu | `sudo apt install ./drawcraft-1.0.0-linux-x86_64.deb` |
-| Arch Linux | `sudo pacman -U ./drawcraft-1.0.0-linux-x86_64.pkg.tar.zst` |
-| Flatpak | `flatpak install --user ./drawcraft-1.0.0-linux-x86_64.flatpak` |
-| AppImage | `chmod +x drawcraft-1.0.0-linux-x86_64.AppImage` then `./drawcraft-1.0.0-linux-x86_64.AppImage` |
+| Fedora / RPM | `sudo dnf install ./drawcraft-$VERSION-linux-x86_64.rpm` |
+| Debian / Ubuntu | `sudo apt install ./drawcraft-$VERSION-linux-x86_64.deb` |
+| Arch Linux | `sudo pacman -U ./drawcraft-$VERSION-linux-x86_64.pkg.tar.zst` |
+| Flatpak | `flatpak install --user ./drawcraft-$VERSION-linux-x86_64.flatpak` |
+| AppImage | `chmod +x drawcraft-$VERSION-linux-x86_64.AppImage` then `./drawcraft-$VERSION-linux-x86_64.AppImage` |
 | Portable archive | Extract the tar.gz and run the included `usr/bin/drawcraft` on a compatible system. |
 
 Native DEB, RPM and Arch packages include the desktop launcher, native-file association,
@@ -112,7 +120,7 @@ drawcraft-cli --version              # CLI version
 drawcraft-cli --help                 # discover commands
 ```
 
-For AppImage automation, use `./drawcraft-1.0.0-linux-x86_64.AppImage cli --help`.
+For AppImage automation, use `./drawcraft-$VERSION-linux-x86_64.AppImage cli --help`.
 For Flatpak, use `flatpak run --command=drawcraft-cli com.github.achyuth_c21.drawcraft --help`.
 See the release checksum manifest (`SHA256SUMS.txt`) to verify your download.
 
@@ -226,23 +234,23 @@ The Linux package builders, verification process, and distribution matrix are do
 
 Drawings are stored locally in DrawCraft's native versioned CBOR format. CBOR is a
 binary serialization format, **not encryption**. Older JSON prototype files and
-Excalidraw files are not compatible with the 1.0 native format. The Library stores
+Excalidraw files are not compatible with the version-1 CBOR document format. The Library stores
 reusable editable scene fragments locally. Keep backups of important documents;
 undo history is session-based and the CLI does not synchronize open GUI sessions.
 
 ## Roadmap
 
-DrawCraft 1.0.0 is the first integrated native Linux version. Its desktop and CLI
-have passed local Fedora verification; the broader Linux distribution workflow
-is tracked separately on GitHub Actions. The focus is a reliable drawing and notes
-workflow, not every feature in the proposed designs.
+DrawCraft development continues in the 0.x series, starting at 0.1.0. The
+historical 1.0.0 integrated Linux release remains available. The desktop and CLI
+have passed local Fedora verification; broader distribution checks run on GitHub Actions.
+The focus is a reliable drawing and notes workflow, not every feature in the proposed designs.
 
 - Local English voice dictation and AI-assisted note organization.
-- Library drag-and-drop and improved placement of repeated inserts.
 - Filled freeform curved paths.
 - Expanded settings, accessibility, and collaboration improvements.
 
-These items are planned or deferred, not shipped 1.0.0 features. Read
+These items are planned or deferred, not shipped features. Library drag-and-drop,
+search autofocus and non-overlapping click insertion are already implemented. Read
 [ISSUES.md](ISSUES.md), [FEATURES.md](FEATURES.md), and the [review ledger](CODE_REVIEW.md).
 The [original interface design](Design/DrawCraft.figcraft) is also available; it includes
 concepts beyond the current version.

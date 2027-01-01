@@ -42,8 +42,13 @@ grep -F 'standard::icon: application-x-drawcraft' <<<"$info"
 gio info -a standard::content-type "$work/ordinary.json" | grep -F 'standard::content-type: application/json'
 gio mime application/x-drawcraft | grep -F 'com.github.achyuth_c21.drawcraft.desktop'
 test -x "$work/usr/bin/drawcraft"
-# Information flags must exit without opening a desktop or requiring a display.
-run_binary drawcraft --version | grep -E '^DrawCraft [0-9]+\.[0-9]+\.[0-9]+$'
+# Information flags must exit without a display and match the version in the
+# numeric release archive name. This prevents publishing stale binaries under a new tag.
+filename=$(basename "$archive")
+[[ "$filename" =~ ^drawcraft-([0-9]+\.[0-9]+\.[0-9]+)-linux-(x86_64|aarch64|riscv64)\.tar\.gz$ ]]
+version="${BASH_REMATCH[1]}"
+run_binary drawcraft --version | grep -Fx "DrawCraft $version"
+run_binary drawcraft-cli --version | grep -Fx "drawcraft-cli $version"
 run_binary drawcraft --help | grep -F 'drawcraft-cli --help'
 test -s "$XDG_DATA_HOME/doc/drawcraft/CLI.md"
 # Exercise the packaged CLI without a graphical session, and check the actual CBOR output.

@@ -20,6 +20,9 @@ case "$arch" in
     riscv64) NFPM_ARCH=riscv64; machine='RISC-V' ;;
     *) echo "Unsupported architecture $arch" >&2; exit 1;;
 esac
+# The full release matrix includes Arch, whose pinned nFPM version drops
+# prerelease suffixes. Refuse ambiguous native package versions before building.
+[[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Linux packaging requires a numeric X.Y.Z version" >&2; exit 1; }
 export NFPM_ARCH VERSION
 if [[ -z "$bin_dir" ]]; then
     # Explicit cross-target binaries must already be built by the cross runner.

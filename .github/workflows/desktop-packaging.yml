@@ -1,11 +1,11 @@
-# Linux-only release candidates. All artifacts are verified before collection;
-# this workflow does not sign or publish a release automatically.
+# Linux-only release candidates. All artifacts are verified before collection.
+# Only the release branch prepares a draft; a maintainer publishes it manually.
 name: Linux package verification
 on:
   workflow_dispatch:
   push:
-    branches: [master]
-    paths: ['packaging/**', 'assets/logo/**', 'apps/**', 'crates/**', 'Cargo.*', '.github/workflows/desktop-packaging.yml']
+    branches: [master, release]
+    # Do not skip a release commit that changes only documentation.
 permissions:
   contents: read
 
@@ -54,6 +54,7 @@ jobs:
           ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
+          bash packaging/linux/verify-native-metadata.sh target/packages "$ARCH"
           cd target/packages
           for file in *.deb; do
             dpkg-deb -f "$file" Package Version Architecture
@@ -158,6 +159,7 @@ jobs:
         run: |
           bash packaging/linux/package.sh --arch riscv64 --bin-dir target/riscv64gc-unknown-linux-gnu/release --formats "tar deb rpm"
           DRAWCRAFT_VERIFY_EMULATOR=qemu-riscv64 bash packaging/linux/verify.sh target/packages/*.tar.gz
+          bash packaging/linux/verify-native-metadata.sh target/packages riscv64
           dpkg-deb -f target/packages/*.deb Package Version Architecture
           rpm -qp --qf '%{NAME} %{VERSION} %{ARCH}\n' target/packages/*.rpm
           (cd target/packages && sha256sum ./*.deb ./*.rpm ./*.tar.gz > SHA256SUMS-linux-riscv64.txt)
@@ -173,30 +175,48 @@ jobs:
     needs: [linux, flatpak, linux-riscv64]
     runs-on: ubuntu-24.04
     steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v6
         with:
           pattern: drawcraft-*
           merge-multiple: true
           path: release
+      - name: Test release guardrails without contacting GitHub
+        run: python3 packaging/linux/test-release-workflow.py
       - name: Verify full release matrix
         run: |
           set -euo pipefail
-          cd release
-          for checks in SHA256SUMS-*.txt; do sha256sum -c "$checks"; done
-          for arch in x86_64 aarch64; do
-            for format in deb rpm tar.gz pkg.tar.zst AppImage AppImage.zsync flatpak; do
-              compgen -G "drawcraft-*-linux-$arch.$format" >/dev/null
-            done
-          done
-          for format in deb rpm tar.gz; do
-            compgen -G "drawcraft-*-linux-riscv64.$format" >/dev/null
-          done
-          # One manifest for the complete set of distributable binaries.
-          sha256sum drawcraft-* > SHA256SUMS.txt
-          sha256sum -c SHA256SUMS.txt
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+          bash packaging/linux/release-assets.sh collect "$version" release
       - uses: actions/upload-artifact@v6
         with:
           name: DrawCraft-verified-Linux-release
           path: release/*
           compression-level: 0
           if-no-files-found: error
+
+
+  draft-release:
+    name: Prepare reviewed release draft
+    needs: release-files
+    if: github.ref == 'refs/heads/release'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    concurrency:
+      group: drawcraft-release-draft
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v6
+        with:
+          name: DrawCraft-verified-Linux-release
+          path: release
+      - name: Verify and prepare the draft (never publish automatically)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash packaging/linux/prepare-release.sh

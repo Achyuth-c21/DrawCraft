@@ -4,8 +4,8 @@ arch: ${NFPM_ARCH}
 platform: linux
 version: ${VERSION}
 version_schema: semver
-# Package revision 4 includes the large-group marquee performance fix.
-release: 4
+# First package revision in the new 0.x development series.
+release: 1
 section: graphics
 priority: optional
 maintainer: Achyuth-c21 <219724949+Achyuth-c21@users.noreply.github.com>

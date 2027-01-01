@@ -4,6 +4,7 @@
 set -euo pipefail
 stage="$(realpath "${1:?staged FHS tree}")"
 arch="${2:?architecture}"
+: "${VERSION:?Cargo version}"
 out="$(realpath -m "${3:?output AppImage}")"
 case "$arch" in
     x86_64)
@@ -52,7 +53,7 @@ chmod 755 "$work/tool.AppImage"
 test -s "$out"
 test -s "$out.zsync"
 # Smoke-test both bundled binaries on the native runner without GUI or installation.
-APPIMAGE_EXTRACT_AND_RUN=1 "$out" --version | grep -F 'DrawCraft '
-APPIMAGE_EXTRACT_AND_RUN=1 "$out" cli --version | grep -F 'drawcraft-cli '
+APPIMAGE_EXTRACT_AND_RUN=1 "$out" --version | grep -Fx "DrawCraft $VERSION"
+APPIMAGE_EXTRACT_AND_RUN=1 "$out" cli --version | grep -Fx "drawcraft-cli $VERSION"
 APPIMAGE_EXTRACT_AND_RUN=1 "$out" cli new "$work/portable-test.drawcraft"
 APPIMAGE_EXTRACT_AND_RUN=1 "$out" cli inspect "$work/portable-test.drawcraft" | grep -Fx 'objects=0'
