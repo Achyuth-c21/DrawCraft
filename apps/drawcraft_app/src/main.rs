@@ -1774,6 +1774,53 @@ mod stability_cancel_file_tests {
 mod stability_toolbar_focus_tests {
     use super::*;
 
+    /// Inspect the real desktop frame's accessibility tree, including inactive
+    /// history controls that must be named but not actionable.
+    #[test]
+    fn toolbar_accessibility_tree_exposes_roles_and_history_state() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        configure_fonts(&ctx);
+        let mut app = DrawCraft::default();
+        let mut frame = eframe::Frame::_new_kittest();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1200., 800.));
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                focused: true,
+                ..Default::default()
+            },
+            |ui| eframe::App::ui(&mut app, ui, &mut frame),
+        );
+        out.textures_delta.clear();
+        let tree = out
+            .platform_output
+            .accesskit_update
+            .expect("accessibility tree");
+        let node = |name| {
+            tree.nodes
+                .iter()
+                .find(|(_, node)| node.label() == Some(name))
+                .map(|(_, node)| node)
+                .unwrap_or_else(|| panic!("missing accessible {name}"))
+        };
+        for name in ["Select", "Rectangle", "Undo", "Redo"] {
+            assert_eq!(node(name).role(), egui::accesskit::Role::Button);
+        }
+        assert_eq!(
+            node("Select").toggled(),
+            Some(egui::accesskit::Toggled::True)
+        );
+        assert!(node("Rectangle").supports_action(egui::accesskit::Action::Click));
+        for name in ["Undo", "Redo"] {
+            assert!(
+                node(name).is_disabled(),
+                "{name} must expose disabled state"
+            );
+            assert!(!node(name).supports_action(egui::accesskit::Action::Click));
+        }
+    }
+
     /// Actual Tab traversal displays the focused toolbar control's outline
     /// and never focuses the disabled Export button.
     #[test]
