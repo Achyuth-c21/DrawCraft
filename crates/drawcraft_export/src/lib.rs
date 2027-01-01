@@ -117,9 +117,15 @@ pub fn preview(
     max_height: u32,
 ) -> Result<Pixmap, String> {
     let r = bounds(scene)?;
-    let density = (f64::from(max_width) / r.width())
+    let wanted = (f64::from(max_width) / r.width())
         .min(f64::from(max_height) / r.height())
-        .min(2.) as f32;
+        .min(2.);
+    let mut density = wanted as f32;
+    // The preview's ceil-to-pixels conversion must not exceed the supplied
+    // limit because rounding the density to f32 rounded upward.
+    if f64::from(density) > wanted {
+        density = density.next_down();
+    }
     raster(scene, r, density, opts)
 }
 

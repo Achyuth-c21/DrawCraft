@@ -15,7 +15,8 @@ pub(super) struct ExportPanel {
     name: String,
     options: Options,
     preview: Option<egui::TextureHandle>,
-    preview_key: Option<(bool, bool)>,
+    // Visual options and the actual preview allocation width.
+    preview_key: Option<(bool, bool, u32)>,
     pending: Option<Receiver<Result<Option<PathBuf>, String>>>,
     notice: Option<String>,
 }
@@ -115,32 +116,44 @@ impl ExportPanel {
             return;
         };
         let ctx = ui.ctx().clone();
-        let scale = ((screen.width() - 24.) / 760.)
-            .min((screen.height() - 24.) / 323.)
-            .clamp(0.1, 1.);
-        let r = Rect::from_center_size(screen.center(), Vec2::new(760., 323.) * scale);
-        let mut close = false;
-        let mut export = None;
         if self.pending.is_none() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.scene = None;
             return;
         }
-        // Cache the shared preview by visual options, not by scale or transient pointer input.
-        let key = (self.options.background, self.options.dark);
+        let scale = ((screen.width() - 24.) / 760.)
+            .min((screen.height() - 24.) / 323.)
+            .min(1.);
+        // Clamping up to the minimum manufactured an oversized modal on
+        // forced tiny surfaces. Suspend painting until the existing design
+        // fits; retain the export snapshot and keep Escape available.
+        if !scale.is_finite() || scale < 0.1 {
+            return;
+        }
+        let r = Rect::from_center_size(screen.center(), Vec2::new(760., 323.) * scale);
+        let mut close = false;
+        let mut export = None;
+        // Preserve the approved preview proportion, but bound its actual
+        // texture allocation by the backend. This is display-only, not
+        // the export file scale or scene geometry.
+        let limit = ui.input(|i| u32::try_from(i.max_texture_side).unwrap_or(u32::MAX));
+        let preview_width = limit.clamp(1, 1140);
+        let preview_height = (480 * preview_width / 1140).max(1);
+        let key = (self.options.background, self.options.dark, preview_width);
         if self.preview_key != Some(key) {
             self.preview_key = Some(key);
-            self.preview = drawcraft_export::preview(scene, self.options, 1140, 480)
-                .ok()
-                .map(|pix| {
-                    ctx.load_texture(
-                        "export-preview",
-                        egui::ColorImage::from_rgba_premultiplied(
-                            [pix.width() as usize, pix.height() as usize],
-                            pix.data(),
-                        ),
-                        egui::TextureOptions::LINEAR,
-                    )
-                });
+            self.preview =
+                drawcraft_export::preview(scene, self.options, preview_width, preview_height)
+                    .ok()
+                    .map(|pix| {
+                        ctx.load_texture(
+                            "export-preview",
+                            egui::ColorImage::from_rgba_premultiplied(
+                                [pix.width() as usize, pix.height() as usize],
+                                pix.data(),
+                            ),
+                            egui::TextureOptions::LINEAR,
+                        )
+                    });
         }
         egui::Area::new(egui::Id::unique("native-export-panel"))
             .order(egui::Order::Foreground)
@@ -476,6 +489,90 @@ mod tests {
             false,
         );
         assert!(activated && label);
+    }
+
+    /// Export preview is a display texture, not the final export. It must
+    /// respect the backend limit without changing the original document.
+    #[test]
+    fn export_preview_respects_backend_limit() {
+        let ctx = egui::Context::default();
+        crate::configure_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1200., 800.));
+        let mut scene = Scene::default();
+        scene
+            .add_shape(ShapeKind::Rectangle, WorldRect::new(0., 0., 2000., 200.))
+            .unwrap();
+        let mut panel = ExportPanel::default();
+        panel.show(scene.clone(), "test".into());
+        for limit in [1024, 2048, 1024] {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    max_texture_side: Some(limit),
+                    ..Default::default()
+                },
+                |ui| panel.paint(ui, screen, Palette::new(false)),
+            );
+            out.textures_delta.clear();
+            assert!(
+                panel
+                    .preview
+                    .as_ref()
+                    .unwrap()
+                    .resolution()
+                    .iter()
+                    .all(|n| *n <= limit)
+            );
+            assert_eq!(panel.scene.as_ref(), Some(&scene));
+        }
+    }
+
+    /// A compositor-forced tiny surface cannot hold the approved dialog at
+    /// even its minimum size. Keep its state until resize, without allocating.
+    #[test]
+    fn export_panel_suspends_when_tiny_and_resumes() {
+        let ctx = egui::Context::default();
+        crate::configure_fonts(&ctx);
+        let mut scene = Scene::default();
+        scene
+            .add_shape(ShapeKind::Rectangle, WorldRect::new(10., 10., 80., 80.))
+            .unwrap();
+        let mut panel = ExportPanel::default();
+        panel.show(scene.clone(), "test".into());
+        let tiny = Rect::from_min_size(Pos2::ZERO, Vec2::splat(1.));
+        let frame = |panel: &mut ExportPanel, screen, events| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    focused: true,
+                    ..Default::default()
+                },
+                |ui| panel.paint(ui, screen, Palette::new(false)),
+            );
+            out.textures_delta.clear();
+        };
+        frame(&mut panel, tiny, vec![]);
+        assert!(panel.open());
+        assert!(
+            panel.preview.is_none(),
+            "tiny dialog must not allocate an unusable texture"
+        );
+        let normal = Rect::from_min_size(Pos2::ZERO, Vec2::new(1200., 800.));
+        frame(&mut panel, normal, vec![]);
+        assert!(panel.preview.is_some());
+        frame(
+            &mut panel,
+            tiny,
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(!panel.open());
     }
 
     /// Exercise the real toolbar: with no selection it must not open, and a selected
