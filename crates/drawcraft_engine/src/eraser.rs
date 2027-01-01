@@ -63,7 +63,11 @@ impl Engine {
         if start == point {
             return;
         }
-        let steps = (start.distance(point) / 2.).ceil().clamp(1., 4096.) as usize;
+        // World-space steps grew to 10 screen points at 500% zoom and
+        // skipped narrow visible objects. Keep the original 2pt sample
+        // spacing in screen coordinates, with the same bounded work budget.
+        let spacing = self.selection_metrics.world_size(2.);
+        let steps = (start.distance(point) / spacing).ceil().clamp(1., 4096.) as usize;
         let mut changed = false;
         for step in 1..=steps {
             if self.erase_marks.len() == self.scene.shapes().len() {
@@ -119,8 +123,9 @@ impl Engine {
 
     /// The exact same selection test determines which object is faded and removed.
     fn mark_erase(&mut self, point: Point) -> bool {
-        self.scene
-            .shape_at(point)
+        // Match the shared topmost hit test at the current camera zoom;
+        // the previous default-world hit radius diverged from screen selection.
+        self.shape_at(point)
             .is_some_and(|shape| self.erase_marks.insert(shape.id))
     }
 }
@@ -166,6 +171,39 @@ mod tests {
         engine.cancel_erase();
         assert_eq!(engine.scene().shapes().len(), 1);
         assert!(engine.erase_marks().is_empty());
+    }
+
+    /// Eraser stroke tolerance and sampling should remain in logical screen
+    /// points instead of growing or shrinking with world zoom.
+    #[test]
+    fn eraser_uses_screen_scale_for_hit_and_sweep_samples() {
+        let mut engine = Engine::default();
+        engine.begin_shape(ShapeKind::Line, Point::new(20., 20.));
+        engine.update_shape(Point::new(100., 20.));
+        let stroke = engine.finish_shape().unwrap();
+        engine.set_selection_zoom(5.);
+        engine.begin_erase(Point::new(50., 22.));
+        let far_hit = engine.erase_marks().contains(&stroke.id);
+        engine.cancel_erase();
+        engine.set_selection_zoom(0.5);
+        engine.begin_erase(Point::new(50., 28.));
+        let near_hit = engine.erase_marks().contains(&stroke.id);
+        engine.cancel_erase();
+
+        engine.begin_shape(ShapeKind::Rectangle, Point::new(1.1, 100.));
+        engine.update_shape(Point::new(1.9, 110.));
+        let thin = engine.finish_shape().unwrap();
+        engine.set_selection_zoom(5.);
+        // This four-screen-point-wide rectangle lies between the old two-world-point samples.
+        engine.begin_erase(Point::new(0., 105.));
+        engine.erase_to(Point::new(10., 105.));
+        let thin_hit = engine.erase_marks().contains(&thin.id);
+        engine.cancel_erase();
+        assert_eq!(
+            (far_hit, near_hit, thin_hit),
+            (false, true, true),
+            "far 10pt stroke, near 4pt stroke, four-point thin rectangle sweep"
+        );
     }
 
     /// Erasing payload-bearing objects releases their scene-owned data and selection.

@@ -772,6 +772,8 @@ impl ShapeCanvas {
             return false;
         }
         self.table_guide = None;
+        // Same logical screen hit tolerance and interpolation scale as Select.
+        self.engine.set_selection_zoom(f64::from(view.camera.zoom));
         // Finish an open editor before allowing its backing scene object to be erased.
         if self.text_editor.is_some() || self.table_editor.is_some() {
             return false;
