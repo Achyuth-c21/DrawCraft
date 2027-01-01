@@ -492,10 +492,19 @@ impl Engine {
         if !point.is_finite() {
             return;
         }
-        // Check handles before ordinary hit testing; they sit outside the shape itself.
         self.cancel_selection_drag();
-        // Snapshot before any live geometry updates, then record only on release.
-        self.history.selection_start = Some(self.scene.clone());
+        self.begin_selection_gesture(point);
+        // Resolve the gesture first: a marquee only changes selection chrome.
+        // Transform gestures still capture the complete scene before live edits,
+        // including any connector changes required by cancel and undo.
+        if self.marquee().is_none() {
+            self.history.selection_start = Some(self.scene.clone());
+        }
+    }
+
+    /// Resolve the press without changing document geometry or history.
+    fn begin_selection_gesture(&mut self, point: Point) {
+        // Check handles before ordinary hit testing; they sit outside the shape itself.
         // The collective box takes priority over every individual hit area within it.
         if self
             .multi_selection_box()
@@ -722,7 +731,9 @@ impl Engine {
     /// Escape first cancels an unfinished selection gesture; a later idle
     /// Escape dismisses the selection. Explicit deselection remains separate.
     pub fn escape_selection(&mut self) {
-        if self.history.selection_start.is_some() {
+        // A marquee has no history snapshot, but Escape must still cancel it
+        // rather than treating it as an idle selection.
+        if self.history.selection_start.is_some() || self.marquee().is_some() {
             self.cancel_selection_drag();
         } else {
             self.clear_selection();

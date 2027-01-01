@@ -255,6 +255,37 @@ mod tests {
         );
     }
 
+    /// Marquee selection never mutates scene content, so it must not allocate
+    /// a full undo snapshot or discard an existing redo entry.
+    #[test]
+    fn marquee_needs_no_scene_snapshot() {
+        let mut engine = Engine::default();
+        engine.begin_shape(ShapeKind::Rectangle, Point::new(20., 20.));
+        engine.update_shape(Point::new(80., 80.));
+        engine.finish_shape().unwrap();
+        engine.begin_shape(ShapeKind::Circle, Point::new(100., 20.));
+        engine.update_shape(Point::new(160., 80.));
+        engine.finish_shape().unwrap();
+        assert!(engine.undo());
+        let before = engine.scene.clone();
+        engine.begin_selection(Point::new(5., 5.));
+        assert!(engine.history.selection_start.is_none());
+        engine.update_move(Point::new(90., 90.));
+        engine.escape_selection();
+        assert!(engine.marquee().is_none());
+        assert_eq!(engine.scene, before);
+        assert!(engine.can_redo());
+
+        engine.begin_selection(Point::new(5., 5.));
+        engine.update_move(Point::new(90., 90.));
+        engine.finish_selection_drag();
+        assert!(engine.selected().is_some());
+        assert_eq!(engine.scene, before);
+        assert!(engine.can_redo());
+        assert!(engine.redo());
+        assert_eq!(engine.scene.shapes().len(), 2);
+    }
+
     /// Group membership persists across deselection and moving any member, and is independently undoable.
     #[test]
     fn persistent_group_select_move_ungroup_and_history() {
