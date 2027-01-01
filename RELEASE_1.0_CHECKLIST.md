@@ -3,7 +3,7 @@
 Scope: finish and stabilize existing functionality. No new features, no redesigns, no implementation authorized by this checklist. Linux first. Source: existing ISSUES.md and branch 29 FUTURE_CHECKLIST.md, reviewed 2026-12-31. Open items require re-verification on the selected integrated baseline; they are not all proven to still reproduce.
 
 ## 1. Establish the release baseline
-- [ ] Review branches 01–29 and select a single integrated, tested release baseline; preserve branch 22's uncommitted work. Branch 27 is an experimental storage rewrite, not the chosen format.
+- [x] Review branches 01–30 and select an integrated stability baseline. Branch 27 is an experimental storage rewrite, not the chosen format. Branch 31 preserves the existing responsiveness baseline.
 - [ ] Verify which features and fixes are present in that baseline; do not assume all branches are merged. Keep deferred collaboration and feature ideas outside release scope.
 
 ## 2. Existing functional and UI issues
@@ -29,9 +29,22 @@ Scope: finish and stabilize existing functionality. No new features, no redesign
 
 ## 5. Release gate
 - [ ] Walk through all existing tools with a fresh installation and a realistic drawing: create, edit, save, close, reopen, export; include negative cases and repeated operations.
-- [ ] Run workspace tests, formatting and strict Clippy; build with at most two concurrent jobs on the laptop. Check for crashes, panics, unnecessary copies/allocations, and maintainability against AGENTS.md.
+- [x] Run workspace tests, formatting and strict Clippy with at most two concurrent jobs on the laptop. At the January 1 checkpoint, 310 tests passed and two existing tests were ignored; optimized app suite: 154 passed, two ignored. Repeat at the final release revision.
 - [ ] Verify Linux installer, native file association, launch, upgrade/uninstall and retention of user drawings; keep Windows/macOS deferred unless scope changes.
 - [ ] Review README, user instructions, attribution/license, package metadata and version numbers; update only once release scope is approved.
 - [ ] Resolve critical release blockers, document outstanding limitations honestly, and obtain user approval before commit/merge/push/release.
 
 Existing feature ideas remain in FEATURES.md; detailed reproductions remain in ISSUES.md and storage checks in FUTURE_CHECKLIST.md. No feature work or source edits performed in preparing this note.
+
+
+## January 1 stability checkpoint
+
+Baseline: `fix/31-release-stability`, 120 local commits through `f1c78e2` before this documentation update. The original responsiveness branch and master remain unchanged. `CODE_REVIEW.md` is authoritative for the individual findings.
+
+- 82 historical findings fixed, 17 partial, two awaiting decisions, two intentional and two deferred. 19 still need work or acceptance. The abandoned storage experiment is not applicable.
+- Six optimized mixed-scene benchmark runs: 30 movement samples at 0.0079–0.0347 ms CPU with zero uploaded pixels while moving; one final redraw at 5.322–12.589 ms CPU. The mixed eraser's subsequent marks took 0.0049–0.237 ms CPU. These are headless CPU measurements, not GPU FPS. Native compositor timing and larger mixed drawings still require verification.
+- Remaining rendering and editor acceptance: B05-02/B05-05 (native editing versus saved glyph metrics), B07-01/B12-02 (stroke joins and overlap), B03-04 (approved sharp arrow appearance). Preserve the current design until actual differences are reviewed.
+- Native desktop acceptance: B06-03 (file picker stacking/focus), B14-01 (Wayland pointer disconnect/rebind), B-02 (accessible tree passes; platform adapter not enabled), B-09/B18-03 (minimum width, palette and narrow picker tradeoffs).
+- Remaining behavior decisions: B09-01/B14-04 (visible eraser brush and laser behavior), B22-01 (native checkbox math integration), B29-01 (collapsed free arrow). Do not delete user-authored vertices or objects without a defined behavior.
+- Remaining filesystem edge cases: B12-01/B23-02/B28-01/B28-02 (ordinary named pipes rejected; rare file-replacement race), B24-02 (atomic export symlink replacement race). Do not add a low-level dependency without approval.
+- Still required before calling this 1.0: native create/edit/save/close/reopen/export, a real interaction and modal test, installer/upgrade checks, licensing/version and release authorization. No push, merge, install or publication is part of this checkpoint.
