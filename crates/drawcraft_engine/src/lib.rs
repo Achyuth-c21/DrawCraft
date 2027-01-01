@@ -494,10 +494,10 @@ impl Engine {
         }
         self.cancel_selection_drag();
         self.begin_selection_gesture(point);
-        // Resolve the gesture first: a marquee only changes selection chrome.
-        // Transform gestures still capture the complete scene before live edits,
-        // including any connector changes required by cancel and undo.
-        if self.marquee().is_none() {
+        // Marquee and a possible body move only change selection chrome on
+        // press. Resizes/rotation/vertices retain their existing press-time
+        // snapshot; a move captures it just before the first actual translation.
+        if self.movement.is_none() {
             self.history.selection_start = Some(self.scene.clone());
         }
     }
@@ -661,6 +661,15 @@ impl Engine {
                 anchor, originals, ..
             }) => {
                 let delta = point - *anchor;
+                // A click or equal-coordinate sample cannot modify geometry.
+                // Delaying the snapshot until real movement avoids a full
+                // document clone on selection while retaining press-time data.
+                if self.history.selection_start.is_none() {
+                    if delta.x == 0. && delta.y == 0. {
+                        return;
+                    }
+                    self.history.selection_start = Some(self.scene.clone());
+                }
                 let mut changed = false;
                 for shape in originals.iter() {
                     // Connected paths may already have changed angle/bounds as their targets moved.
@@ -728,10 +737,12 @@ impl Engine {
         }
     }
 
-    /// A transform owns the pointer until release or cancellation. Marquees
-    /// have no transform snapshot and do not take over panel hover cursors.
+    /// A transform owns the pointer until release or cancellation. A possible
+    /// move owns it even before its first mutation and therefore its snapshot;
+    /// marquee selection does not take over panel hover cursors.
     pub fn selection_transform_active(&self) -> bool {
         self.history.selection_start.is_some()
+            || matches!(self.movement, Some(SelectionDrag::Move { .. }))
     }
 
     /// Escape first cancels an unfinished selection gesture; a later idle
@@ -739,7 +750,7 @@ impl Engine {
     pub fn escape_selection(&mut self) {
         // A marquee has no history snapshot, but Escape must still cancel it
         // rather than treating it as an idle selection.
-        if self.history.selection_start.is_some() || self.marquee().is_some() {
+        if self.selection_transform_active() || self.marquee().is_some() {
             self.cancel_selection_drag();
         } else {
             self.clear_selection();

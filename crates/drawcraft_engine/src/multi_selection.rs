@@ -255,6 +255,41 @@ mod tests {
         );
     }
 
+    /// A click on an existing object starts a possible move, not an edit.
+    /// Keep redo without eagerly copying the scene until actual movement.
+    #[test]
+    fn click_selection_defers_move_snapshot() {
+        let mut engine = Engine::default();
+        engine.begin_shape(ShapeKind::Rectangle, Point::new(20., 20.));
+        engine.update_shape(Point::new(80., 80.));
+        let shape = engine.finish_shape().unwrap();
+        engine.begin_shape(ShapeKind::Circle, Point::new(100., 20.));
+        engine.update_shape(Point::new(160., 80.));
+        engine.finish_shape().unwrap();
+        assert!(engine.undo());
+        let before = engine.scene().clone();
+        let point = shape.bounds.center();
+        engine.begin_selection(point);
+        assert!(engine.selection_transform_active());
+        assert!(engine.history.selection_start.is_none());
+        engine.update_move(point);
+        assert!(engine.history.selection_start.is_none());
+        engine.finish_selection_drag();
+        assert_eq!(engine.scene(), &before);
+        assert!(engine.can_redo());
+        engine.begin_selection(point);
+        engine.update_move(Point::new(point.x + 20., point.y + 10.));
+        assert!(engine.history.selection_start.is_some());
+        engine.cancel_selection_drag();
+        assert_eq!(engine.scene(), &before);
+        assert!(engine.can_redo());
+        engine.begin_selection(point);
+        engine.update_move(Point::new(point.x + 20., point.y + 10.));
+        engine.finish_selection_drag();
+        assert!(engine.undo());
+        assert_eq!(engine.scene(), &before);
+    }
+
     /// Marquee selection never mutates scene content, so it must not allocate
     /// a full undo snapshot or discard an existing redo entry.
     #[test]
