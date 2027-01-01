@@ -728,6 +728,12 @@ impl Engine {
         }
     }
 
+    /// A transform owns the pointer until release or cancellation. Marquees
+    /// have no transform snapshot and do not take over panel hover cursors.
+    pub fn selection_transform_active(&self) -> bool {
+        self.history.selection_start.is_some()
+    }
+
     /// Escape first cancels an unfinished selection gesture; a later idle
     /// Escape dismisses the selection. Explicit deselection remains separate.
     pub fn escape_selection(&mut self) {

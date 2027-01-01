@@ -979,10 +979,14 @@ impl ShapeCanvas {
             return;
         }
         ui.input(|input| self.selection_events(input, &input.events, view, occupied));
-        // Use the rotated handle geometry to choose a cursor, while leaving panel cursors alone.
+        // A canvas-owned transform continues across occupied panels. Its
+        // cursor must follow the active gesture until release, while an idle
+        // canvas leaves normal panel hover and cursor ownership alone.
+        let active_transform =
+            self.engine.selection_transform_active() && ui.input(|i| i.pointer.primary_down());
         if let Some(pos) = ui.input(|i| i.pointer.hover_pos())
-            && screen.contains(pos)
-            && !occupied.iter().any(|r| r.contains(pos))
+            && (active_transform
+                || (screen.contains(pos) && !occupied.iter().any(|r| r.contains(pos))))
         {
             let point = view.unproject(pos);
             // Use exactly the same collective box for its hover cursor and drag hit test.
@@ -3027,6 +3031,61 @@ mod tests {
         );
         assert!(canvas.engine.undo());
         assert!(canvas.engine.scene().shapes().is_empty());
+    }
+
+    /// A resize owned by the canvas keeps its cursor while crossing an
+    /// occupied panel; after release the panel must own hover again.
+    #[test]
+    fn active_resize_keeps_cursor_across_panel() {
+        let ctx = egui::Context::default();
+        let mut canvas = ShapeCanvas::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(800., 600.));
+        let panel = Rect::from_min_size(Pos2::new(300., 100.), egui::vec2(100., 120.));
+        canvas
+            .engine
+            .begin_shape(ShapeKind::Rectangle, Point::new(100., 100.));
+        canvas.engine.update_shape(Point::new(200., 200.));
+        let shape = canvas.engine.finish_shape().unwrap();
+        let handle = Pos2::new(
+            drawcraft_scene::transform::selection_bounds(shape.bounds).x1 as f32,
+            150.,
+        );
+        let target = Pos2::new(350., 150.);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let frame = |canvas: &mut ShapeCanvas, events| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    focused: true,
+                    ..Default::default()
+                },
+                |ui| canvas.interact_selection(ui, screen, &[panel], true),
+            );
+            out.textures_delta.clear();
+            out.platform_output.cursor_icon
+        };
+        assert_eq!(
+            frame(
+                &mut canvas,
+                vec![egui::Event::PointerMoved(handle), button(handle, true)]
+            ),
+            egui::CursorIcon::ResizeHorizontal
+        );
+        assert_eq!(
+            frame(&mut canvas, vec![egui::Event::PointerMoved(target)]),
+            egui::CursorIcon::ResizeHorizontal
+        );
+        assert_eq!(
+            frame(&mut canvas, vec![button(target, false)]),
+            egui::CursorIcon::Default
+        );
+        assert!(canvas.engine.scene().shapes()[0].bounds.width() > 100.);
     }
 
     /// All ordinary shape previews keep the same background texture during a drag.
