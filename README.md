@@ -116,6 +116,20 @@ For AppImage automation, use `./drawcraft-1.0.0-linux-x86_64.AppImage cli --help
 For Flatpak, use `flatpak run --command=drawcraft-cli com.github.achyuth_c21.drawcraft --help`.
 See the release checksum manifest (`SHA256SUMS.txt`) to verify your download.
 
+### Canvas keyboard shortcuts
+
+| Shortcut | Action |
+|---|---|
+| Ctrl+A | Select all canvas objects |
+| Ctrl+C / Ctrl+X / Ctrl+V | Copy / cut / paste editable DrawCraft objects |
+| Ctrl+D | Duplicate the current selection |
+| Delete / Backspace | Delete the selected canvas objects |
+| Ctrl+G / Ctrl+Shift+G | Group / ungroup the current selection |
+| Ctrl+Z / Ctrl+Shift+Z (or Ctrl+Y) | Undo / redo |
+| Ctrl+N / Ctrl+O / Ctrl+S | New / open / save |
+
+When editing text or a table cell, standard text-editing shortcuts remain local to that editor.
+
 ## For AI agents
 
 DrawCraft has a **headless CLI** rather than requiring an MCP server or a desktop session.

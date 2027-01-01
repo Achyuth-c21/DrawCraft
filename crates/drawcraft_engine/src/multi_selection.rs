@@ -34,6 +34,16 @@ impl Engine {
         &self.multi_selected
     }
 
+    /// Select every committed object in stacking order without editing history.
+    /// A single object uses the ordinary single-object handles; groups stay intact.
+    pub fn select_all(&mut self) {
+        self.clear_selection();
+        self.multi_selected = self.scene.shapes().iter().map(|shape| shape.id).collect();
+        if self.multi_selected.len() == 1 {
+            self.selected = self.multi_selected.pop();
+        }
+    }
+
     /// The floating action is Ungroup only when the selection is exactly one persistent group.
     pub fn selection_is_group(&self) -> bool {
         self.multi_selected

@@ -26,6 +26,47 @@ struct RasterKey {
     hidden_cell: Option<(u64, usize, usize)>,
 }
 
+// egui exposes system clipboard text, not arbitrary application MIME payloads.
+// A marked hex encoding retains the existing binary format without a new dependency.
+const CLIPBOARD_PREFIX: &str = "DrawCraft-CBOR-1:";
+
+fn encode_clipboard(scene: &drawcraft_scene::Scene) -> Result<String, String> {
+    let bytes = drawcraft_storage::encode(scene)?;
+    let mut text = String::from(CLIPBOARD_PREFIX);
+    text.try_reserve(bytes.len().checked_mul(2).ok_or("Clipboard too large")?)
+        .map_err(|_| "Not enough memory for clipboard".to_owned())?;
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for b in bytes {
+        text.push(HEX[(b >> 4) as usize] as char);
+        text.push(HEX[(b & 15) as usize] as char);
+    }
+    Ok(text)
+}
+
+/// Unrelated clipboard text is not a drawing; malformed marked data is rejected.
+fn decode_clipboard(text: &str) -> Result<Option<drawcraft_scene::Scene>, String> {
+    let Some(payload) = text.strip_prefix(CLIPBOARD_PREFIX) else {
+        return Ok(None);
+    };
+    if !payload.len().is_multiple_of(2) {
+        return Err("Invalid DrawCraft clipboard data".into());
+    }
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(payload.len() / 2)
+        .map_err(|_| "Not enough memory for clipboard".to_owned())?;
+    for pair in payload.as_bytes().as_chunks::<2>().0 {
+        let high = (pair[0] as char)
+            .to_digit(16)
+            .ok_or("Invalid DrawCraft clipboard data")?;
+        let low = (pair[1] as char)
+            .to_digit(16)
+            .ok_or("Invalid DrawCraft clipboard data")?;
+        bytes.push((high * 16 + low) as u8);
+    }
+    drawcraft_storage::decode(&bytes).map(Some)
+}
+
 /// Owns the shared engine and the desktop-only GPU texture for the canvas.
 #[derive(Default)]
 pub(super) struct ShapeCanvas {
@@ -501,6 +542,111 @@ impl ShapeCanvas {
         if (redo && self.engine.redo()) || (undo && self.engine.undo()) {
             ui.ctx().request_repaint();
         }
+    }
+
+    /// Handle canvas-only selection commands and platform clipboard events.
+    /// Native egui emits Copy/Cut/Paste instead of C/X/V key events; keep those
+    /// events untouched when editing text or a table cell. The clipboard carries
+    /// the validated native fragment, so independent DrawCraft windows can paste it.
+    pub(super) fn selection_shortcuts(&mut self, ui: &egui::Ui) -> Result<bool, String> {
+        if self.text_editor.is_some()
+            || self.table_editor.is_some()
+            || self.engine.selection_transform_active()
+            || self.engine.marquee().is_some()
+            || self.engine.preview().is_some()
+            || self.engine.pen_preview().is_some()
+            || self.engine.erase_anchor().is_some()
+            || self.pan_drag.is_some()
+        {
+            return Ok(false);
+        }
+        let (all, duplicate, group, ungroup, delete, events) = ui.input_mut(|i| {
+            // Consume the more specific shortcut first, just as for redo.
+            let ungroup = i.consume_key(
+                egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                egui::Key::G,
+            );
+            let group = !ungroup && i.consume_key(egui::Modifiers::COMMAND, egui::Key::G);
+            let all = i.consume_key(egui::Modifiers::COMMAND, egui::Key::A);
+            let duplicate = i.consume_key(egui::Modifiers::COMMAND, egui::Key::D);
+            // Both plain deletion keys share the context-menu action. Modified
+            // keys and native editors retain their normal behavior.
+            let delete = i.consume_key(egui::Modifiers::NONE, egui::Key::Delete)
+                | i.consume_key(egui::Modifiers::NONE, egui::Key::Backspace);
+            let mut events = Vec::new();
+            // Move clipboard payloads instead of cloning potentially large image-containing scenes.
+            i.events.retain_mut(|event| {
+                if matches!(
+                    event,
+                    egui::Event::Copy | egui::Event::Cut | egui::Event::Paste(_)
+                ) {
+                    events.push(std::mem::replace(event, egui::Event::Copy));
+                    false
+                } else {
+                    true
+                }
+            });
+            (all, duplicate, group, ungroup, delete, events)
+        });
+        let mut select_tool = all;
+        if all {
+            self.engine.select_all();
+        }
+        if let Some(is_group) = self.grouping_action()
+            && ((group && !is_group) || (ungroup && is_group))
+        {
+            self.toggle_group();
+        }
+        if duplicate && let Ok(fragment) = self.engine.selected_fragment() {
+            // Duplicate just beside the original at a screen-sized offset, independent of zoom.
+            let bounds = fragment
+                .shapes()
+                .iter()
+                .map(|s| s.bounds)
+                .reduce(|a, b| a.union(b))
+                .ok_or("Empty selection")?;
+            let offset = 24. / f64::from(self.camera.zoom);
+            self.engine.insert_fragment(
+                &fragment,
+                Point::new(bounds.center().x + offset, bounds.center().y + offset),
+            )?;
+            select_tool = true;
+        }
+        for event in events {
+            match event {
+                egui::Event::Copy | egui::Event::Cut => {
+                    if let Ok(fragment) = self.engine.selected_fragment() {
+                        // Cut removes objects only after the clipboard payload was successfully encoded.
+                        ui.ctx().copy_text(encode_clipboard(&fragment)?);
+                        if matches!(event, egui::Event::Cut) {
+                            self.engine.delete_selection();
+                        }
+                    }
+                }
+                egui::Event::Paste(text) => {
+                    if let Some(fragment) = decode_clipboard(&text)? {
+                        // Paste near the pointer or viewport center, never replacing the original objects.
+                        let screen = ui.max_rect();
+                        if screen.is_finite() && screen.is_positive() {
+                            let target = ui
+                                .input(|i| i.pointer.hover_pos())
+                                .filter(|pos| screen.contains(*pos))
+                                .unwrap_or(screen.center());
+                            self.engine
+                                .insert_fragment(&fragment, self.view(screen).unproject(target))?;
+                            select_tool = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        // Deleting a grouped or temporary selection is one undoable edit.
+        let deleted = delete && self.engine.delete_selection();
+        if select_tool || group || ungroup || deleted {
+            ui.ctx().request_repaint();
+        }
+        Ok(select_tool)
     }
 
     /// Document history is unavailable during editing, as with the keyboard shortcuts.
@@ -2450,6 +2596,175 @@ mod tests {
             output.textures_delta.clear();
             assert_eq!(canvas.engine.scene().shapes().len(), count);
         }
+    }
+
+    /// Exercise actual egui clipboard events, not C/X/V key events that winit never forwards.
+    #[test]
+    fn canvas_selection_clipboard_shortcuts_preserve_editable_groups_and_history() {
+        let mut original = drawcraft_scene::Scene::default();
+        let a = original
+            .add_shape(
+                ShapeKind::Rectangle,
+                drawcraft_scene::Rect::new(10., 10., 80., 60.),
+            )
+            .unwrap();
+        let b = original
+            .add_text(
+                "Voltage $V=IR$".into(),
+                drawcraft_scene::Rect::new(100., 10., 240., 40.),
+            )
+            .unwrap();
+        let ctx = egui::Context::default();
+        let mut canvas = ShapeCanvas::default();
+        canvas.open_document(original.clone()).unwrap();
+        let key = |key, shift| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers {
+                command: true,
+                ctrl: true,
+                shift,
+                ..Default::default()
+            },
+        };
+        let frame = |canvas: &mut ShapeCanvas, events| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(800., 600.))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    canvas.selection_shortcuts(ui).unwrap();
+                },
+            );
+            out.textures_delta.clear();
+            out.platform_output
+                .commands
+                .into_iter()
+                .find_map(|command| {
+                    if let egui::OutputCommand::CopyText(text) = command {
+                        Some(text)
+                    } else {
+                        None
+                    }
+                })
+        };
+        frame(&mut canvas, vec![key(egui::Key::A, false)]);
+        assert_eq!(canvas.engine.multi_selected(), &[a.id, b.id]);
+        assert!(!canvas.engine.can_undo());
+        frame(&mut canvas, vec![key(egui::Key::G, false)]);
+        assert!(canvas.engine.selection_is_group());
+        let grouped = canvas.engine.scene().clone();
+        let copied = frame(&mut canvas, vec![egui::Event::Copy]).unwrap();
+        assert_eq!(canvas.engine.scene(), &grouped);
+        // Paste across a separate document as well as in the originating document.
+        let mut separate = ShapeCanvas::default();
+        frame(&mut separate, vec![egui::Event::Paste(copied.clone())]);
+        assert_eq!(separate.engine.scene().shapes().len(), 2);
+        assert!(separate.engine.selection_is_group());
+        let cut = frame(&mut canvas, vec![egui::Event::Cut]).unwrap();
+        assert!(canvas.engine.scene().shapes().is_empty());
+        assert!(canvas.engine.undo());
+        assert_eq!(canvas.engine.scene(), &grouped);
+        assert!(canvas.engine.redo());
+        assert!(canvas.engine.scene().shapes().is_empty());
+        frame(&mut canvas, vec![egui::Event::Paste(cut)]);
+        assert_eq!(canvas.engine.scene().shapes().len(), 2);
+        assert!(canvas.engine.selection_is_group());
+        let text_id = canvas.engine.multi_selected()[1];
+        assert_eq!(canvas.engine.scene().text(text_id), Some("Voltage $V=IR$"));
+        let before_duplicate = canvas.engine.scene().clone();
+        frame(&mut canvas, vec![key(egui::Key::D, false)]);
+        assert_eq!(canvas.engine.scene().shapes().len(), 4);
+        assert!(canvas.engine.selection_is_group());
+        assert!(canvas.engine.undo());
+        assert_eq!(canvas.engine.scene(), &before_duplicate);
+        frame(&mut canvas, vec![key(egui::Key::A, false)]);
+        frame(&mut canvas, vec![key(egui::Key::G, true)]);
+        assert!(!canvas.engine.selection_is_group());
+        assert!(
+            decode_clipboard("ordinary clipboard text")
+                .unwrap()
+                .is_none()
+        );
+        assert!(decode_clipboard("DrawCraft-CBOR-1:zz").is_err());
+        assert!(decode_clipboard("DrawCraft-CBOR-1:00").is_err());
+    }
+
+    /// Both deletion keys use the same group-aware history command as the context menu.
+    #[test]
+    fn delete_and_backspace_remove_selection_and_undo() {
+        let mut scene = drawcraft_scene::Scene::default();
+        let a = scene
+            .add_shape(
+                ShapeKind::Rectangle,
+                drawcraft_scene::Rect::new(10., 10., 80., 60.),
+            )
+            .unwrap();
+        let b = scene
+            .add_shape(
+                ShapeKind::Circle,
+                drawcraft_scene::Rect::new(100., 10., 180., 60.),
+            )
+            .unwrap();
+        assert!(scene.group_shapes(&[a.id, b.id]));
+        let ctx = egui::Context::default();
+        let mut canvas = ShapeCanvas::default();
+        canvas.open_document(scene.clone()).unwrap();
+        for key in [egui::Key::Delete, egui::Key::Backspace] {
+            canvas.engine.select_all();
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    events: vec![egui::Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                    ..Default::default()
+                },
+                |ui| {
+                    canvas.selection_shortcuts(ui).unwrap();
+                },
+            );
+            out.textures_delta.clear();
+            assert!(canvas.engine.scene().shapes().is_empty());
+            assert!(canvas.engine.undo());
+            assert_eq!(canvas.engine.scene(), &scene);
+            assert!(canvas.engine.redo());
+            assert!(canvas.engine.scene().shapes().is_empty());
+            assert!(canvas.engine.undo());
+        }
+    }
+
+    /// A native text editor must receive clipboard events unmodified, not cut canvas objects.
+    #[test]
+    fn editing_text_owns_canvas_clipboard_shortcuts() {
+        let mut canvas = ShapeCanvas {
+            text_editor: Some(TextEditor::new(Point::new(10., 10.))),
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                events: vec![egui::Event::Cut, egui::Event::Paste("normal text".into())],
+                ..Default::default()
+            },
+            |ui| {
+                assert!(!canvas.selection_shortcuts(ui).unwrap());
+                assert!(ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Cut))));
+                assert!(ui.input(|i| {
+                    i.events
+                        .iter()
+                        .any(|e| matches!(e, egui::Event::Paste(t) if t == "normal text"))
+                }));
+            },
+        );
+        out.textures_delta.clear();
     }
 
     /// Open a real native file and render it through the desktop canvas. The optional

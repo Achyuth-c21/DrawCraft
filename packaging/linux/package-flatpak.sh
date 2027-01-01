@@ -14,6 +14,9 @@ flatpak build-init "$work/app" "$id" org.freedesktop.Sdk org.freedesktop.Platfor
 tar -xzf "$archive" -C "$work"
 # /app is Flatpak's equivalent of the native staged /usr tree.
 cp -a "$work/usr/." "$work/app/files/"
+# The x86-64 Flatpak icon validator rejected the scalable SVG while accepting
+# the native PNG icon set. Export the existing PNGs only inside this bundle.
+rm -f "$work/app/files/share/icons/hicolor/scalable/apps/$id.svg"
 flatpak build-finish "$work/app" --command=drawcraft \
     --socket=wayland --socket=fallback-x11 --share=ipc --device=dri \
     --filesystem=xdg-documents --filesystem=xdg-download --filesystem=xdg-pictures

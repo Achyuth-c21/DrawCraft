@@ -995,6 +995,15 @@ impl DrawCraft {
                 && !self.library.editing(ui.ctx())
             {
                 self.shape_canvas.history_shortcuts(ui);
+                // Object commands share the same modal and Library focus gate as history.
+                // Select/Paste/Duplicate return to Select so the handles are immediately usable.
+                if !self.image_import.busy() && self.library.context_bounds().is_none() {
+                    match self.shape_canvas.selection_shortcuts(ui) {
+                        Ok(true) => self.active = Icon::Select,
+                        Ok(false) => {}
+                        Err(error) => self.file_notice = Some(error),
+                    }
+                }
             }
         }
     }

@@ -223,7 +223,11 @@ fn read_native<T: DeserializeOwned>(path: &Path) -> Result<T, String> {
         return Err("Not a regular DrawCraft file".into());
     }
     // Do not preallocate a whole file or impose an arbitrary file-size limit.
-    let mut reader = BufReader::new(file);
+    read_native_from(BufReader::new(file))
+}
+
+/// Validate the same native envelope from files or in-memory clipboard data.
+fn read_native_from<T: DeserializeOwned>(mut reader: impl Read) -> Result<T, String> {
     let mut header = [0; HEADER.len()];
     reader
         .read_exact(&mut header)
@@ -241,7 +245,16 @@ fn read_native<T: DeserializeOwned>(path: &Path) -> Result<T, String> {
 
 /// Load the complete editable scene; reject malformed input and unsupported versions.
 pub fn load(path: &Path) -> Result<Scene, String> {
-    let document: LoadedDocument = read_native(path)?;
+    validate_document(read_native(path)?)
+}
+
+/// Decode an editable native scene from bytes without a temporary file.
+pub fn decode(bytes: &[u8]) -> Result<Scene, String> {
+    validate_document(read_native_from(bytes)?)
+}
+
+/// Both clipboard and disk input must pass version and scene validation.
+fn validate_document(document: LoadedDocument) -> Result<Scene, String> {
     if document.format != FORMAT || document.version != VERSION {
         return Err("Unsupported DrawCraft file format or version".into());
     }
