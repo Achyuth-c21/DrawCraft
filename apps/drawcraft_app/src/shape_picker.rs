@@ -73,7 +73,13 @@ impl ShapePicker {
         toolbar: Rect,
     ) -> Option<Rect> {
         let screen = ui.max_rect();
-        let width = MENU_WIDTH.min(screen.width());
+        // The approved label/icon rows need their full width. A compositor
+        // can force a tiny viewport, but clipping controls is not a usable menu.
+        if screen.width() < MENU_WIDTH {
+            self.close();
+            return None;
+        }
+        let width = MENU_WIDTH;
         let x = anchor
             .left()
             .clamp(screen.left(), (screen.right() - width).max(screen.left()));
@@ -86,6 +92,16 @@ impl ShapePicker {
                 2. * PAD + row_count * ROW_HEIGHT + (row_count - 1.).max(0.) * GAP,
             ),
         );
+        // Keep the popup within the actual viewport and out of the separate
+        // bottom toolbar. Normal-size windows retain the existing geometry.
+        if !screen.contains_rect(menu)
+            || super::bottom_panel_rects(screen)
+                .iter()
+                .any(|r| r.is_positive() && r.intersects(menu))
+        {
+            self.close();
+            return None;
+        }
         // The diagonal route to a wider menu also needs a bridge. Include it
         // in canvas hit exclusion without changing the visible menu geometry.
         let bridge = Rect::from_min_max(
@@ -231,6 +247,42 @@ mod tests {
 #[cfg(test)]
 mod stability_popup_navigation_tests {
     use super::*;
+    /// A forced tiny viewport may not have room for the approved fixed-size
+    /// popup. It must not create clipped rows or cover the bottom controls.
+    #[test]
+    fn shape_popup_requires_feasible_screen_space() {
+        for (w, h, expected) in [
+            (16., 600., false),
+            (800., 120., false),
+            (800., 200., false),
+            (800., 400., true),
+        ] {
+            let ctx = egui::Context::default();
+            let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h));
+            let toolbar = Rect::from_min_size(Pos2::new(0., 20.), Vec2::new(w.min(500.), 60.));
+            let anchor = Rect::from_min_size(
+                Pos2::new((w * 0.25).min(200.), 26.),
+                Vec2::new(w.min(48.) * 0.5, 48.),
+            );
+            let mut picker = ShapePicker::default();
+            let mut open = false;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    focused: true,
+                    events: vec![egui::Event::PointerMoved(anchor.center())],
+                    ..Default::default()
+                },
+                |ui| {
+                    open = picker.occupied_rect(ui, anchor, toolbar).is_some();
+                    picker.show(ui, Palette::new(false));
+                },
+            );
+            out.textures_delta.clear();
+            assert_eq!(open, expected, "{w}x{h}");
+        }
+    }
+
     #[test]
     fn diagonal_bridge_remains_open_and_blocks_canvas() {
         let ctx = egui::Context::default();
