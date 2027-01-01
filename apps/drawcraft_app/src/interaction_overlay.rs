@@ -631,7 +631,7 @@ fn paint_area_styled(
     } else {
         Vec::new()
     };
-    let points = if custom && !polygon.is_empty() {
+    let mut points = if custom && !polygon.is_empty() {
         polygon
             .iter()
             .map(|p| screen_point(shape, view, *p))
@@ -639,19 +639,30 @@ fn paint_area_styled(
     } else {
         points
     };
+    // Finite f64 document coordinates may still overflow the GPU's f32
+    // projection. Discard only unrepresentable projected geometry, preserving
+    // stored coordinates; neighboring ordinary shapes still render.
+    if points.iter().any(|p| !p.is_finite()) {
+        return;
+    }
+    points.dedup();
+    if points.len() < 2 {
+        return;
+    }
     if let Some(fill) = style.background(1.) {
-        if style.pattern == FillPattern::Solid {
+        if style.pattern == FillPattern::Solid && points.len() >= 3 {
             painter.add(egui::Shape::convex_polygon(
                 points.clone(),
                 rgba(fill),
                 egui::Stroke::NONE,
             ));
-        } else {
+        } else if style.pattern != FillPattern::Solid {
             for [a, b] in hatch_segments(&polygon, style.pattern) {
-                painter.line_segment(
-                    [screen_point(shape, view, a), screen_point(shape, view, b)],
-                    egui::Stroke::new(view.length(1.5), rgba(fill)),
-                );
+                let a = screen_point(shape, view, a);
+                let b = screen_point(shape, view, b);
+                if a.is_finite() && b.is_finite() && a != b {
+                    painter.line_segment([a, b], egui::Stroke::new(view.length(1.5), rgba(fill)));
+                }
             }
         }
     }
@@ -851,15 +862,16 @@ pub(super) fn paint_segment_handles(
     let fill = Color32::from_gray(if color.r() > 128 { 23 } else { 255 });
     // Draw small midpoints first, then actual vertices so they remain visually distinct.
     for pair in points.windows(2) {
-        painter.circle(project(pair[0].midpoint(pair[1])), 3., fill, stroke);
+        let pos = project(pair[0].midpoint(pair[1]));
+        if pos.is_finite() {
+            painter.circle(pos, 3., fill, stroke);
+        }
     }
     for point in points {
-        painter.circle(
-            project(*point),
-            transform::HANDLE_RADIUS as f32,
-            fill,
-            stroke,
-        );
+        let pos = project(*point);
+        if pos.is_finite() {
+            painter.circle(pos, transform::HANDLE_RADIUS as f32, fill, stroke);
+        }
     }
 }
 
@@ -886,7 +898,13 @@ fn image_mesh(shape: Shape, view: impl Into<View>, texture: egui::TextureId) -> 
             uv,
             color: Color32::WHITE,
         }));
-    mesh.indices.extend([0, 1, 2, 0, 2, 3]);
+    // A texture must never be submitted with nonfinite screen coordinates.
+    // Empty the unrepresentable quad without touching the saved image asset.
+    if mesh.vertices.iter().any(|vertex| !vertex.pos.is_finite()) {
+        mesh.vertices.clear();
+    } else {
+        mesh.indices.extend([0, 1, 2, 0, 2, 3]);
+    }
     mesh
 }
 
@@ -918,10 +936,11 @@ pub(super) fn paint_handles(painter: &egui::Painter, shape: Shape, view: View, c
         Point::new(b.x1, b.y1),
         Point::new(b.x0, b.y1),
     ];
-    painter.add(egui::Shape::closed_line(
-        outline.into_iter().map(project).collect(),
-        stroke,
-    ));
+    let mut outline = outline.into_iter().map(project).collect::<Vec<_>>();
+    outline.dedup();
+    if outline.len() >= 3 && outline.iter().all(|p| p.is_finite()) {
+        painter.add(egui::Shape::closed_line(outline, stroke));
+    }
     let radius = metrics.world_size(transform::HANDLE_RADIUS);
     for corner in transform::Corner::ALL {
         let p = metrics.corner_handle(shape.bounds, corner);
@@ -943,15 +962,16 @@ pub(super) fn paint_handles(painter: &egui::Painter, shape: Shape, view: View, c
                 )));
             }
         }
-        painter.add(egui::Shape::convex_polygon(points, fill, stroke));
+        points.dedup();
+        if points.len() >= 3 && points.iter().all(|p| p.is_finite()) {
+            painter.add(egui::Shape::convex_polygon(points, fill, stroke));
+        }
     }
     // The same unconnected rotation dot follows the object angle.
-    painter.circle(
-        project(metrics.rotation_handle(shape.bounds)),
-        transform::HANDLE_RADIUS as f32,
-        fill,
-        stroke,
-    );
+    let rotation = project(metrics.rotation_handle(shape.bounds));
+    if rotation.is_finite() {
+        painter.circle(rotation, transform::HANDLE_RADIUS as f32, fill, stroke);
+    }
 }
 
 #[cfg(test)]
@@ -1795,6 +1815,69 @@ mod tests {
 #[cfg(test)]
 mod stability_mesh_tests {
     use super::*;
+
+    /// Valid f64 geometry can still exceed f32 GPU projection. Never submit
+    /// infinite image vertices, filled paths or off-screen selection handles.
+    #[test]
+    fn unrepresentable_screen_geometry_does_not_make_invalid_mesh() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(800., 600.));
+        let huge = Shape {
+            id: 1,
+            kind: ShapeKind::Rectangle,
+            bounds: CanvasRect::new(-1e200, -1e200, 1e200, 1e200),
+            angle: 0.,
+        };
+        let image = image_mesh(
+            Shape {
+                kind: ShapeKind::Image,
+                ..huge
+            },
+            screen,
+            egui::TextureId::Managed(0),
+        );
+        assert!(
+            image.vertices.iter().all(|v| v.pos.is_finite()),
+            "nonfinite image quad"
+        );
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                let style = ObjectStyle {
+                    fill: Some([255, 0, 0, 255]),
+                    ..Default::default()
+                };
+                paint_area_styled(ui.painter(), screen.into(), huge, Color32::BLACK, style);
+                paint_handles(ui.painter(), huge, screen.into(), Color32::BLACK);
+                paint_segment_handles(
+                    ui.painter(),
+                    screen.into(),
+                    &[Point::new(-1e200, 0.), Point::new(1e200, 0.)],
+                    Color32::BLACK,
+                );
+                paint_area_styled(
+                    ui.painter(),
+                    screen.into(),
+                    Shape {
+                        bounds: CanvasRect::new(100., 100., 200., 200.),
+                        ..huge
+                    },
+                    Color32::BLACK,
+                    style,
+                );
+            },
+        );
+        out.textures_delta.clear();
+        let primitives = ctx.tessellate(out.shapes, out.pixels_per_point);
+        assert!(!primitives.is_empty());
+        assert!(primitives.iter().all(|p| match &p.primitive {
+            egui::epaint::Primitive::Mesh(mesh) => mesh.vertices.iter().all(|v| v.pos.is_finite()),
+            _ => true,
+        }));
+    }
 
     /// A frozen detached connector may have coincident endpoints. Its invisible
     /// head must not generate invalid vertices in the live GPU tessellation.
