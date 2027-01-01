@@ -560,6 +560,67 @@ mod tests {
         assert!(available);
     }
 
+    /// Auto-width native text stays one line at the viewport edge, and its
+    /// actual glyph layout follows canvas zoom rather than a fixed font size.
+    #[test]
+    fn auto_text_editor_keeps_width_policy_and_zoom_at_screen_edge() {
+        let source = "This is sample text";
+        let screen = UiRect::from_min_size(Pos2::ZERO, Vec2::new(800., 600.));
+        for zoom in [1., 0.35] {
+            let ctx = egui::Context::default();
+            crate::configure_fonts(&ctx);
+            let view = crate::canvas_view::Camera {
+                origin: Point::ZERO,
+                zoom,
+            }
+            .view(screen);
+            let mut editor = TextEditor::new(view.unproject(Pos2::new(760., 100.)));
+            editor.content = source.into();
+            let bounds = editor.measured_bounds();
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    focused: true,
+                    ..Default::default()
+                },
+                |ui| editor.paint(ui, view, Color32::BLACK),
+            );
+            out.textures_delta.clear();
+            let galley = out
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.job.text == source => Some(&text.galley),
+                    _ => None,
+                })
+                .expect("actual native editor text");
+            assert_eq!(
+                galley.rows.len(),
+                1,
+                "right edge must not force a soft wrap"
+            );
+            assert!((galley.job.sections[0].format.font_id.size - 20. * zoom).abs() < 0.001);
+            assert_eq!(editor.selection_bounds, Some(bounds));
+            let live = editor.rect.expect("native editor hit region");
+            let screen_width = bounds.width() as f32 * zoom;
+            let screen_height = bounds.height() as f32 * zoom;
+            println!(
+                "zoom {zoom}, native input {:?}, committed size {screen_width}×{screen_height}",
+                live.size()
+            );
+            // Allow only the existing fixed-size outline/interaction padding,
+            // not a font or input rectangle that ignores the camera zoom.
+            assert!(
+                live.width() <= screen_width + 20.,
+                "native editor ignored width/zoom: {live:?}"
+            );
+            assert!(
+                live.height() <= screen_height + 20.,
+                "native editor ignored height/zoom: {live:?}"
+            );
+        }
+    }
+
     /// A Serif edit must not silently use the proportional Inter family.
     #[test]
     fn serif_editor_uses_named_serif_family() {
