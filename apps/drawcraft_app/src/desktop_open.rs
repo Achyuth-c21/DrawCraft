@@ -40,21 +40,39 @@ impl OpenRequests {
 /// One drawing per window: launch the same executable with the real Path, not a shell string.
 pub(super) fn new_window(path: &Path) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let mut child = std::process::Command::new(exe)
+    let child = std::process::Command::new(exe)
         .arg(path)
         .spawn()
         .map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
-    // Dropping Child does not reap an exited process on Unix. Wait off the UI
-    // thread so closing a second window never leaves a zombie or blocks drawing.
-    std::thread::spawn(move || {
-        let _ = child.wait();
-    });
+    reap_child(child);
     Ok(())
+}
+
+/// Dropping Child does not reap an exited process on Unix. Wait off the UI
+/// thread so closing a second window never leaves a zombie or blocks drawing.
+/// Return the wait result through its join handle for lifecycle verification.
+fn reap_child(
+    mut child: std::process::Child,
+) -> std::thread::JoinHandle<std::io::Result<std::process::ExitStatus>> {
+    std::thread::spawn(move || child.wait())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// The same background wait used by a new window reaps a real Linux
+    /// child process and returns its exit status without opening another UI.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn background_wait_reaps_exited_child() {
+        let child = std::process::Command::new("/bin/sh")
+            .args(["-c", "exit 7"])
+            .spawn()
+            .unwrap();
+        let status = reap_child(child).join().unwrap().unwrap();
+        assert_eq!(status.code(), Some(7));
+    }
+
     #[test]
     fn queued_paths_keep_native_names_and_ignore_other_types() {
         let ctx = egui::Context::default();
