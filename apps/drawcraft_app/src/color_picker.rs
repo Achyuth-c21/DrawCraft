@@ -369,10 +369,23 @@ fn gradient(
     rows: usize,
     color: impl Fn(f32, f32) -> Color32,
 ) {
+    // Uniform rows alone can turn the entire rounded hue cap into a
+    // single diagonal. Add a few samples only in each existing corner,
+    // keeping the lightweight vector mesh and approved radius.
+    let mut positions = (0..=rows)
+        .map(|j| j as f32 / rows as f32 * r.height())
+        .collect::<Vec<_>>();
+    if radius > 0. {
+        for step in 1..=6 {
+            let y = radius * step as f32 / 6.;
+            positions.extend([y, r.height() - y]);
+        }
+        positions.sort_by(f32::total_cmp);
+        positions.dedup_by(|a, b| (*a - *b).abs() < 0.001);
+    }
     let mut mesh = egui::Mesh::default();
-    for j in 0..=rows {
-        let y = j as f32 / rows as f32;
-        let py = y * r.height();
+    for &py in &positions {
+        let y = py / r.height();
         let dist = py.min(r.height() - py);
         let inset = if dist < radius {
             radius - (radius * radius - (radius - dist).powi(2)).max(0.).sqrt()
@@ -381,13 +394,13 @@ fn gradient(
         };
         for i in 0..=columns {
             let x = i as f32 / columns as f32;
-            mesh.colored_vertex(
-                r.min + Vec2::new(inset + x * (r.width() - 2. * inset), py),
-                color(x, y),
-            );
+            let px = inset + x * (r.width() - 2. * inset);
+            // The pointer maps against the full rectangle, not the shortened
+            // rounded row. Sample the same coordinate so marker and color agree.
+            mesh.colored_vertex(r.min + Vec2::new(px, py), color(px / r.width(), y));
         }
     }
-    for j in 0..rows {
+    for j in 0..positions.len() - 1 {
         for i in 0..columns {
             let a = (j * (columns + 1) + i) as u32;
             let b = a + columns as u32 + 1;
@@ -578,6 +591,41 @@ mod tests {
         );
         assert_eq!(canceled.0, Some([0, 255, 0, 255]));
         assert!(!canceled.1);
+    }
+
+    /// The rounded hue bar must sample its circular corner rather than draw
+    /// one diagonal edge, and colored vertices must use the pointer's real x.
+    #[test]
+    fn rounded_gradient_samples_corner_and_control_coordinates() {
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_size(Pos2::new(20., 20.), Vec2::new(234., 14.));
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            gradient(ui, rect, 7., 12, 2, |x, _| {
+                Color32::from_rgb((x * 255.).round() as u8, 0, 0)
+            });
+        });
+        let vertices = out.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Mesh(mesh) if mesh.vertices.iter().any(|v| v.pos == rect.center()) => {
+                Some(&mesh.vertices)
+            }
+            _ => None,
+        });
+        let corner = vertices
+            .and_then(|vertices| {
+                vertices
+                    .iter()
+                    .filter(|v| (v.pos.y - (rect.top() + 3.5)).abs() < 0.001)
+                    .min_by(|a, b| a.pos.x.total_cmp(&b.pos.x))
+            })
+            .copied();
+        out.textures_delta.clear();
+        let corner = corner.expect("rounded corner needs intermediate mesh rows");
+        let expected_inset = 7. - (49_f32 - 3.5_f32.powi(2)).sqrt();
+        assert!((corner.pos.x - rect.left() - expected_inset).abs() < 0.01);
+        assert_eq!(
+            corner.color.r(),
+            (expected_inset / rect.width() * 255.).round() as u8
+        );
     }
 
     /// Exact RGB round trips and valid HEX, including fully transparent stored colors.
