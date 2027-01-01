@@ -1148,6 +1148,75 @@ mod tests {
         }
     }
 
+    /// A selected path between lower and upper objects must remain sandwiched
+    /// between the same cached layers throughout drag and cancel, then free them.
+    #[test]
+    fn selected_path_layer_order_and_lifetime() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(800., 600.));
+        let mut engine = Engine::default();
+        engine.begin_shape(ShapeKind::Rectangle, Point::new(70., 70.));
+        engine.update_shape(Point::new(220., 220.));
+        engine.finish_shape().unwrap();
+        engine.begin_shape(ShapeKind::Line, Point::new(90., 100.));
+        engine.update_shape(Point::new(300., 100.));
+        let original = engine.finish_shape().unwrap();
+        engine.begin_shape(ShapeKind::Rectangle, Point::new(200., 70.));
+        engine.update_shape(Point::new(280., 150.));
+        engine.finish_shape().unwrap();
+        engine.begin_selection(Point::new(120., 100.));
+        assert_eq!(engine.selected(), Some(original.id));
+        let mut overlay = InteractionOverlay::default();
+        let paint = |overlay: &mut InteractionOverlay, engine: &Engine| {
+            let selected = engine.scene().shapes()[1];
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| overlay.paint(ui, screen, Color32::BLACK, engine, selected),
+            );
+            let below = overlay.below.as_ref().unwrap().id();
+            let above = overlay.above.as_ref().unwrap().id();
+            let positions = out.shapes.iter().map(|s| &s.shape).collect::<Vec<_>>();
+            let lower = positions
+                .iter()
+                .position(|s| matches!(s, egui::Shape::Mesh(m) if m.texture_id == below));
+            let path = positions
+                .iter()
+                .position(|s| matches!(s, egui::Shape::Path(p) if p.points.len() == 2));
+            let upper = positions
+                .iter()
+                .position(|s| matches!(s, egui::Shape::Mesh(m) if m.texture_id == above));
+            let uploads = out.textures_delta.set.len();
+            let ordered = lower
+                .zip(path)
+                .zip(upper)
+                .is_some_and(|((l, p), u)| l < p && p < u);
+            out.textures_delta.clear();
+            assert!(
+                ordered,
+                "selected path must remain between its lower and upper layers"
+            );
+            (below, above, uploads)
+        };
+        let (below, above, uploads) = paint(&mut overlay, &engine);
+        assert!(uploads >= 2);
+        for offset in 1..=20 {
+            engine.update_move(Point::new(120. + f64::from(offset), 100.));
+            assert_eq!(paint(&mut overlay, &engine), (below, above, 0));
+        }
+        engine.cancel_selection_drag();
+        assert_eq!(engine.scene().shapes()[1], original);
+        assert_eq!(paint(&mut overlay, &engine), (below, above, 0));
+        engine.clear_selection();
+        overlay.clear();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |_| {});
+        let freed = out.textures_delta.free.clone();
+        out.textures_delta.clear();
+        assert!(freed.contains(&below) && freed.contains(&above));
+    }
+
     /// Long wrapped paragraphs reflow through GPU font galleys, without any paragraph raster.
     #[test]
     fn text_resize_uses_cached_layers_and_no_paragraph_texture() {
