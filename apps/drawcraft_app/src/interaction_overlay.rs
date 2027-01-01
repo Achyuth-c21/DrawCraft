@@ -137,8 +137,8 @@ impl InteractionOverlay {
         }
         if self.key != Some(key) {
             // Split by scene order so overlap with existing shapes remains identical during dragging.
-            let layer = |above| {
-                drawcraft_render::render_scene_view(
+            let layer = |slot: &mut Option<egui::TextureHandle>, above| {
+                let rendered = drawcraft_render::render_scene_view(
                     engine.scene(),
                     Some(drawcraft_render::Preview::InteractionLayer {
                         id: shape.id,
@@ -152,25 +152,34 @@ impl InteractionOverlay {
                         origin: region.origin,
                     },
                     color.to_array(),
-                )
-                .map(|pixmap| {
+                );
+                if let Some(pixmap) = rendered {
                     let image = egui::ColorImage::from_rgba_premultiplied(
                         [size[0] as usize, size[1] as usize],
                         pixmap.data(),
                     );
-                    ui.ctx().load_texture(
-                        if above {
-                            "drawcraft.live-above"
-                        } else {
-                            "drawcraft.live-below"
-                        },
-                        image,
-                        egui::TextureOptions::LINEAR,
-                    )
-                })
+                    // A changed region needs fresh pixels but can keep its
+                    // texture identity, including when dimensions change.
+                    if let Some(texture) = slot.as_mut() {
+                        texture.set(image, egui::TextureOptions::LINEAR);
+                    } else {
+                        *slot = Some(ui.ctx().load_texture(
+                            if above {
+                                "drawcraft.live-above"
+                            } else {
+                                "drawcraft.live-below"
+                            },
+                            image,
+                            egui::TextureOptions::LINEAR,
+                        ));
+                    }
+                } else {
+                    // Empty layers must not retain or display stale pixels.
+                    *slot = None;
+                }
             };
-            self.below = layer(false);
-            self.above = layer(true);
+            layer(&mut self.below, false);
+            layer(&mut self.above, true);
             self.key = Some(key);
         }
         let painter = ui.painter().with_clip_rect(screen);
@@ -1035,6 +1044,52 @@ mod tests {
             }
             // Headless primitive inspection does not upload the font atlas.
             output.textures_delta.clear();
+        }
+    }
+
+    /// Growing beyond raster overscan needs new pixels, not new texture IDs.
+    #[test]
+    fn surrounding_layers_reuse_texture_handles_when_viewport_grows() {
+        let ctx = egui::Context::default();
+        let mut engine = Engine::default();
+        for (start, end) in [
+            (Point::new(20., 20.), Point::new(80., 80.)),
+            (Point::new(100., 100.), Point::new(200., 160.)),
+            (Point::new(160., 120.), Point::new(230., 190.)),
+        ] {
+            engine.begin_shape(ShapeKind::Rectangle, start);
+            engine.update_shape(end);
+            engine.finish_shape().unwrap();
+        }
+        let selected = engine.scene().shapes()[1];
+        let mut overlay = InteractionOverlay::default();
+        let mut previous: Option<([egui::TextureId; 2], [usize; 2])> = None;
+        for (w, h) in [(400., 300.), (1100., 900.)] {
+            let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(w, h));
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    max_texture_side: Some(2048),
+                    ..Default::default()
+                },
+                |ui| overlay.paint(ui, screen, Color32::BLACK, &engine, selected),
+            );
+            let updated: Vec<_> = out.textures_delta.set.keys().copied().collect();
+            let freed = out.textures_delta.free.clone();
+            out.textures_delta.clear();
+            let below = overlay.below.as_ref().unwrap();
+            let above = overlay.above.as_ref().unwrap();
+            let ids = [below.id(), above.id()];
+            let size = below.resolution();
+            let uploaded = ids.iter().all(|id| updated.contains(id));
+            assert!(uploaded);
+            assert_eq!(size, above.resolution());
+            if let Some((old_ids, old_size)) = previous {
+                assert_ne!(size, old_size, "test must exceed cached region");
+                assert_eq!(ids, old_ids, "changed pixels should not discard handles");
+                assert!(old_ids.iter().all(|id| !freed.contains(id)));
+            }
+            previous = Some((ids, size));
         }
     }
 
