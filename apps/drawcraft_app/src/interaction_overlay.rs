@@ -698,6 +698,31 @@ fn paint_area_styled(
     if points.len() < 2 {
         return;
     }
+    // A valid, tiny area can project to a line in f32. A closed loop then
+    // reverses its normal at each end, causing egui's miter division by zero.
+    // Render its one remaining visible span as an open stroke, with no fill;
+    // leave the exact world bounds untouched for selection, save and zoom.
+    let first = points[0];
+    let second = points[1];
+    let dx = f64::from(second.x) - f64::from(first.x);
+    let dy = f64::from(second.y) - f64::from(first.y);
+    if points.iter().all(|p| {
+        dx * (f64::from(p.y) - f64::from(first.y)) == dy * (f64::from(p.x) - f64::from(first.x))
+    }) {
+        let axis = |p: &Pos2| if dx.abs() >= dy.abs() { p.x } else { p.y };
+        // The extrema are initialized from the already-validated first point;
+        // no empty-iterator unwrap is needed even for a degenerate projection.
+        let (start, end) = points.iter().fold((first, first), |(min, max), &p| {
+            (
+                if axis(&p) < axis(&min) { p } else { min },
+                if axis(&p) > axis(&max) { p } else { max },
+            )
+        });
+        points.clear();
+        points.extend([start, end]);
+        styled_path(painter, points, stroke, style.line);
+        return;
+    }
     if let Some(fill) = style.background(1.) {
         if style.pattern == FillPattern::Solid && points.len() >= 3 {
             painter.add(egui::Shape::convex_polygon(
@@ -2094,6 +2119,50 @@ mod stability_mesh_tests {
             egui::epaint::Primitive::Mesh(mesh) => mesh.vertices.iter().all(|v| v.pos.is_finite()),
             _ => true,
         }));
+    }
+
+    /// Valid thin world geometry can become a collinear closed polygon when
+    /// projected into f32 screen coordinates; all submitted vertices stay finite.
+    #[test]
+    fn collapsed_projected_areas_have_finite_mesh() {
+        for kind in [ShapeKind::Rectangle, ShapeKind::Triangle, ShapeKind::Circle] {
+            let ctx = egui::Context::default();
+            let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(800., 600.));
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    paint_area_styled(
+                        ui.painter(),
+                        screen.into(),
+                        Shape {
+                            id: 1,
+                            kind,
+                            bounds: CanvasRect::new(100., 100., 100. + 1e-8, 200.),
+                            angle: 0.,
+                        },
+                        Color32::BLACK,
+                        ObjectStyle::default(),
+                    );
+                },
+            );
+            out.textures_delta.clear();
+            let primitives = ctx.tessellate(out.shapes, out.pixels_per_point);
+            assert!(
+                !primitives.is_empty(),
+                "{kind:?} retains visible collapsed outline"
+            );
+            assert!(
+                primitives.iter().all(|p| match &p.primitive {
+                    egui::epaint::Primitive::Mesh(mesh) =>
+                        mesh.vertices.iter().all(|v| v.pos.is_finite()),
+                    _ => true,
+                }),
+                "{kind:?} has invalid mesh vertices"
+            );
+        }
     }
 
     /// A frozen detached connector may have coincident endpoints. Its invisible
