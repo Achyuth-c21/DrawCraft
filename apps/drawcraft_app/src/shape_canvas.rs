@@ -3083,6 +3083,83 @@ mod tests {
 
     /// Idle Escape dismisses selection even while a presentation/navigation
     /// tool is active, but Escape first cancels a live laser trail.
+    /// Presentation ink is not a document gesture. Focus loss, a tool switch
+    /// and Escape release its trail without changing scene/history/revision.
+    #[test]
+    fn laser_lifecycle_never_writes_the_scene() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800., 600.));
+        let mut scene = drawcraft_scene::Scene::default();
+        scene
+            .add_shape(
+                ShapeKind::Rectangle,
+                drawcraft_scene::Rect::new(100., 100., 200., 200.),
+            )
+            .unwrap();
+        let mut canvas = ShapeCanvas::default();
+        canvas.open_document(scene.clone()).unwrap();
+        let revision = canvas.engine.revision();
+        let a = Pos2::new(300., 300.);
+        let mut time = 0.;
+        let mut frame = |canvas: &mut ShapeCanvas, enabled, focused, events| {
+            time += 0.01;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(time),
+                    focused,
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    canvas.interact_laser(ui, screen, &[], enabled);
+                    canvas.paint_laser(ui, screen);
+                },
+            );
+            out.textures_delta.clear();
+            assert_eq!(canvas.engine.scene(), &scene);
+            assert_eq!(canvas.engine.revision(), revision);
+            assert!(!canvas.engine.can_undo() && !canvas.engine.can_redo());
+        };
+        let button = |pressed| egui::Event::PointerButton {
+            pos: a,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        for (enabled, focused, cancel) in [
+            (true, false, false),
+            (false, true, false),
+            (true, true, true),
+        ] {
+            frame(
+                &mut canvas,
+                true,
+                true,
+                vec![
+                    button(false),
+                    egui::Event::PointerMoved(a),
+                    button(true),
+                    egui::Event::PointerMoved(Pos2::new(340., 310.)),
+                ],
+            );
+            assert!(canvas.laser.has_trail());
+            let events = if cancel {
+                vec![egui::Event::Key {
+                    key: egui::Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }]
+            } else {
+                vec![]
+            };
+            frame(&mut canvas, enabled, focused, events);
+            assert!(!canvas.laser.has_trail());
+        }
+    }
+
     #[test]
     fn idle_escape_clears_selection_in_hand_and_laser() {
         let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800., 600.));
