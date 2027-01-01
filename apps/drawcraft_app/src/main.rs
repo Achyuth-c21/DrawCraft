@@ -1441,6 +1441,71 @@ fn main() -> eframe::Result<()> {
 mod tests {
     use super::*;
 
+    /// The actual theme button keeps native widget visuals and the window
+    /// clear pass in sync with the app palette in both directions.
+    #[test]
+    fn theme_button_synchronizes_native_widgets_and_clear_color() {
+        let ctx = egui::Context::default();
+        ctx.set_theme(egui::Theme::Light);
+        let mut app = DrawCraft::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800., 600.));
+        let rect = Rect::from_min_size(Pos2::new(500., 20.), Vec2::new(UTILITY_WIDTH, 60.));
+        let point = rect.min
+            + Vec2::new(
+                PAD + 2. * (BUTTON_W + GAP) + BUTTON_W / 2.,
+                PAD + BUTTON_H / 2.,
+            );
+        let run = |app: &mut DrawCraft, events: Vec<egui::Event>| {
+            let mut visuals = None;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    focused: true,
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    app.paint_utility_panel(ui, rect, Palette::new(app.dark), BUTTON_W, 1.);
+                    visuals = Some(ui.visuals().clone());
+                },
+            );
+            out.textures_delta.clear();
+            visuals.unwrap()
+        };
+        let click = |pressed| {
+            vec![
+                egui::Event::PointerMoved(point),
+                egui::Event::PointerButton {
+                    pos: point,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+        for dark in [false, true, false] {
+            if dark != app.dark {
+                run(&mut app, click(true));
+                run(&mut app, click(false));
+            }
+            let visuals = run(&mut app, vec![]);
+            assert_eq!(app.dark, dark);
+            assert_eq!(
+                ctx.theme(),
+                if dark {
+                    egui::Theme::Dark
+                } else {
+                    egui::Theme::Light
+                }
+            );
+            assert_eq!(visuals.dark_mode, dark);
+            assert_eq!(
+                eframe::App::clear_color(&app, &visuals),
+                Palette::new(dark).canvas.to_normalized_gamma_f32()
+            );
+        }
+    }
+
     /// Check every native width, plus a forced smaller viewport, for clipping or collisions.
     #[test]
     fn top_panels_never_overlap() {
