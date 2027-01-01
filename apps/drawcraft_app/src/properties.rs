@@ -720,8 +720,11 @@ fn swatches(
             },
         ) {
             changed = Some(value);
-            // Preset choices dismiss the arbitrary-color editor.
-            *picker = None;
+            // A preset supersedes a picker for that same color channel.
+            // An independent stroke/fill edit must not discard its other draft.
+            if picker.as_ref().is_some_and(|p| p.targets(fill)) {
+                *picker = None;
+            }
         }
         let swatch = value
             .map(|c| Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3]))
@@ -1174,6 +1177,62 @@ mod tests {
             &scene,
             "one undo restores the original style"
         );
+    }
+
+    /// Presets affect their own color target; a stroke preset cannot discard
+    /// an unrelated fill picker draft, while a fill preset supersedes it.
+    #[test]
+    fn opposite_channel_preset_keeps_picker_open() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800., 600.));
+        let rect = Rect::from_min_size(Pos2::new(100., 80.), Vec2::new(252., 444.));
+        let mut picker = Some(ColorPicker::new(true, Rect::ZERO, [255, 255, 255, 255]));
+        let run = |picker: &mut Option<ColorPicker>, events: Vec<egui::Event>| {
+            let mut changed = (None, None);
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    focused: true,
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    changed.0 = swatches(ui, rect, 100., Palette::new(false), None, false, picker);
+                    changed.1 = swatches(ui, rect, 139., Palette::new(false), None, true, picker);
+                },
+            );
+            out.textures_delta.clear();
+            changed
+        };
+        let click = |pos, pressed| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+        let stroke = Pos2::new(rect.right() - 144. + 34. + 14.5, 116.);
+        let fill = Pos2::new(stroke.x, 155.);
+        run(&mut picker, vec![]);
+        run(&mut picker, click(stroke, true));
+        assert_eq!(
+            run(&mut picker, click(stroke, false)).0,
+            Some(Some([25, 113, 194, 255]))
+        );
+        assert!(
+            picker.as_ref().is_some_and(|p| p.targets(true)),
+            "stroke preset must retain fill picker"
+        );
+        run(&mut picker, click(fill, true));
+        assert_eq!(
+            run(&mut picker, click(fill, false)).1,
+            Some(Some([191, 220, 255, 255]))
+        );
+        assert!(picker.is_none(), "same-target preset supersedes picker");
     }
 
     /// The custom picker is not an egui Popup; verify its own keyboard gate too.
