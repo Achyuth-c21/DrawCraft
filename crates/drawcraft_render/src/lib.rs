@@ -536,7 +536,9 @@ fn styled_stroke(style: ObjectStyle) -> Stroke {
         dash: match style.line {
             LineStyle::Solid => None,
             LineStyle::Dashed => StrokeDash::new(vec![width * 4., width * 3.], 0.),
-            LineStyle::Dotted => StrokeDash::new(vec![width, width * 2.], 0.),
+            // A round cap on a zero-length dash is a true dot. The previous
+            // width-long dash made capsules while live egui drew circles.
+            LineStyle::Dotted => StrokeDash::new(vec![0., width * 3.], 0.),
         },
         ..Stroke::default()
     }
@@ -812,6 +814,75 @@ mod viewport_tests {
 #[cfg(test)]
 mod property_render_tests {
     use super::*;
+    /// A dotted line uses the same round, three-width-spaced dots as the
+    /// live renderer; exporting or deselecting must not turn them into pills.
+    #[test]
+    fn dotted_raster_matches_round_dot_spacing() {
+        let mut scene = Scene::default();
+        let shape = scene
+            .add_segment(
+                ShapeKind::Line,
+                drawcraft_scene::segment::Segment {
+                    start: Point::new(20., 50.),
+                    end: Point::new(100., 50.),
+                },
+            )
+            .unwrap();
+        assert!(scene.set_style(
+            shape.id,
+            ObjectStyle {
+                width: 4.,
+                line: LineStyle::Dotted,
+                ..Default::default()
+            }
+        ));
+        let raster = render_scene(&scene, None, None, 120, 100, 1., [0, 0, 0, 255]).unwrap();
+        assert!(raster.pixel(20, 50).unwrap().alpha() > 100);
+        assert!(raster.pixel(32, 50).unwrap().alpha() > 100);
+        assert_eq!(
+            raster.pixel(24, 50).unwrap().alpha(),
+            0,
+            "round dot must not become a capsule"
+        );
+        let svg = vector_export::render_svg_elements(&scene, [0, 0, 0, 255]).unwrap();
+        assert!(svg.contains("stroke-dasharray=\"0 12\""));
+        // Rasterize the exported vector too: the zero-length dash must
+        // actually survive an SVG consumer, not just appear in its markup.
+        let svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="120" height="100" viewBox="0 0 120 100">{svg}</svg>"#
+        );
+        let tree = resvg::usvg::Tree::from_str(&svg, &resvg::usvg::Options::default()).unwrap();
+        let mut exported = Pixmap::new(120, 100).unwrap();
+        resvg::render(&tree, Transform::identity(), &mut exported.as_mut());
+        assert!(exported.pixel(20, 50).unwrap().alpha() > 100);
+        assert!(exported.pixel(32, 50).unwrap().alpha() > 100);
+        assert_eq!(exported.pixel(24, 50).unwrap().alpha(), 0);
+    }
+
+    /// Verify the existing raster backend supports zero-length, round-cap
+    /// dashes before changing the shared dotted style.
+    #[test]
+    fn zero_length_round_dash_draws_dots() {
+        let mut pixmap = Pixmap::new(120, 100).unwrap();
+        let mut builder = PathBuilder::new();
+        builder.move_to(20., 50.);
+        builder.line_to(100., 50.);
+        let path = builder.finish().unwrap();
+        let mut paint = Paint::default();
+        paint.set_color_rgba8(0, 0, 0, 255);
+        paint.anti_alias = true;
+        let stroke = Stroke {
+            width: 4.,
+            line_cap: tiny_skia::LineCap::Round,
+            dash: StrokeDash::new(vec![0., 12.], 0.),
+            ..Default::default()
+        };
+        pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+        assert!(pixmap.pixel(20, 50).unwrap().alpha() > 100);
+        assert!(pixmap.pixel(32, 50).unwrap().alpha() > 100);
+        assert_eq!(pixmap.pixel(24, 50).unwrap().alpha(), 0);
+    }
+
     #[test]
     fn styled_shape_fill_and_opacity_render_actual_pixels() {
         let mut scene = Scene::default();

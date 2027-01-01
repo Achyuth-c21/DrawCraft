@@ -110,7 +110,8 @@ fn emit_path(
         let dash = match line {
             LineStyle::Solid => String::new(),
             LineStyle::Dashed => format!(" stroke-dasharray=\"{} {}\"", s.width * 4., s.width * 3.),
-            LineStyle::Dotted => format!(" stroke-dasharray=\"{} {}\"", s.width, s.width * 2.),
+            // Match raster/live round dots instead of exporting rounded capsules.
+            LineStyle::Dotted => format!(" stroke-dasharray=\"0 {}\"", s.width * 3.),
         };
         let _ = write!(
             out,
