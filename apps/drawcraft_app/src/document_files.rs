@@ -14,12 +14,16 @@ pub(super) enum FileAction {
     OpenPath(PathBuf),
     Save,
     SaveAs,
+    // Internal second stage: the native picker has confirmed this destination.
+    SaveTo(PathBuf),
     Close,
 }
 
 /// A worker returns data only after the complete file operation succeeds.
 pub(super) enum FileResult {
     New,
+    // The chooser has accepted a path; only now may the UI commit its live editor.
+    SaveDestination(PathBuf),
     Saved(PathBuf, Scene),
     Opened(PathBuf, Scene),
     Close,
@@ -104,47 +108,37 @@ impl DocumentFiles {
     }
 }
 
-/// Save uses the current file path; Save As always chooses a new name.
-fn choose_save(
-    current: Option<&Path>,
-    scene: &Scene,
-    force_dialog: bool,
-) -> Result<Option<PathBuf>, String> {
-    let path = if let Some(path) = current.filter(|_| !force_dialog) {
-        path.to_owned()
+/// Choose and confirm a native destination without touching the live document.
+/// Cancellation returns no path; the caller has not committed its draft yet.
+fn choose_save_path(current: Option<&Path>) -> Result<Option<PathBuf>, String> {
+    let mut dialog = rfd::FileDialog::new()
+        .set_title("Save DrawCraft drawing")
+        .add_filter("DrawCraft", &["drawcraft"]);
+    if let Some(current) = current {
+        if let Some(parent) = current.parent() {
+            dialog = dialog.set_directory(parent);
+        }
+        dialog = dialog.set_file_name(current.file_name().unwrap_or_default().to_string_lossy());
     } else {
-        let mut dialog = rfd::FileDialog::new()
-            .set_title("Save DrawCraft drawing")
-            .add_filter("DrawCraft", &["drawcraft"]);
-        if let Some(current) = current {
-            if let Some(parent) = current.parent() {
-                dialog = dialog.set_directory(parent);
-            }
-            dialog =
-                dialog.set_file_name(current.file_name().unwrap_or_default().to_string_lossy());
-        } else {
-            dialog = dialog.set_file_name("Untitled.drawcraft");
-        }
-        let Some(chosen) = dialog.save_file() else {
-            return Ok(None);
-        };
-        let normalized = drawcraft_storage::native_path(&chosen);
-        // If the extension was appended, the native dialog may not have confirmed this actual target.
-        if normalized != chosen
-            && normalized.exists()
-            && rfd::MessageDialog::new()
-                .set_title("Replace drawing?")
-                .set_description(format!("Replace {}?", normalized.display()))
-                .set_buttons(rfd::MessageButtons::YesNo)
-                .show()
-                != rfd::MessageDialogResult::Yes
-        {
-            return Ok(None);
-        }
-        normalized
+        dialog = dialog.set_file_name("Untitled.drawcraft");
+    }
+    let Some(chosen) = dialog.save_file() else {
+        return Ok(None);
     };
-    drawcraft_storage::save(&path, scene)?;
-    Ok(Some(path))
+    let normalized = drawcraft_storage::native_path(&chosen);
+    // If the extension was appended, the native dialog may not have confirmed this actual target.
+    if normalized != chosen
+        && normalized.exists()
+        && rfd::MessageDialog::new()
+            .set_title("Replace drawing?")
+            .set_description(format!("Replace {}?", normalized.display()))
+            .set_buttons(rfd::MessageButtons::YesNo)
+            .show()
+            != rfd::MessageDialogResult::Yes
+    {
+        return Ok(None);
+    }
+    Ok(Some(normalized))
 }
 
 /// Dialog cancellation returns no result; errors retain the original drawing.
@@ -153,14 +147,17 @@ fn execute(
     current: Option<PathBuf>,
     scene: Scene,
 ) -> Result<Option<FileResult>, String> {
-    match action {
-        FileAction::Save | FileAction::SaveAs => Ok(choose_save(
-            current.as_deref(),
-            &scene,
-            matches!(action, FileAction::SaveAs),
-        )?
-        .map(|path| FileResult::Saved(path, scene))),
-        FileAction::Open => {
+    match (action, current) {
+        // Named Save and the confirmed second stage share the same write path.
+        (FileAction::Save, Some(path)) | (FileAction::SaveTo(path), _) => {
+            drawcraft_storage::save(&path, &scene)?;
+            Ok(Some(FileResult::Saved(path, scene)))
+        }
+        (FileAction::Save, None) => Ok(choose_save_path(None)?.map(FileResult::SaveDestination)),
+        (FileAction::SaveAs, current) => {
+            Ok(choose_save_path(current.as_deref())?.map(FileResult::SaveDestination))
+        }
+        (FileAction::Open, _) => {
             let Some(path) = rfd::FileDialog::new()
                 .set_title("Open DrawCraft drawing")
                 .add_filter("DrawCraft", &["drawcraft"])
@@ -171,9 +168,9 @@ fn execute(
             open_native(path)
         }
         // A shell open is the same validated operation, minus the selector dialog.
-        FileAction::OpenPath(path) => open_native(path),
-        FileAction::New => Ok(Some(FileResult::New)),
-        FileAction::Close => Ok(Some(FileResult::Close)),
+        (FileAction::OpenPath(path), _) => open_native(path),
+        (FileAction::New, _) => Ok(Some(FileResult::New)),
+        (FileAction::Close, _) => Ok(Some(FileResult::Close)),
     }
 }
 
@@ -220,6 +217,41 @@ mod tests {
             .is_err()
         );
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A confirmed chooser destination writes the actual snapshot through
+    /// the same native storage path as Save, without changing the old file.
+    #[test]
+    fn confirmed_save_destination_writes_exact_snapshot() {
+        let dir =
+            std::env::temp_dir().join(format!("drawcraft-confirmed-save-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+        let old = dir.join("old.drawcraft");
+        let new = dir.join("new.drawcraft");
+        let original = Scene::default();
+        drawcraft_storage::save(&old, &original).unwrap();
+        let mut snapshot = original.clone();
+        snapshot
+            .add_text("Completed draft".into(), Rect::new(1., 1., 120., 30.))
+            .unwrap();
+        let result = execute(
+            FileAction::SaveTo(new.clone()),
+            Some(old.clone()),
+            snapshot.clone(),
+        )
+        .unwrap();
+        assert!(
+            matches!(result,Some(FileResult::Saved(path,scene)) if path==new && scene==snapshot)
+        );
+        assert_eq!(drawcraft_storage::load(&new).unwrap(), snapshot);
+        assert_eq!(drawcraft_storage::load(&old).unwrap(), original);
     }
 
     /// Dirty state follows content rather than selection or history changes.
@@ -277,8 +309,10 @@ mod stability_path_tests {
             loaded
                 .add_shape(ShapeKind::Circle, Rect::new(50., 50., 90., 90.))
                 .unwrap();
-            let result = choose_save(Some(&path), &loaded, false);
-            assert_eq!(result.unwrap(), Some(target.clone()));
+            let result = execute(FileAction::Save, Some(path), loaded.clone()).unwrap();
+            assert!(
+                matches!(result, Some(FileResult::Saved(path, saved)) if path == target && saved == loaded)
+            );
             assert_eq!(drawcraft_storage::load(&target).unwrap(), loaded);
             assert!(
                 std::fs::symlink_metadata(&alias)

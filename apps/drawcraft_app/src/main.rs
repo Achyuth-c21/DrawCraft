@@ -470,6 +470,13 @@ impl eframe::App for DrawCraft {
         // Apply completed file operations before drawing the next frame.
         if let Some(result) = self.files.poll() {
             match result {
+                Ok(Some(FileResult::SaveDestination(path))) => {
+                    // A confirmed chooser result is the first time we commit
+                    // the editor and capture pixels/data for the write worker.
+                    let action = FileAction::SaveTo(path);
+                    let scene = self.file_action_scene(&action);
+                    self.files.start(action, scene, ui.ctx());
+                }
                 Ok(Some(FileResult::Saved(path, scene))) => {
                     self.files.saved(path, scene);
                     if let Some(action) = self.after_save.take() {
@@ -978,15 +985,22 @@ impl DrawCraft {
         {
             self.confirm_file_action = Some(action);
         } else {
-            let scene = if leaving {
-                self.shape_canvas.document_scene().clone()
-            } else {
-                // An explicit save still commits native input before taking the snapshot.
-                self.shape_canvas.document_snapshot()
-            };
+            let scene = self.file_action_scene(&action);
             self.files.start(action, scene, ctx);
         }
         true
+    }
+
+    /// Capture the current document input for the requested file operation.
+    fn file_action_scene(&mut self, action: &FileAction) -> drawcraft_scene::Scene {
+        match action {
+            // Choosing a destination consumes no document snapshot. Previously
+            // opening a canceled Save As committed the text/cell draft anyway.
+            FileAction::SaveAs => drawcraft_scene::Scene::default(),
+            FileAction::Save if !self.files.is_named() => drawcraft_scene::Scene::default(),
+            FileAction::Save | FileAction::SaveTo(_) => self.shape_canvas.document_snapshot(),
+            _ => self.shape_canvas.document_scene().clone(),
+        }
     }
 
     /// Paint the menu and available filename/folder text within the title panel.
@@ -1708,6 +1722,63 @@ mod stability_bottom_gap_tests {
 #[cfg(test)]
 mod stability_ui_consistency_tests {
     use super::*;
+
+    /// The snapshot chosen before the Save As picker must not finish the
+    /// editor. The chooser can be canceled without saving anything.
+    #[test]
+    fn save_as_destination_selection_preserves_live_text() {
+        let ctx = egui::Context::default();
+        let mut app = DrawCraft::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800., 600.));
+        let pos = Pos2::new(100., 100.);
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut frame = |events| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    focused: true,
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    app.shape_canvas.interact_text(ui, screen, &[], true, false);
+                    app.shape_canvas.prepare_text_editor(ui, screen, &[]);
+                    app.shape_canvas
+                        .paint_text_editor(ui, screen, Color32::BLACK);
+                },
+            );
+            out.textures_delta.clear();
+        };
+        frame(vec![egui::Event::PointerMoved(pos), button(true)]);
+        frame(vec![button(false)]);
+        frame(vec![egui::Event::Text("Unsaved draft".into())]);
+        assert!(app.shape_canvas.has_pending_text());
+        let scene = app.file_action_scene(&FileAction::SaveAs);
+        assert!(
+            app.shape_canvas.has_pending_text(),
+            "opening picker must not commit draft"
+        );
+        assert!(app.shape_canvas.document_scene().shapes().is_empty());
+        assert!(scene.shapes().is_empty());
+        // Unnamed Save uses the same chooser. Confirming a destination, not
+        // opening either chooser, creates the real snapshot and one undo step.
+        assert!(app.file_action_scene(&FileAction::Save).shapes().is_empty());
+        assert!(app.shape_canvas.has_pending_text());
+        let confirmed = app.file_action_scene(&FileAction::SaveTo(std::path::PathBuf::from(
+            "unused.drawcraft",
+        )));
+        assert!(!app.shape_canvas.has_pending_text());
+        assert_eq!(confirmed.shapes().len(), 1);
+        assert_eq!(
+            confirmed.text(confirmed.shapes()[0].id),
+            Some("Unsaved draft")
+        );
+    }
 
     #[test]
     fn named_inter_families_retain_glyph_fallbacks() {
