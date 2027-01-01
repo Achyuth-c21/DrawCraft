@@ -387,6 +387,12 @@ impl PropertiesPanel {
                     style.pattern = pattern;
                     if style.fill.is_none() {
                         style.fill = Some([180, 180, 180, 255]);
+                        // The pattern just chose a real fill; the open empty-fill
+                        // white draft no longer describes that target. Dismiss it
+                        // just like a superseding preset, leaving Stroke alone.
+                        if self.picker.as_ref().is_some_and(|p| p.targets(true)) {
+                            self.picker = None;
+                        }
                     }
                 }
                 let inner = r.shrink(8.);
@@ -855,6 +861,78 @@ mod tests {
         assert!(app.confirm_file_action.is_none());
         assert!(!app.files.busy());
         assert!(app.properties.picker_open());
+    }
+
+    /// An explicit pattern selection that creates the first fill must not
+    /// leave the previous unfilled object's white color draft active.
+    #[test]
+    fn fill_pattern_supersedes_open_empty_fill_picker() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1200., 800.));
+        let rect = Rect::from_min_size(Pos2::new(500., 50.), Vec2::new(252., 444.));
+        let mut properties = PropertiesPanel::default();
+        let selected = SelectedProperties {
+            id: 1,
+            kind: ShapeKind::Rectangle,
+            style: ObjectStyle::default(),
+            table: None,
+            anchor: rect,
+        };
+        properties.selected = Some(selected.id);
+        properties.picker = Some(ColorPicker::new(
+            true,
+            Rect::from_min_size(
+                Pos2::new(rect.right() - 42., rect.top() + 91.),
+                Vec2::new(30., 26.),
+            ),
+            [255; 4],
+        ));
+        let frame = |properties: &mut PropertiesPanel, events| {
+            let mut action = None;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    focused: true,
+                    events,
+                    ..Default::default()
+                },
+                |ui| action = properties.paint(ui, rect, Palette::new(false), selected),
+            );
+            out.textures_delta.clear();
+            action
+        };
+        frame(&mut properties, vec![]);
+        assert!(properties.picker_open());
+        // Six prior control rows, then the existing pattern label and first tile.
+        let target = Pos2::new(rect.left() + 49., rect.top() + 49. + 6. * 39. + 20. + 15.);
+        frame(
+            &mut properties,
+            vec![
+                egui::Event::PointerMoved(target),
+                egui::Event::PointerButton {
+                    pos: target,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let action = frame(
+            &mut properties,
+            vec![egui::Event::PointerButton {
+                pos: target,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(
+            matches!(action, Some(PropertyAction::Style(style)) if style.fill == Some([180,180,180,255]))
+        );
+        assert!(
+            !properties.picker_open(),
+            "the prior fill draft is now stale"
+        );
     }
 
     #[test]
