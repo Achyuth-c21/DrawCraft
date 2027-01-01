@@ -368,6 +368,42 @@ pub fn contains_rendered_equations(text: &str, wrap: Option<f64>, format: TextFo
         })
 }
 
+/// The temporary native line-galley resize is suitable for ordinary text,
+/// not equation boxes, RTL runs or non-ASCII graphemes with complex shaping.
+/// Inspect the already-shaped paragraph rather than guessing by language.
+pub fn native_reflow_compatible(text: &str, width: f64, format: TextFormat) -> bool {
+    if text.is_ascii() && !text.contains('$') {
+        return true;
+    }
+    LAYOUT.with(|ctx| {
+        let mut ctx = ctx.borrow_mut();
+        let cached = ctx.reflow_format(text, Some(width), format);
+        if !cached.equations.is_empty() {
+            return false;
+        }
+        if text.is_ascii() {
+            return true;
+        }
+        cached.layout.lines().all(|line| {
+            line.items().all(|item| {
+                let PositionedLayoutItem::GlyphRun(run) = item else {
+                    return false;
+                };
+                !run.run().is_rtl()
+                    && run.run().clusters().all(|cluster| {
+                        let Some(source) = text.get(cluster.text_range()) else {
+                            return false;
+                        };
+                        // Ordinary ASCII ligatures retain the existing fast preview.
+                        // Complex Unicode graphemes need the actual shaped glyphs.
+                        source.is_ascii()
+                            || (source.chars().count() == 1 && cluster.glyphs().count() == 1)
+                    })
+            })
+        })
+    })
+}
+
 /// Select the shared standalone layout policy for both raster and SVG.
 pub(super) fn uses_paragraph_layout(text: &str, wrapped: bool, format: TextFormat) -> bool {
     wrapped || format != TextFormat::default() || contains_rendered_equations(text, None, format)

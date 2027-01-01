@@ -81,6 +81,8 @@ pub(super) struct InteractionOverlay {
     // does not require new pixels, but a smaller display copy can recover.
     image_limit: u32,
     content: Option<LocalContent>,
+    // During one horizontal resize, source text and font family stay constant.
+    native_reflow: Option<(u64, bool)>,
     below: Option<egui::TextureHandle>,
     above: Option<egui::TextureHandle>,
 }
@@ -216,6 +218,36 @@ impl InteractionOverlay {
         let style = self
             .preview_style
             .unwrap_or_else(|| engine.scene().style(shape.id));
+        // Use the fast native line preview only when it can represent the
+        // source glyphs. Check once per resize rather than scanning on every sample.
+        let fast_text_resize = if shape.kind == ShapeKind::Text
+            && engine.is_text_resizing()
+            && engine.scene().text_wraps(shape.id)
+            && style.text == drawcraft_scene::style::TextFormat::default()
+            && let Some(text) = engine.scene().text(shape.id)
+        {
+            if let Some((_, compatible)) = self.native_reflow.filter(|(id, _)| *id == shape.id) {
+                compatible
+            } else {
+                let compatible = drawcraft_render::native_reflow_compatible(
+                    text,
+                    shape.bounds.width(),
+                    style.text,
+                ) && (text.is_ascii()
+                    || ui.fonts_mut(|fonts| {
+                        let font =
+                            egui::FontId::proportional(view.length(drawcraft_render::TEXT_SIZE));
+                        text.chars()
+                            .filter(|c| !c.is_ascii() && !c.is_control() && !c.is_whitespace())
+                            .all(|c| fonts.has_glyph(&font, c))
+                    }));
+                self.native_reflow = Some((shape.id, compatible));
+                compatible
+            }
+        } else {
+            self.native_reflow = None;
+            false
+        };
         // Direct GPU vectors for simple objects and bounded local textures for content.
         if shape.kind.is_segment() {
             self.image = None;
@@ -237,11 +269,7 @@ impl InteractionOverlay {
                     // during an actual resize. Once settled, use Parley's shared
                     // glyph raster so selection/movement cannot change fallback
                     // fonts, measured advances, or the visible text layout.
-                    if engine.is_text_resizing()
-                        && engine.scene().text_wraps(shape.id)
-                        && style.text == drawcraft_scene::style::TextFormat::default()
-                        // Math placeholders cannot use source-string glyph ranges. The existing content renderer paints their actual equations.
-                        && engine.scene().text(shape.id).is_some_and(|text| !text.contains('$')) =>
+                    if fast_text_resize =>
                 {
                     // Reflowed text uses the native GPU font atlas instead of creating a bitmap per width.
                     self.image = None;
@@ -1476,6 +1504,71 @@ mod tests {
         );
     }
 
+    /// Active resize of a complex-script paragraph must keep the shared
+    /// shaped glyphs rather than switch to incompatible native line galleys.
+    #[test]
+    fn complex_text_resize_preserves_shared_glyph_raster() {
+        let ctx = egui::Context::default();
+        crate::configure_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(800., 600.));
+        let mut engine = Engine::default();
+        let text = "Telugu తెలుగు పదాలు".repeat(4);
+        let (w, h) = drawcraft_render::text_size(&text);
+        let original = engine
+            .add_text(
+                text,
+                CanvasRect::from_origin_size(Point::new(100., 100.), (w, h)),
+            )
+            .unwrap();
+        let outline = transform::selection_bounds(original.bounds);
+        let anchor = Point::new(outline.x1, outline.center().y);
+        engine.begin_selection(anchor);
+        let mut overlay = InteractionOverlay::default();
+        let mut prior = None;
+        for width in [120., 170.] {
+            engine.update_selection_with_table(
+                Point::new(anchor.x + width - w, anchor.y),
+                drawcraft_render::measure_reflow_text,
+            );
+            assert!(engine.is_text_resizing());
+            let shape = engine.scene().shapes()[0];
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| overlay.paint(ui, screen, Color32::BLACK, &engine, shape),
+            );
+            let texture = overlay.content.as_ref().map(|content| content.texture.id());
+            let uploaded = texture
+                .and_then(|id| out.textures_delta.set.get(&id))
+                .and_then(|d| d.last())
+                .map(|d| d.image.clone());
+            out.textures_delta.clear();
+            let texture = texture.expect("complex text requires shared local raster during resize");
+            let egui::ImageData::Color(actual) = uploaded.unwrap();
+            let (expected, _) = drawcraft_render::render_local_content(
+                engine.scene(),
+                shape,
+                1.,
+                Color32::BLACK.to_array(),
+                2048,
+            )
+            .unwrap();
+            assert_eq!(
+                *actual,
+                egui::ColorImage::from_rgba_premultiplied(
+                    [expected.width() as usize, expected.height() as usize],
+                    expected.data()
+                )
+            );
+            if let Some(old) = prior {
+                assert_eq!(texture, old);
+            }
+            prior = Some(texture);
+        }
+    }
+
     /// Long wrapped paragraphs reflow through GPU font galleys, without any paragraph raster.
     #[test]
     fn text_resize_uses_cached_layers_and_no_paragraph_texture() {
@@ -1485,7 +1578,7 @@ mod tests {
         engine.begin_shape(ShapeKind::Rectangle, Point::new(15., 15.));
         engine.update_shape(Point::new(70., 70.));
         engine.finish_shape().unwrap();
-        let text = "A long test paragraph with words and Unicode αβ. ".repeat(45);
+        let text = "A long test paragraph with words and Unicode αβ. ".repeat(45) + "Price $5";
         let (w, h) = drawcraft_render::text_size(&text);
         let original = engine
             .add_text(
