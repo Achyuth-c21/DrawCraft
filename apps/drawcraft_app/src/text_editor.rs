@@ -137,7 +137,13 @@ impl TextEditor {
     /// Present the editor at the canvas origin, not as a separate floating toolbar or dialog.
     pub(super) fn paint(&mut self, ui: &mut egui::Ui, view: impl Into<View>, color: Color32) {
         let view = view.into();
-        let origin = view.project(self.origin);
+        // Keep the native source editor upright, but start it where the saved
+        // rotated text actually begins. The unrotated origin remains the
+        // document measurement anchor used by commit and the engine reflow.
+        let display_origin = self.original.map_or(self.origin, |shape| {
+            transform::rotate_point(self.origin, shape.bounds.center(), shape.angle)
+        });
+        let origin = view.project(display_origin);
         // Source editing uses the same primary face as saved text; retain
         // ordinary egui defaults in isolated contexts without configured fonts.
         let (family, fallback) = match self.format.text.family {
@@ -247,7 +253,7 @@ impl TextEditor {
             let (_, line_height) =
                 drawcraft_render::measure_styled_text(" ", self.fixed_width, self.format.text);
             Rect::from_origin_size(
-                self.origin,
+                display_origin,
                 (
                     view.unproject(response.rect.max).x - view.unproject(response.rect.min).x,
                     line_height,
@@ -259,7 +265,7 @@ impl TextEditor {
                 view.unproject(response.rect.max),
             )
         } else {
-            self.measured_bounds()
+            self.measured_bounds() + (display_origin - self.origin)
         };
         // Keep the editor outline and handles screen-sized, matching committed text boxes.
         let metrics = view.selection_metrics();
@@ -336,6 +342,55 @@ pub(super) enum EditAction {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Keep upright source editing anchored to the saved text's visible
+    /// rotated origin; the committed text retains its original orientation.
+    #[test]
+    fn rotated_editor_starts_at_visible_origin_and_commits_in_place() {
+        let ctx = egui::Context::default();
+        let screen = UiRect::from_min_size(Pos2::ZERO, Vec2::new(800., 600.));
+        let mut scene = drawcraft_scene::Scene::default();
+        let content = "Editable text";
+        let format = drawcraft_scene::ObjectStyle::default();
+        let (w, h) = drawcraft_render::measure_styled_text(content, None, format.text);
+        let shape = scene
+            .add_text(
+                content.into(),
+                Rect::from_origin_size(Point::new(200., 200.), (w, h)),
+            )
+            .unwrap();
+        scene.set_shape_angle(shape.id, std::f64::consts::FRAC_PI_2);
+        let original = scene.shapes()[0];
+        let anchor = transform::rotate_point(
+            original.bounds.origin(),
+            original.bounds.center(),
+            original.angle,
+        );
+        let mut engine = Engine::default();
+        engine.open_scene(scene).unwrap();
+        let mut editor = TextEditor::existing(original, content, false).with_format(format);
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| editor.paint(ui, screen, Color32::BLACK),
+        );
+        output.textures_delta.clear();
+        assert!(
+            editor.selection_bounds.unwrap().origin().distance(anchor) < 1e-6,
+            "editor should start at actual ink origin"
+        );
+        editor.content.push_str(" edited with a longer sentence");
+        editor.commit(&mut engine);
+        let edited = engine.scene().shapes()[0];
+        assert_eq!(edited.angle, original.angle);
+        let edited_anchor =
+            transform::rotate_point(edited.bounds.origin(), edited.bounds.center(), edited.angle);
+        assert!(edited_anchor.distance(anchor) < 1e-6);
+        assert!(engine.undo());
+        assert_eq!(engine.scene().shapes()[0], original);
+    }
 
     /// A Serif edit must not silently use the proportional Inter family.
     #[test]
