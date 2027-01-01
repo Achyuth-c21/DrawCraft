@@ -203,7 +203,12 @@ impl InteractionOverlay {
                     }
                 }
                 ShapeKind::Text
-                    if engine.scene().text_wraps(shape.id)
+                    // The temporary galley avoids per-width rasterization only
+                    // during an actual resize. Once settled, use Parley's shared
+                    // glyph raster so selection/movement cannot change fallback
+                    // fonts, measured advances, or the visible text layout.
+                    if engine.is_text_resizing()
+                        && engine.scene().text_wraps(shape.id)
                         && style.text == drawcraft_scene::style::TextFormat::default()
                         // Math placeholders cannot use source-string glyph ranges. The existing content renderer paints their actual equations.
                         && engine.scene().text(shape.id).is_some_and(|text| !text.contains('$')) =>
@@ -1215,6 +1220,63 @@ mod tests {
         let freed = out.textures_delta.free.clone();
         out.textures_delta.clear();
         assert!(freed.contains(&below) && freed.contains(&above));
+    }
+
+    /// After release, selected wrapped text must use the same shaped raster as
+    /// saved content instead of laying Parley line ranges out with a second font.
+    #[test]
+    fn settled_wrapped_text_uses_shared_renderer() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(800., 600.));
+        let mut scene = drawcraft_scene::Scene::default();
+        let text = "Hello తెలుగు wide Unicode text";
+        let width = 75.;
+        let (_, height) = drawcraft_render::measure_reflow_text(text, Some(width));
+        let shape = scene
+            .add_text(
+                text.into(),
+                CanvasRect::from_origin_size(Point::new(100., 100.), (width, height)),
+            )
+            .unwrap();
+        assert!(scene.set_text_wrap(shape.id, true));
+        let mut engine = Engine::default();
+        engine.open_scene(scene).unwrap();
+        engine.begin_selection(shape.bounds.center());
+        engine.finish_selection_drag();
+        assert_eq!(engine.selected(), Some(shape.id));
+        let mut overlay = InteractionOverlay::default();
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                overlay.paint(ui, screen, Color32::BLACK, &engine, shape);
+            },
+        );
+        let texture = overlay.content.as_ref().map(|c| c.texture.id());
+        let uploaded = texture
+            .and_then(|tex| out.textures_delta.set.get(&tex))
+            .and_then(|updates| updates.last())
+            .map(|d| d.image.clone());
+        out.textures_delta.clear();
+        let actual = uploaded.expect("settled wrapped text needs the shared raster");
+        let (expected, _) = drawcraft_render::render_local_content(
+            engine.scene(),
+            shape,
+            1.,
+            Color32::BLACK.to_array(),
+            2048,
+        )
+        .unwrap();
+        let egui::ImageData::Color(actual) = actual;
+        assert_eq!(
+            *actual,
+            egui::ColorImage::from_rgba_premultiplied(
+                [expected.width() as usize, expected.height() as usize],
+                expected.data()
+            )
+        );
     }
 
     /// Long wrapped paragraphs reflow through GPU font galleys, without any paragraph raster.
