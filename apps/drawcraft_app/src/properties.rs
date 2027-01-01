@@ -678,6 +678,17 @@ fn swatches(
         colors.text.to_srgba_unmultiplied()
     });
     // Use a matching custom swatch rather than egui's default native color editor.
+    // Do not retain a screen-space anchor from the frame the swatch opened.
+    // Scroll and contextual movement can move or hide the swatch.
+    if picker.as_ref().is_some_and(|p| p.targets(fill)) {
+        if ui.clip_rect().intersects(r) {
+            if let Some(open) = picker.as_mut() {
+                open.set_anchor(r);
+            }
+        } else {
+            *picker = None;
+        }
+    }
     let active = picker.as_ref().is_some_and(|p| p.targets(fill));
     if custom_color_button(ui, r, colors, c, active, id).clicked() {
         *picker = if active {

@@ -35,6 +35,11 @@ impl ColorPicker {
         self.fill == fill
     }
 
+    /// Follow the actual swatch during property panel scrolling or repositioning.
+    pub(super) fn set_anchor(&mut self, anchor: Rect) {
+        self.anchor = anchor;
+    }
+
     /// Paint the approved compact panel and commit only completed input gestures.
     /// Return false when the close button, Escape or an outside click dismisses it.
     pub(super) fn paint(
@@ -45,6 +50,11 @@ impl ColorPicker {
         style: &mut ObjectStyle,
     ) -> bool {
         let bounds = picker_bounds(properties, self.anchor, ui.ctx().content_rect());
+        // At normal native minimum height the fixed design fits. If a
+        // compositor forces less space, do not expose clipped controls.
+        if !bounds.is_positive() {
+            return false;
+        }
         let mut keep = true;
         let mut commit = false;
         // Read completion/cancel before the native text widget can consume the keys.
@@ -262,20 +272,32 @@ impl ColorPicker {
 /// Prefer the reference's 16-point gap and align to the active swatch, then flip/clamp.
 fn picker_bounds(properties: Rect, anchor: Rect, screen: Rect) -> Rect {
     let safe = screen.shrink(8.);
-    let width = 262_f32.min(safe.width().max(1.));
+    let width = 262.;
     let height = 341.;
+    // The fixed HEX/gradient/opacity rows require their actual panel extent.
+    // Do not manufacture a tiny or offscreen rectangle for these controls.
+    if safe.width() < width || safe.height() < height {
+        return Rect::NOTHING;
+    }
     let right = properties.right() + 16.;
     let left = properties.left() - 16. - width;
-    let x = if right + width <= safe.right() {
-        right
+    let y = anchor.top().clamp(safe.top(), safe.bottom() - height);
+    let (x, y) = if right + width <= safe.right() {
+        (right, y)
     } else if left >= safe.left() {
-        left
+        (left, y)
     } else {
-        safe.right() - width
+        // Try a nonoverlapping vertical placement before the existing
+        // foreground overlap fallback on an unusually narrow screen.
+        let x = (anchor.center().x - width / 2.).clamp(safe.left(), safe.right() - width);
+        if properties.bottom() + 16. + height <= safe.bottom() {
+            (x, properties.bottom() + 16.)
+        } else if properties.top() - 16. - height >= safe.top() {
+            (x, properties.top() - 16. - height)
+        } else {
+            (safe.right() - width, y)
+        }
     };
-    let y = anchor
-        .top()
-        .clamp(safe.top(), (safe.bottom() - height).max(safe.top()));
     Rect::from_min_size(Pos2::new(x, y), Vec2::new(width, height))
 }
 
@@ -643,6 +665,22 @@ mod tests {
     }
 
     /// The reference spacing is retained when the panel fits and flips at a right edge.
+    /// If the compositor forces an impossible surface, the fixed picker must
+    /// not lay out negative controls or permanently clip the opacity row.
+    #[test]
+    fn picker_never_exceeds_forced_tiny_viewport() {
+        for (width, height) in [(800., 320.), (16., 16.), (480., 500.)] {
+            let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(width, height));
+            let panel = Rect::from_min_size(Pos2::new(12., 96.), Vec2::new(252., 250.));
+            let anchor = Rect::from_min_size(panel.min + Vec2::new(210., 52.), Vec2::new(30., 26.));
+            let r = picker_bounds(panel, anchor, screen);
+            assert!(
+                r == Rect::NOTHING || (r.is_positive() && screen.contains_rect(r)),
+                "{width}×{height}: {r:?}"
+            );
+        }
+    }
+
     #[test]
     fn popup_stays_in_view() {
         let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1100., 600.));
