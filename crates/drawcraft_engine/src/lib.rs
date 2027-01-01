@@ -504,12 +504,8 @@ impl Engine {
         }
         self.cancel_selection_drag();
         self.begin_selection_gesture(point);
-        // Selection, body movement, rotation and ordinary resizing change
-        // interaction state on press, not the document. Snapshot before their
-        // first mutation; table gestures still retain press-time history.
-        if self.table_drag.is_some() {
-            self.history.selection_start = Some(self.scene.clone());
-        }
+        // Press identifies the gesture, not a document mutation. Each active
+        // transform captures its undo snapshot only before real movement.
     }
 
     /// Resolve the press without changing document geometry or history.
@@ -546,7 +542,6 @@ impl Engine {
             {
                 self.table_drag = Some(TableDrag::new(
                     original,
-                    table.clone(),
                     point,
                     TableDragKind::Divider(divider),
                 ));
@@ -583,12 +578,9 @@ impl Engine {
                     original_text_wrap: (original.kind == ShapeKind::Text)
                         .then(|| self.scene.text_wraps(original.id)),
                 };
-                if original.kind == ShapeKind::Table
-                    && let Some(table) = self.scene.table(original.id)
-                {
+                if original.kind == ShapeKind::Table && self.scene.table(original.id).is_some() {
                     self.table_drag = Some(TableDrag::new(
                         original,
-                        table.clone(),
                         point,
                         TableDragKind::Outer(resize),
                     ));
@@ -626,13 +618,12 @@ impl Engine {
         }
         // A border just outside an unselected table can be grabbed directly as well.
         if let Some((original, divider)) = self.table_divider_hit(point)
-            && let Some(table) = self.scene.table(original.id)
+            && self.scene.table(original.id).is_some()
         {
             // The interaction-layer key already identifies the selected object.
             self.selected = Some(original.id);
             self.table_drag = Some(TableDrag::new(
                 original,
-                table.clone(),
                 point,
                 TableDragKind::Divider(divider),
             ));
@@ -998,7 +989,18 @@ impl Engine {
     /// Route content-driven table and standalone text resizing through the shared text measurement.
     pub fn update_selection_with_table(&mut self, point: Point, measure: MeasureText) {
         if let Some(drag) = &mut self.table_drag {
-            if drag.update(&mut self.scene, point, measure) {
+            if !drag.needs_update(point) {
+                return;
+            }
+            // Capture the document once on motion and borrow its original
+            // table tracks for every update, avoiding a duplicate table clone.
+            let before = self
+                .history
+                .selection_start
+                .get_or_insert_with(|| self.scene.clone());
+            if let Some(snapshot) = before.table(drag.original.id)
+                && drag.update(&mut self.scene, snapshot, point, measure)
+            {
                 // Only the selected table texture needs to change as tracks reflow.
                 self.transform_changed();
             }
@@ -1059,7 +1061,7 @@ impl Engine {
             // path and bindings, even when it was a valid frozen short segment.
             // A midpoint that has started inserting retains its existing behavior.
             if point == drag.anchor && matches!(drag.target, PathHandle::Vertex(_)) {
-                self.restore_vertex_snapshot();
+                self.restore_transform_snapshot();
                 return;
             }
             // The midpoint may return no path until the pointer has actually moved.
@@ -1148,9 +1150,9 @@ impl Engine {
         self.rotating = None;
     }
 
-    /// Restore a vertex edit without reconstructing the saved path or its bindings.
-    /// Local path-only changes keep stationary textures; connected edits invalidate them.
-    fn restore_vertex_snapshot(&mut self) {
+    /// Restore an exact saved vertex/table edit without reconstructing payloads.
+    /// Local-only changes keep stationary textures; connected edits invalidate them.
+    fn restore_transform_snapshot(&mut self) {
         if let Some(before) = self.history.selection_start.take()
             && self.scene != before
         {
@@ -1166,9 +1168,9 @@ impl Engine {
 
     /// Restore the original bounds if the resize is canceled, just as with movement.
     pub fn cancel_selection_drag(&mut self) {
-        if self.vertex.take().is_some() {
+        if self.vertex.take().is_some() || self.table_drag.take().is_some() {
             // No-motion clicks have no snapshot, so cancellation cannot mutate the scene.
-            self.restore_vertex_snapshot();
+            self.restore_transform_snapshot();
             return;
         }
         // An endpoint may now reference a different object, or a target transform may have
@@ -1192,11 +1194,6 @@ impl Engine {
             return;
         }
         self.cancel_move();
-        if let Some(drag) = self.table_drag.take()
-            && self.scene.restore_table(drag.original, drag.snapshot)
-        {
-            self.revision = self.revision.wrapping_add(1);
-        }
         // Escape or lost focus restores the original angle as well as canceling geometry edits.
         if let Some(drag) = self.rotating.take()
             && self
@@ -1478,6 +1475,46 @@ mod tests {
         assert!(engine.scene().shapes().is_empty());
         assert!(engine.redo());
         assert_eq!(engine.scene(), &before);
+    }
+
+    /// A table handle click needs neither a table copy nor a whole scene snapshot.
+    #[test]
+    fn table_snapshot_waits_for_pointer_motion() {
+        let mut engine = Engine::default();
+        let shape = engine
+            .add_table(3, 3, Rect::new(100., 100., 340., 205.))
+            .unwrap();
+        let point = Point::new(180., 150.);
+        let before = engine.scene().clone();
+        let revision = engine.revision();
+        let measure = |text: &str, _: Option<f64>| (text.len() as f64 * 10., 20.);
+        engine.begin_selection(point);
+        assert!(engine.table_drag.is_some());
+        assert!(
+            engine.history.selection_start.is_none(),
+            "press copied scene"
+        );
+        engine.update_selection_with_table(point, measure);
+        assert!(engine.history.selection_start.is_none());
+        engine.cancel_selection_drag();
+        assert_eq!(engine.scene(), &before);
+        assert_eq!(engine.revision(), revision);
+        engine.begin_selection(point);
+        engine.update_selection_with_table(Point::new(210., 150.), measure);
+        assert!(engine.history.selection_start.is_some());
+        assert_ne!(engine.scene(), &before);
+        engine.cancel_selection_drag();
+        assert_eq!(engine.scene(), &before);
+        engine.begin_selection(point);
+        engine.update_selection_with_table(Point::new(210., 150.), measure);
+        engine.finish_selection_drag();
+        let after = engine.scene().clone();
+        assert_ne!(after, before);
+        assert_eq!(engine.selected(), Some(shape.id));
+        assert!(engine.undo());
+        assert_eq!(engine.scene(), &before);
+        assert!(engine.redo());
+        assert_eq!(engine.scene(), &after);
     }
 
     /// Escape restores a resized rectangle and cancels an unfinished rotation.

@@ -18,31 +18,36 @@ pub(super) enum TableDragKind {
 #[derive(Debug)]
 pub(super) struct TableDrag {
     pub(super) original: Shape,
-    pub(super) snapshot: Table,
     pub(super) kind: TableDragKind,
     anchor: Point,
     last: Point,
 }
 
 impl TableDrag {
-    pub(super) fn new(
-        original: Shape,
-        snapshot: Table,
-        anchor: Point,
-        kind: TableDragKind,
-    ) -> Self {
+    pub(super) fn new(original: Shape, anchor: Point, kind: TableDragKind) -> Self {
         Self {
             original,
-            snapshot,
             kind,
             anchor,
             last: anchor,
         }
     }
 
-    /// Convert pointer motion to the original local axes; the table's changing center never accumulates drift.
-    pub(super) fn update(&mut self, scene: &mut Scene, point: Point, measure: MeasureText) -> bool {
-        if !point.is_finite() || point == self.last {
+    /// A stationary or invalid sample needs no document snapshot or table work.
+    pub(super) fn needs_update(&self, point: Point) -> bool {
+        point.is_finite() && point != self.last
+    }
+
+    /// Convert pointer motion to the original local axes; borrow the original
+    /// tracks from undo history instead of keeping a second table copy.
+    pub(super) fn update(
+        &mut self,
+        scene: &mut Scene,
+        snapshot: &Table,
+        point: Point,
+        measure: MeasureText,
+    ) -> bool {
+        if !self.needs_update(point) {
             return false;
         }
         self.last = point;
@@ -53,7 +58,7 @@ impl TableDrag {
                 let local = transform::rotate_point(point, center, -original.angle);
                 let anchor = transform::rotate_point(self.anchor, center, -original.angle);
                 let delta = local - anchor;
-                let size = self.snapshot.divider_size(divider);
+                let size = snapshot.divider_size(divider);
                 let changed = scene.update_table(original.id, |table| match divider {
                     Divider::Column(col) => table.resize_column(col, size + delta.x, measure),
                     Divider::Row(row) => table.resize_row(row, size + delta.y),
@@ -87,7 +92,7 @@ impl TableDrag {
             TableDragKind::Outer(resize) => {
                 let desired = resize.bounds(point);
                 let changed = scene.update_table(original.id, |table| {
-                    table.fit_extent(&self.snapshot, desired.width(), desired.height(), measure);
+                    table.fit_extent(snapshot, desired.width(), desired.height(), measure);
                     true
                 });
                 if !changed {
@@ -173,15 +178,12 @@ mod stability_outer_resize_tests {
                 anchor,
                 original_text_wrap: None,
             };
-            let mut drag = TableDrag::new(
-                original,
-                scene.table(shape.id).unwrap().clone(),
-                anchor,
-                TableDragKind::Outer(resize),
-            );
+            let snapshot = scene.table(shape.id).unwrap().clone();
+            let mut drag = TableDrag::new(original, anchor, TableDragKind::Outer(resize));
             let measure = |text: &str, _: Option<f64>| (text.len() as f64 * 10., 20.);
             assert!(drag.update(
                 &mut scene,
+                &snapshot,
                 world(Point::new(local.x0 - 12., local.y1 + 15.)),
                 measure
             ));
