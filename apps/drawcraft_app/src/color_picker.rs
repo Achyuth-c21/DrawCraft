@@ -486,6 +486,9 @@ fn checkerboard(ui: &egui::Ui, r: Rect, colors: Palette) {
     ui.painter().rect_filled(r, 0., colors.panel);
     let nx = (r.width() / 8.).ceil() as usize;
     let ny = (r.height() / 8.).ceil() as usize;
+    // The squares share one color and texture: batch their exact clipped
+    // rectangles instead of submitting a separate paint shape per tile.
+    let mut mesh = egui::Mesh::default();
     for y in 0..ny {
         for x in 0..nx {
             if (x + y).is_multiple_of(2) {
@@ -493,11 +496,11 @@ fn checkerboard(ui: &egui::Ui, r: Rect, colors: Palette) {
                     r.min + Vec2::new(x as f32 * 8., y as f32 * 8.),
                     Vec2::splat(8.),
                 );
-                ui.painter()
-                    .rect_filled(tile.intersect(r), 0., colors.border);
+                mesh.add_colored_rect(tile.intersect(r), colors.border);
             }
         }
     }
+    ui.painter().add(egui::Shape::mesh(mesh));
 }
 
 /// A white outline makes the selected position visible even on a dark gradient.
@@ -695,6 +698,47 @@ mod tests {
         assert_eq!(
             corner.color.r(),
             (expected_inset / rect.width() * 255.).round() as u8
+        );
+    }
+
+    /// A clipped checkerboard retains the exact theme colors and tile extents.
+    #[test]
+    fn checkerboard_batches_square_tiles() {
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_size(Pos2::new(20., 20.), Vec2::new(234., 16.));
+        let colors = Palette::new(false);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            checkerboard(ui, rect, colors)
+        });
+        // This headless test inspects geometry, not the font texture upload.
+        out.textures_delta.clear();
+        let mut rectangles = 0;
+        let mut meshes = 0;
+        for shape in &out.shapes {
+            match &shape.shape {
+                egui::Shape::Rect(r) if r.fill == colors.border && rect.contains_rect(r.rect) => {
+                    rectangles += 1
+                }
+                egui::Shape::Mesh(mesh)
+                    if mesh.vertices.iter().any(|v| v.color == colors.border) =>
+                {
+                    meshes += 1;
+                    assert_eq!(mesh.vertices.len(), 120);
+                    assert_eq!(mesh.indices.len(), 180);
+                    assert!(
+                        mesh.vertices
+                            .iter()
+                            .all(|v| rect.contains(v.pos) && v.color == colors.border)
+                    );
+                    assert!(mesh.vertices.iter().any(|v| v.pos.x == rect.right()));
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(
+            (rectangles, meshes),
+            (0, 1),
+            "checkerboard emitted {rectangles} individual tiles and {meshes} meshes"
         );
     }
 
