@@ -324,21 +324,21 @@ impl OutlinePen for GlyphPen<'_> {
     }
 }
 
-/// Select the shared standalone layout policy for both raster and SVG.
-pub(super) fn uses_paragraph_layout(text: &str, wrapped: bool, format: TextFormat) -> bool {
-    if wrapped || format != TextFormat::default() {
-        return true;
-    }
-    // A literal currency/escaped/unmatched dollar is not a parsed equation.
-    // Reuse the existing paragraph cache to detect real formulas so old
-    // unwrapped fitted text keeps its original geometry in both renderers.
+/// Detect actual parsed equations, not currency, escaped or unmatched dollars.
+/// Reuse the shaped paragraph cache with the caller's wrap and formatting policy.
+pub fn contains_rendered_equations(text: &str, wrap: Option<f64>, format: TextFormat) -> bool {
     text.contains('$')
         && LAYOUT.with(|ctx| {
             !ctx.borrow_mut()
-                .reflow_format(text, None, format)
+                .reflow_format(text, wrap, format)
                 .equations
                 .is_empty()
         })
+}
+
+/// Select the shared standalone layout policy for both raster and SVG.
+pub(super) fn uses_paragraph_layout(text: &str, wrapped: bool, format: TextFormat) -> bool {
+    wrapped || format != TextFormat::default() || contains_rendered_equations(text, None, format)
 }
 
 /// Render a standalone text box. Constrained boxes reflow at their fixed width without glyph scaling.

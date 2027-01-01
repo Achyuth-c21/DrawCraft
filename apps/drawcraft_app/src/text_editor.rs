@@ -114,8 +114,11 @@ impl TextEditor {
                     // Raw LaTeX editing and rendered math have different extents. Commit first;
                     // the preview's handle position is not a valid handle on the rendered object.
                     // Existing rotated text likewise commits before exposing its rotated handles.
-                    return if self.content.contains('$')
-                        || self.original.is_some_and(|shape| shape.angle != 0.)
+                    return if drawcraft_render::contains_rendered_equations(
+                        &self.content,
+                        self.fixed_width,
+                        self.format.text,
+                    ) || self.original.is_some_and(|shape| shape.angle != 0.)
                     {
                         EditAction::Commit
                     } else {
@@ -170,7 +173,11 @@ impl TextEditor {
         let ink = Color32::from_rgba_unmultiplied(ink[0], ink[1], ink[2], ink[3]);
         // Auto text has unconstrained horizontal input; manually resized boxes wrap at their width.
         // Editing uses literal source so cursor and selection offsets are never replaced by math boxes.
-        let measure = if self.content.contains('$') {
+        let measure = if drawcraft_render::contains_rendered_equations(
+            &self.content,
+            self.fixed_width,
+            self.format.text,
+        ) {
             drawcraft_render::measure_source_text
         } else {
             drawcraft_render::measure_styled_text
@@ -259,7 +266,11 @@ impl TextEditor {
                     line_height,
                 ),
             )
-        } else if self.content.contains('$') {
+        } else if drawcraft_render::contains_rendered_equations(
+            &self.content,
+            self.fixed_width,
+            self.format.text,
+        ) {
             Rect::from_points(
                 view.unproject(response.rect.min),
                 view.unproject(response.rect.max),
@@ -390,6 +401,28 @@ mod tests {
         assert!(edited_anchor.distance(anchor) < 1e-6);
         assert!(engine.undo());
         assert_eq!(engine.scene().shapes()[0], original);
+    }
+
+    /// Literal dollars are ordinary editable text, not a rendered equation
+    /// whose source and committed bounds differ.
+    #[test]
+    fn literal_dollar_editor_uses_plain_text_bounds() {
+        let ctx = egui::Context::default();
+        let screen = UiRect::from_min_size(Pos2::ZERO, Vec2::new(800., 600.));
+        for text in ["Price $5", r"Escaped \$x\$", "$unmatched"] {
+            let mut editor = TextEditor::new(Point::new(100., 100.));
+            editor.content = text.into();
+            let expected = editor.measured_bounds();
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| editor.paint(ui, screen, Color32::BLACK),
+            );
+            out.textures_delta.clear();
+            assert_eq!(editor.selection_bounds, Some(expected), "{text:?}");
+        }
     }
 
     /// A Serif edit must not silently use the proportional Inter family.
