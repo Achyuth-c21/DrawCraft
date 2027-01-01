@@ -115,3 +115,11 @@ Do not equate these CPU times to displayed FPS. Pending: visual acceptance of ex
 - [ ] **Avoid overlapping click-to-insert placements.** The user observed that clicking a resistor in the Library, then clicking a different item, inserts both at the same canvas position. Choose a nearby unoccupied placement for each successive click insertion so the new item does not cover the preceding one. Preserve existing items, selection, and undo behavior.
 
 User requested logging only; implementation and verification are pending.
+
+## Freeform vector paths — CLI drawing feedback (2027-01-01)
+
+- [ ] **Support editable closed, fillable Bézier/freeform paths.** The desktop and CLI currently provide basic rectangle, triangle and ellipse primitives plus open line/arrow and freehand strokes. They do not expose a general closed curved path with independently editable control points and a solid/patterned interior fill. During an AI-agent illustration test, this made natural silhouettes and curved features (such as a walking cat's body, ears, limbs and facial contours) require many overlapping primitives or pen strokes rather than a small number of coherent editable vector shapes.
+  - Desired behavior: represent a custom path with line and Bézier segments, a closed/open state, stroke and fill; allow the CLI to create/edit these paths directly using coordinates/control points. Keep closed curves editable in the desktop and consistent with selection, movement, resizing, rotation, grouping, undo/redo, CBOR save/open, and PNG/SVG export.
+  - Define the exact path syntax, curve types, control-point UI and compatibility strategy before implementing. Reuse shared engine/scene/render logic and validate malformed or degenerate paths. Do not rasterize artwork or add dependencies merely to work around missing native path support.
+
+The user requested documentation only. Defer design, implementation and validation to a later development stage; no changes to the 1.0.0 feature scope.
