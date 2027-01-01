@@ -4,8 +4,8 @@ arch: ${NFPM_ARCH}
 platform: linux
 version: ${VERSION}
 version_schema: semver
-# Package revision 3 includes corrected persistent-group selection outlines.
-release: 3
+# Package revision 4 includes the large-group marquee performance fix.
+release: 4
 section: graphics
 priority: optional
 maintainer: Achyuth-c21 <219724949+Achyuth-c21@users.noreply.github.com>

@@ -25,4 +25,17 @@ package manager, verify the icon in Files, double-click a native drawing with th
 app closed and again while another unsaved drawing is open. Uninstallation should
 remove the OS registration but never user drawings or the Library.
 
-The workflow builds Linux development artifacts only. Nothing publishes a release.
+The workflow builds and verifies native Linux x86-64 and ARM64 RPM, DEB and
+tar.gz artifacts on master. It does not publish a release automatically.
+
+## Distribution roadmap
+
+The FigCraft and GridCraft Linux release assets provide the reference matrix:
+x86-64/ARM64 AppImage (and zsync), DEB, RPM, Flatpak, Arch pkg.tar.zst, and
+tar.gz; RISC-V 64-bit DEB/RPM/tar.gz. DrawCraft currently verifies native
+DEB/RPM/tar.gz for x86-64 and ARM64 through CI. AppImage, Flatpak, Arch
+packaging and RISC-V cross-build/runtime testing still need their own
+verified builders; signed/OCI artifacts require separate signing and registry
+setup. Do not advertise these formats or architectures until the artifacts
+are built and tested. Windows/macOS and FreeBSD are outside the current
+Linux-only release scope.

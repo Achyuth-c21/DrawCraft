@@ -3,34 +3,47 @@ name: Linux package verification
 on:
   workflow_dispatch:
   push:
-    branches: [feat/25-cross-platform-packaging]
+    branches: [master, feat/25-cross-platform-packaging]
     paths: ['packaging/**', 'assets/logo/**', 'apps/**', 'crates/**', 'Cargo.*', '.github/workflows/desktop-packaging.yml']
 permissions:
   contents: read
 jobs:
   linux:
-    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86_64
+            nfpm_sha256: 494554fc9105c0bcea5c5e8e6cb9b4ac155ff5b22f27501c9e9e8d8803ca1c15
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+            nfpm_sha256: c8fbda66464c76d0dff238ac6edbca5d818c14b333a10611f7dd9a492b7cefde
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
       - name: Native build prerequisites on hosted runner
+        env:
+          NFPM_ARCH: ${{ matrix.arch }}
+          NFPM_SHA256: ${{ matrix.nfpm_sha256 }}
         run: |
           sudo apt-get update
           sudo apt-get install -y binutils desktop-file-utils shared-mime-info pkg-config libwayland-dev libxkbcommon-dev libfontconfig1-dev libdbus-1-dev libx11-dev
           rustup update stable
           # Verify the pinned nFPM release before running it in this build job.
           mkdir -p "$RUNNER_TEMP/nfpm"
-          curl -fLsS https://github.com/goreleaser/nfpm/releases/download/v2.49.2/nfpm_2.49.2_Linux_x86_64.tar.gz -o "$RUNNER_TEMP/nfpm.tar.gz"
-          echo "494554fc9105c0bcea5c5e8e6cb9b4ac155ff5b22f27501c9e9e8d8803ca1c15  $RUNNER_TEMP/nfpm.tar.gz" | sha256sum -c -
+          curl -fLsS https://github.com/goreleaser/nfpm/releases/download/v2.49.2/nfpm_2.49.2_Linux_${NFPM_ARCH}.tar.gz -o "$RUNNER_TEMP/nfpm.tar.gz"
+          echo "$NFPM_SHA256  $RUNNER_TEMP/nfpm.tar.gz" | sha256sum -c -
           tar -xzf "$RUNNER_TEMP/nfpm.tar.gz" -C "$RUNNER_TEMP/nfpm" nfpm
           echo "$RUNNER_TEMP/nfpm" >> "$GITHUB_PATH"
-      - run: cargo +stable test --locked -j2 -p drawcraft_app -p drawcraft_engine -p drawcraft_storage -p drawcraft_cli -p drawcraft_export
+      - run: cargo +stable test --locked -j2 -p drawcraft_app -p drawcraft_engine -p drawcraft_storage -p drawcraft_cli -p drawcraft_export -p drawcraft_scene -p drawcraft_render -p drawcraft_math
       - run: |
           bash packaging/linux/package.sh
           bash packaging/linux/verify.sh target/packages/*.tar.gz
       - uses: actions/upload-artifact@v6
         with:
-          name: drawcraft-linux-x64
+          name: drawcraft-linux-${{ matrix.arch }}
           path: target/packages/*
           if-no-files-found: error
