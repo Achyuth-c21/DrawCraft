@@ -8,6 +8,7 @@ use std::{collections::HashMap, path::PathBuf};
 /// Local catalog, search, transient naming dialog, and visible thumbnail cache.
 pub(super) struct LibraryPanel {
     pub open: bool,
+    focus_search: bool,
     path: Result<PathBuf, String>,
     items: Vec<LibraryItem>,
     load_failed: bool,
@@ -17,6 +18,12 @@ pub(super) struct LibraryPanel {
     pending: Option<Scene>,
     name: String,
     thumbnails: HashMap<(usize, Color32), Option<egui::TextureHandle>>,
+}
+
+/// A drag owns its editable scene, not an index into a changing library catalog.
+struct LibraryDrag {
+    scene: Scene,
+    thumbnail: Option<egui::TextureHandle>,
 }
 
 /// Stable action identity is independent of how many rows are currently visible.
@@ -50,6 +57,7 @@ impl Default for LibraryPanel {
         };
         Self {
             open: false,
+            focus_search: false,
             path,
             items,
             load_failed,
@@ -72,6 +80,14 @@ const PAD: f32 = 7.2;
 const EMPTY_HEIGHT: f32 = 70.;
 
 impl LibraryPanel {
+    /// Request focus exactly once when the panel opens, not during canvas editing.
+    pub(super) fn set_open(&mut self, open: bool) {
+        if self.open != open {
+            self.open = open;
+            self.focus_search = open;
+        }
+    }
+
     /// Size the panel to the visible rows, not the screen bottom. Only overflow scrolls.
     pub fn bounds(&self, screen: Rect, utility: Rect) -> Rect {
         let right = screen.right() - 24.;
@@ -132,7 +148,7 @@ impl LibraryPanel {
                     })
             })
         {
-            self.open = false;
+            self.set_open(false);
         }
     }
 
@@ -335,6 +351,84 @@ impl LibraryPanel {
         }
     }
 
+    /// The canvas must not start or finish an unrelated gesture during a Library drag.
+    pub(super) fn dragging(ctx: &egui::Context) -> bool {
+        egui::DragAndDrop::has_payload_of_type::<LibraryDrag>(ctx)
+    }
+
+    /// Draw a cached preview, then consume a drop only on an unobstructed canvas.
+    /// The caller uses the original fragment and exact pointer position, not the preview pixels.
+    pub(super) fn finish_drag(
+        &self,
+        ui: &egui::Ui,
+        screen: Rect,
+        occupied: &[Rect],
+        enabled: bool,
+    ) -> Option<(Scene, Pos2)> {
+        let ctx = ui.ctx();
+        let payload = egui::DragAndDrop::payload::<LibraryDrag>(ctx)?;
+        let (focused, release, pos, down) = ui.input(|i| {
+            let release = i.events.iter().rev().find_map(|event| match event {
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    ..
+                } => Some(*pos),
+                _ => None,
+            });
+            (
+                i.focused,
+                release,
+                i.pointer.latest_pos(),
+                i.pointer.primary_down(),
+            )
+        });
+        if !enabled || !focused || !self.open || self.naming() {
+            egui::DragAndDrop::clear_payload(ctx);
+            return None;
+        }
+        let valid = |p: Pos2| screen.contains(p) && !occupied.iter().any(|r| r.contains(p));
+        if let Some(at) = release {
+            // Consume even a rejected drop, preventing a later click or stale payload.
+            egui::DragAndDrop::clear_payload(ctx);
+            return valid(at).then(|| {
+                // The plugin has released its Arc; move the fragment when uniquely owned.
+                let scene = std::sync::Arc::try_unwrap(payload)
+                    .map(|drag| drag.scene)
+                    .unwrap_or_else(|drag| drag.scene.clone());
+                (scene, at)
+            });
+        }
+        if !down {
+            egui::DragAndDrop::clear_payload(ctx);
+            return None;
+        }
+        if let Some(at) = pos {
+            ctx.set_cursor_icon(if valid(at) {
+                egui::CursorIcon::Grabbing
+            } else {
+                egui::CursorIcon::NotAllowed
+            });
+            if let Some(texture) = &payload.thumbnail {
+                // Use the already-rendered Library thumbnail; no per-frame re-rendering.
+                let preview = Rect::from_center_size(at, Vec2::new(96., 80.));
+                ctx.layer_painter(egui::LayerId::new(
+                    egui::Order::Tooltip,
+                    egui::Id::unique("drawcraft-library-drag-preview"),
+                ))
+                .image(
+                    texture.id(),
+                    preview,
+                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1., 1.)),
+                    Color32::from_white_alpha(190),
+                );
+            }
+        }
+        ctx.request_repaint();
+        None
+    }
+
     /// Paint the persistent grid and return an independent insert request, not a document mutation.
     pub fn paint(
         &mut self,
@@ -346,6 +440,9 @@ impl LibraryPanel {
         let ctx = ui.ctx().clone();
         let mut insert = None;
         let mut delete = None;
+        if !self.open {
+            ctx.memory_mut(|m| m.surrender_focus(egui::Id::unique("drawcraft-library-search")));
+        }
         // Reuse the same feasible rectangle as input exclusion; an impossible
         // window must not allocate the hidden panel's widgets or textures.
         if let Some(r) = self
@@ -402,9 +499,20 @@ impl LibraryPanel {
                         search.min + Vec2::new(43., 0.),
                         search.max - Vec2::new(7., 0.),
                     );
-                    ui.put(
+                    let search_id = egui::Id::unique("drawcraft-library-search");
+                    // Request before TextEdit processes input, so the first real
+                    // frame accepts typing even after egui's invisible sizing pass.
+                    if self.focus_search
+                        && ui.is_enabled()
+                        && ui.is_visible()
+                        && self.pending.is_none()
+                    {
+                        ctx.memory_mut(|m| m.request_focus(search_id));
+                    }
+                    let search_response = ui.put(
                         input,
                         egui::TextEdit::singleline(&mut self.search)
+                            .id(search_id)
                             .hint_text("Search library…")
                             .frame(egui::Frame::NONE)
                             .min_size(input.size())
@@ -412,6 +520,11 @@ impl LibraryPanel {
                             .align(Align2::LEFT_CENTER)
                             .font(FontId::proportional(14.)),
                     );
+                    // Retain a pending focus request through an undersized or
+                    // disabled panel, and never overwrite later intentional focus.
+                    if self.focus_search && search_response.has_focus() && ui.is_visible() {
+                        self.focus_search = false;
+                    }
                     ui.painter().line_segment(
                         [
                             r.min + Vec2::new(7.2, 95.),
@@ -492,7 +605,7 @@ impl LibraryPanel {
                                             let item = &self.items[i];
                                             let (card, response) = ui.allocate_exact_size(
                                                 Vec2::new(w, CARD_HEIGHT),
-                                                Sense::click(),
+                                                Sense::click_and_drag(),
                                             );
                                             // Library cards are insert actions, not unlabeled images.
                                             // Keep the delete control available for keyboard focus
@@ -614,10 +727,34 @@ impl LibraryPanel {
                                                     delete = Some(i);
                                                 }
                                             }
+                                            // A card drag carries the actual editable fragment.
+                                            // The cached texture is only a visual preview; no scene
+                                            // is cloned until a deliberate primary-button drag starts.
+                                            if response
+                                                .drag_started_by(egui::PointerButton::Primary)
+                                            {
+                                                let thumbnail = self
+                                                    .thumbnails
+                                                    .get(&(i, colors.text))
+                                                    .and_then(Clone::clone);
+                                                egui::DragAndDrop::set_payload(
+                                                    &ctx,
+                                                    LibraryDrag {
+                                                        scene: item.scene.clone(),
+                                                        thumbnail,
+                                                    },
+                                                );
+                                            }
                                             if response.clicked()
                                                 && !ui.rect_contains_pointer(trash)
                                             {
                                                 insert = Some(item.scene.clone());
+                                                // Mouse insertion leaves the Library ready to search
+                                                // again; keyboard activation retains card focus.
+                                                if response.clicked_by(egui::PointerButton::Primary)
+                                                {
+                                                    search_response.request_focus();
+                                                }
                                             }
                                             response.on_hover_text(&item.name);
                                         }
@@ -679,7 +816,7 @@ impl LibraryPanel {
                 // A busy or failed transaction must not discard the user's pending item.
                 if self.store(move |items| items.push(item)) {
                     self.pending = None;
-                    self.open = true;
+                    self.set_open(true);
                 }
             } else if cancel {
                 self.pending = None;
@@ -754,6 +891,265 @@ mod tests {
     }
     use drawcraft_scene::{Rect as WorldRect, ShapeKind};
 
+    /// Exercise the actual card press, movement and release, including grouping,
+    /// camera projection, cancellation and one-step undo/redo.
+    #[test]
+    fn library_card_drag_places_group_at_cursor_and_rejects_blocked_drops() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1100., 720.));
+        let utility = Rect::from_min_size(Pos2::new(800., 24.), Vec2::new(276., 60.));
+        let mut scene = Scene::default();
+        let a = scene
+            .add_shape(ShapeKind::Rectangle, WorldRect::new(0., 0., 50., 50.))
+            .unwrap();
+        let b = scene
+            .add_shape(ShapeKind::Circle, WorldRect::new(80., 20., 110., 50.))
+            .unwrap();
+        assert!(scene.group_shapes(&[a.id, b.id]));
+        let mut library = LibraryPanel {
+            open: true,
+            focus_search: false,
+            path: Err("test does not access the real Library".into()),
+            items: vec![LibraryItem {
+                name: "Grouped symbols".into(),
+                scene,
+            }],
+            load_failed: false,
+            notice: None,
+            search: String::new(),
+            context: None,
+            pending: None,
+            name: String::new(),
+            thumbnails: HashMap::new(),
+        };
+        let mut canvas = ShapeCanvas::default();
+        canvas.zoom_step(screen, 2, 0.);
+        let overlay = Rect::from_min_size(Pos2::new(0., 0.), Vec2::new(200., 100.));
+        let run = |library: &mut LibraryPanel, canvas: &mut ShapeCanvas, events, enabled| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    focused: true,
+                    ..Default::default()
+                },
+                |ui| {
+                    let occupied = [library.bounds(screen, utility), overlay];
+                    // A click follows the existing center path; a drag must never count as a click.
+                    if let Some(fragment) = library.paint(ui, screen, utility, Palette::new(false))
+                    {
+                        canvas.insert_library(&fragment, screen).unwrap();
+                    }
+                    if let Some((fragment, at)) =
+                        library.finish_drag(ui, screen, &occupied, enabled)
+                    {
+                        canvas.insert_library_at(&fragment, screen, at).unwrap();
+                    }
+                },
+            );
+            output.textures_delta.clear();
+        };
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        run(&mut library, &mut canvas, vec![], true);
+        run(&mut library, &mut canvas, vec![], true);
+        let panel = library.bounds(screen, utility);
+        let start = panel.min + Vec2::new(40., 143.);
+        let at = Pos2::new(360., 410.);
+        let expected = canvas.view(screen).unproject(at);
+        let begin = |library: &mut LibraryPanel, canvas: &mut ShapeCanvas, dest| {
+            run(
+                library,
+                canvas,
+                vec![egui::Event::PointerMoved(start)],
+                true,
+            );
+            run(library, canvas, vec![button(start, true)], true);
+            run(library, canvas, vec![egui::Event::PointerMoved(dest)], true);
+            assert!(LibraryPanel::dragging(&ctx));
+        };
+        begin(&mut library, &mut canvas, at);
+        assert!(canvas.document_scene().shapes().is_empty());
+        run(&mut library, &mut canvas, vec![button(at, false)], true);
+        let shapes = canvas.document_scene().shapes();
+        assert_eq!(shapes.len(), 2);
+        let center = shapes[0].bounds.union(shapes[1].bounds).center();
+        assert!((center.x - expected.x).abs() < 0.001 && (center.y - expected.y).abs() < 0.001);
+        assert_eq!(
+            canvas
+                .document_scene()
+                .group_of(shapes[0].id)
+                .unwrap()
+                .len(),
+            2
+        );
+        canvas.history_action(false);
+        assert!(canvas.document_scene().shapes().is_empty());
+        canvas.history_action(true);
+        assert_eq!(canvas.document_scene().shapes().len(), 2);
+        // Releasing on a panel, outside the viewport, or after Escape must do nothing.
+        for dest in [overlay.center(), start, Pos2::new(-5., 410.)] {
+            // Move to a canvas point first, ensuring a real drag even when returning to the card.
+            begin(&mut library, &mut canvas, at);
+            run(
+                &mut library,
+                &mut canvas,
+                vec![egui::Event::PointerMoved(dest)],
+                true,
+            );
+            run(&mut library, &mut canvas, vec![button(dest, false)], true);
+            assert_eq!(canvas.document_scene().shapes().len(), 2);
+            assert!(!LibraryPanel::dragging(&ctx));
+        }
+        begin(&mut library, &mut canvas, at);
+        run(
+            &mut library,
+            &mut canvas,
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            true,
+        );
+        run(&mut library, &mut canvas, vec![button(at, false)], true);
+        assert_eq!(canvas.document_scene().shapes().len(), 2);
+        begin(&mut library, &mut canvas, at);
+        run(&mut library, &mut canvas, vec![button(at, false)], false);
+        assert_eq!(canvas.document_scene().shapes().len(), 2);
+    }
+
+    /// Opening and re-opening request focus once. Pointer insertion keeps search usable.
+    #[test]
+    fn library_search_focus_on_open_and_after_pointer_insert() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1000., 700.));
+        let utility = Rect::from_min_size(Pos2::new(700., 24.), Vec2::new(276., 60.));
+        let mut scene = Scene::default();
+        scene
+            .add_shape(ShapeKind::Rectangle, WorldRect::new(0., 0., 50., 50.))
+            .unwrap();
+        let mut panel = LibraryPanel {
+            open: false,
+            focus_search: false,
+            path: Err("test does not access the real Library".into()),
+            items: vec![LibraryItem {
+                name: "Rectangle".into(),
+                scene,
+            }],
+            load_failed: false,
+            notice: None,
+            search: String::new(),
+            context: None,
+            pending: None,
+            name: String::new(),
+            thumbnails: HashMap::new(),
+        };
+        let frame = |panel: &mut LibraryPanel, events| {
+            let mut inserted = None;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    focused: true,
+                    ..Default::default()
+                },
+                |ui| inserted = panel.paint(ui, screen, utility, Palette::new(false)),
+            );
+            output.textures_delta.clear();
+            inserted
+        };
+        let id = egui::Id::unique("drawcraft-library-search");
+        panel.set_open(true);
+        frame(&mut panel, vec![]);
+        // The initial invisible area sizing pass must not lose the pending focus.
+        frame(&mut panel, vec![egui::Event::Text("Rect".into())]);
+        assert!(ctx.memory(|m| m.has_focus(id)));
+        assert_eq!(panel.search, "Rect");
+        let at = panel.bounds(screen, utility).min + Vec2::new(40., 143.);
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(&mut panel, vec![egui::Event::PointerMoved(at)]);
+        frame(&mut panel, vec![button(true)]);
+        assert!(frame(&mut panel, vec![button(false)]).is_some());
+        frame(&mut panel, vec![egui::Event::Text("a".into())]);
+        assert_eq!(panel.search, "Recta");
+        // A deliberate focus change should not be overridden every paint.
+        ctx.memory_mut(|m| m.surrender_focus(id));
+        frame(&mut panel, vec![]);
+        assert!(!ctx.memory(|m| m.has_focus(id)));
+        panel.set_open(false);
+        frame(&mut panel, vec![]);
+        panel.set_open(true);
+        frame(&mut panel, vec![]);
+        assert!(ctx.memory(|m| m.has_focus(id)));
+    }
+
+    /// Repeated and mixed click placement avoids overlap at both normal and zoomed views,
+    /// leaving individual inserts editable and undoable.
+    #[test]
+    fn library_click_inserts_nearby_without_stacking() {
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1200., 800.));
+        let mut small = Scene::default();
+        small
+            .add_shape(ShapeKind::Rectangle, WorldRect::new(10., 10., 55., 55.))
+            .unwrap();
+        let mut large = Scene::default();
+        let a = large
+            .add_shape(ShapeKind::Circle, WorldRect::new(0., 0., 60., 50.))
+            .unwrap();
+        let b = large
+            .add_shape(ShapeKind::Rectangle, WorldRect::new(70., 0., 105., 55.))
+            .unwrap();
+        assert!(large.group_shapes(&[a.id, b.id]));
+        for zoom in [0, 2] {
+            let mut canvas = ShapeCanvas::default();
+            if zoom != 0 {
+                canvas.zoom_step(screen, zoom, 0.);
+            }
+            let mut placed: Vec<Rect> = Vec::new();
+            for fragment in [&small, &small, &large, &small, &large, &small] {
+                let start = canvas.document_scene().shapes().len();
+                canvas.insert_library(fragment, screen).unwrap();
+                let view = canvas.view(screen);
+                let new_shapes = &canvas.document_scene().shapes()[start..];
+                let bounds = new_shapes
+                    .iter()
+                    .map(|s| view.project_rect(s.bounds))
+                    .reduce(|a, b| a.union(b))
+                    .unwrap();
+                if placed.is_empty() {
+                    assert!(bounds.center().distance(screen.center()) < 0.5);
+                }
+                assert!(screen.contains_rect(bounds));
+                assert!(
+                    placed
+                        .iter()
+                        .all(|previous| !previous.expand(5.).intersects(bounds.expand(5.)))
+                );
+                if new_shapes.len() > 1 {
+                    assert!(canvas.document_scene().group_of(new_shapes[0].id).is_some());
+                }
+                placed.push(bounds);
+            }
+            let before = canvas.document_scene().shapes().len();
+            canvas.history_action(false);
+            assert_eq!(canvas.document_scene().shapes().len(), before - 1);
+            canvas.history_action(true);
+            assert_eq!(canvas.document_scene().shapes().len(), before);
+        }
+    }
+
     /// Real press/release on the approved grid inserts the stored scene, not a thumbnail.
     #[test]
     fn library_grid_inserts_saved_item_and_preserves_panel_geometry() {
@@ -766,6 +1162,7 @@ mod tests {
             .unwrap();
         let mut library = LibraryPanel {
             open: true,
+            focus_search: false,
             path: Err("test does not access the real Library".into()),
             items: vec![LibraryItem {
                 name: "Rectangle".into(),

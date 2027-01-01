@@ -2,7 +2,10 @@
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use drawcraft_engine::Engine;
 use drawcraft_export::{Format, Options};
-use drawcraft_scene::{Point, Rect, Scene, ShapeKind, style::LineStyle};
+use drawcraft_scene::{
+    Point, Rect, Scene, ShapeKind,
+    style::{LineStyle, TextFamily},
+};
 use std::{
     fs,
     // Fallible Write operations replace panic-prone printing to a disconnected pipe.
@@ -89,6 +92,15 @@ enum Stroke {
     Dashed,
     Dotted,
 }
+/// Font choices mirror the document's existing text families.
+#[derive(Clone, Copy, ValueEnum)]
+enum FontChoice {
+    Inter,
+    Serif,
+    Monospace,
+    RougeScript,
+}
+
 // Reuse one grammar for individual and batch commands; all edits are explicit.
 #[derive(Subcommand)]
 enum Edit {
@@ -171,6 +183,9 @@ enum Edit {
         line: Option<Stroke>,
         #[arg(long)]
         font_size: Option<f32>,
+        /// Select a saved text family using the same renderer as the desktop.
+        #[arg(long)]
+        font_family: Option<FontChoice>,
     },
     Delete {
         id: u64,
@@ -395,6 +410,7 @@ fn apply(engine: &mut Engine, op: Edit) -> Result<Option<u64>, String> {
             opacity,
             line,
             font_size,
+            font_family,
         } => {
             let kind = engine
                 .scene()
@@ -431,6 +447,18 @@ fn apply(engine: &mut Engine, op: Edit) -> Result<Option<u64>, String> {
                     return Err("Font size applies to text objects".into());
                 }
                 style.text.size = size;
+            }
+            if let Some(family) = font_family {
+                if kind != ShapeKind::Text {
+                    return Err("Font family applies to text objects".into());
+                }
+                // Keep CLI edits on the shared text remeasurement path below.
+                style.text.family = match family {
+                    FontChoice::Inter => TextFamily::Inter,
+                    FontChoice::Serif => TextFamily::Serif,
+                    FontChoice::Monospace => TextFamily::Monospace,
+                    FontChoice::RougeScript => TextFamily::RougeScript,
+                };
             }
             // Validate the complete style before touching the scene; unchanged styles need no engine edit.
             require(style.valid(), "Invalid object style")?;

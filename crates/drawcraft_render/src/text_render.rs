@@ -43,6 +43,14 @@ impl TextLayout {
             )),
             None,
         );
+        // Bundle Rouge Script for identical rendering on every supported machine.
+        fonts.collection.register_fonts(
+            parley::fontique::Blob::new(Arc::new(
+                include_bytes!("../../../assets/fonts/rouge-script/RougeScript-Regular.ttf")
+                    .as_slice(),
+            )),
+            None,
+        );
         Self {
             fonts,
             context: LayoutContext::new(),
@@ -89,6 +97,7 @@ impl TextLayout {
                 TextFamily::Inter => "Inter, sans-serif",
                 TextFamily::Serif => "serif",
                 TextFamily::Monospace => "monospace",
+                TextFamily::RougeScript => "Rouge Script, Inter, sans-serif",
             }),
         )));
         builder.push_default(StyleProperty::FontSize(format.size));
@@ -724,6 +733,47 @@ mod tests {
             );
         }
         eprintln!("50 widths: fresh shaping {fresh:?}; cached reflow {reused:?}");
+    }
+
+    /// The offline script family must select the bundled font and render real glyphs.
+    #[test]
+    fn rouge_script_resolves_bundled_face_and_exports() {
+        use drawcraft_scene::{Point, Rect, Scene};
+        let expected = include_bytes!("../../../assets/fonts/rouge-script/RougeScript-Regular.ttf");
+        let face = resolve_text_face(TextFamily::RougeScript).unwrap();
+        assert_eq!(face.data.as_ref(), expected);
+        let text = "love you";
+        let draw = |family| {
+            let format = TextFormat {
+                family,
+                size: 72.,
+                ..Default::default()
+            };
+            let (w, h) = measure_styled_text(text, None, format);
+            let mut scene = Scene::default();
+            let shape = scene
+                .add_text(
+                    text.into(),
+                    Rect::from_origin_size(Point::new(16., 16.), (w, h)),
+                )
+                .unwrap();
+            assert!(scene.set_style(
+                shape.id,
+                drawcraft_scene::ObjectStyle {
+                    text: format,
+                    ..Default::default()
+                }
+            ));
+            let pix =
+                crate::render_scene(&scene, None, None, 480, 180, 1., [0, 0, 0, 255]).unwrap();
+            let svg = crate::render_svg_elements(&scene, [0, 0, 0, 255]).unwrap();
+            assert!(pix.data().as_chunks::<4>().0.iter().any(|px| px[3] > 0));
+            (pix, svg)
+        };
+        let (script, script_svg) = draw(TextFamily::RougeScript);
+        let (inter, inter_svg) = draw(TextFamily::Inter);
+        assert_ne!(script.data(), inter.data());
+        assert_ne!(script_svg, inter_svg);
     }
 
     /// A literal tab must advance as whitespace like the existing four-space

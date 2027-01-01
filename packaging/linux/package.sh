@@ -49,6 +49,8 @@ install -Dm644 assets/logo/svg/app_icon.svg "$stage/usr/share/icons/hicolor/scal
 install -Dm644 assets/logo/document/document.svg "$stage/usr/share/icons/hicolor/scalable/mimetypes/application-x-drawcraft.svg"
 install -Dm644 LICENSE "$stage/usr/share/doc/drawcraft/LICENSE"
 install -Dm644 assets/fonts/inter/OFL.txt "$stage/usr/share/doc/drawcraft/OFL-Inter.txt"
+# Redistribute the unmodified script face with its required license notice.
+install -Dm644 assets/fonts/rouge-script/OFL.txt "$stage/usr/share/doc/drawcraft/OFL-Rouge-Script.txt"
 install -Dm644 packaging/README.md "$stage/usr/share/doc/drawcraft/packaging.md"
 # Install the command reference alongside the CLI so terminal agents can learn it offline.
 install -Dm644 apps/drawcraft_cli/README.md "$stage/usr/share/doc/drawcraft/CLI.md"

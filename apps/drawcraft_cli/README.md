@@ -85,3 +85,9 @@ cargo build --locked -p drawcraft_cli
 cargo test --locked -p drawcraft_cli
 target/debug/drawcraft-cli --help
 ```
+
+To use the bundled Rouge Script face on a text object (ID 1):
+
+```sh
+drawcraft-cli edit drawing.drawcraft style 1 --font-family rouge-script --font-size 64
+```

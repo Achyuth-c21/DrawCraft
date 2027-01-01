@@ -37,6 +37,8 @@ pub enum TextFamily {
     Inter,
     Serif,
     Monospace,
+    // Append the bundled script face without changing existing document defaults.
+    RougeScript,
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TextAlign {

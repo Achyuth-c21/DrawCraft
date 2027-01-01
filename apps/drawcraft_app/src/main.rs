@@ -690,8 +690,11 @@ impl eframe::App for DrawCraft {
             self.shape_canvas
                 .add_native_pinch(factor, blocked || property_popup);
         }
+        // A Library drag owns the pointer, including the release frame.
+        let library_dragging = library_panel::LibraryPanel::dragging(ui.ctx());
         let navigation = !blocked
             && !property_popup
+            && !library_dragging
             && self.shape_canvas.interact_navigation(
                 ui,
                 screen,
@@ -700,7 +703,7 @@ impl eframe::App for DrawCraft {
             );
         // Grid and content use the transform after this frame's navigation events.
         self.paint_canvas(ui, screen, colors);
-        if blocked || navigation || property_popup {
+        if blocked || navigation || property_popup || library_dragging {
             // No document changes during file dialogs or camera-only navigation.
         } else if self.shape_canvas.interact_laser(
             ui,
@@ -857,6 +860,28 @@ impl eframe::App for DrawCraft {
             && let Some(fragment) = self.library.paint(ui, screen, utility_rect, colors)
         {
             if let Err(message) = self.shape_canvas.insert_library(&fragment, screen) {
+                self.file_notice = Some(message);
+            } else {
+                self.active = Icon::Select;
+            }
+            ui.ctx().request_repaint();
+        }
+        // Library paints after the canvas, so the same-frame drag payload is
+        // available here. Only a release outside every overlay becomes a drop.
+        if let Some((fragment, at)) = self.library.finish_drag(
+            ui,
+            screen,
+            &occupied,
+            !blocked
+                && !property_popup
+                && !self.image_import.busy()
+                && !self.export.open()
+                && !self.files.busy()
+                && !self.file_menu_open
+                && self.file_notice.is_none()
+                && self.confirm_file_action.is_none(),
+        ) {
+            if let Err(message) = self.shape_canvas.insert_library_at(&fragment, screen, at) {
                 self.file_notice = Some(message);
             } else {
                 self.active = Icon::Select;
@@ -1216,13 +1241,13 @@ impl DrawCraft {
             if button(ui, rect, icon, "", name, (active, enabled), colors) {
                 match icon {
                     Icon::Grid => self.grid = !self.grid,
-                    Icon::Library => self.library.open = !self.library.open,
+                    Icon::Library => self.library.set_open(!self.library.open),
                     Icon::Export => {
                         // Full-document snapshots included unrelated objects. The shared selection
                         // fragment drives preview, PNG, SVG and embedded scene identically.
                         match self.shape_canvas.export_selection() {
                             Ok(scene) => {
-                                self.library.open = false;
+                                self.library.set_open(false);
                                 self.export.show(scene, self.files.title());
                             }
                             Err(message) => self.file_notice = Some(message),
@@ -1363,6 +1388,12 @@ fn configure_fonts(ctx: &egui::Context) {
             drawcraft_scene::style::TextFamily::Monospace,
             "DrawCraft Monospace",
             egui::FontFamily::Monospace,
+        ),
+        // Use the same bundled face as committed text, rather than a system font.
+        (
+            drawcraft_scene::style::TextFamily::RougeScript,
+            "DrawCraft Rouge Script",
+            egui::FontFamily::Proportional,
         ),
     ] {
         let mut family = fonts

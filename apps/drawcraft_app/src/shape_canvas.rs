@@ -67,6 +67,111 @@ fn decode_clipboard(text: &str) -> Result<Option<drawcraft_scene::Scene>, String
     drawcraft_storage::decode(&bytes).map(Some)
 }
 
+/// Rotated object bounds projected into the current canvas view. Groups remain
+/// intact because their visual bounds are the union of their member shapes.
+fn library_visual_bounds(shape: &drawcraft_scene::Shape, view: View) -> Rect {
+    let center = shape.bounds.center();
+    let (sin, cos) = shape.angle.sin_cos();
+    let half_w = shape.bounds.width() * 0.5;
+    let half_h = shape.bounds.height() * 0.5;
+    let ext_x = half_w * cos.abs() + half_h * sin.abs();
+    let ext_y = half_w * sin.abs() + half_h * cos.abs();
+    view.project_rect(drawcraft_scene::Rect::new(
+        center.x - ext_x,
+        center.y - ext_y,
+        center.x + ext_x,
+        center.y + ext_y,
+    ))
+}
+
+/// Find a nearby unoccupied click position. The small bounded ring search
+/// handles normal repeated/mixed-size inserts; if the visible area is full,
+/// use the closest safe edge of the existing drawing instead of stacking.
+fn library_click_position(
+    fragment: &drawcraft_scene::Scene,
+    existing: &drawcraft_scene::Scene,
+    view: View,
+    screen: Rect,
+) -> Pos2 {
+    const GAP: f32 = 12.;
+    let center = screen.center();
+    let Some(raw) = fragment
+        .shapes()
+        .iter()
+        .map(|s| s.bounds)
+        .reduce(|a, b| a.union(b))
+    else {
+        return center;
+    };
+    let Some(visual) = fragment
+        .shapes()
+        .iter()
+        .map(|s| library_visual_bounds(s, view))
+        .reduce(|a, b| a.union(b))
+    else {
+        return center;
+    };
+    // append_fragment centers the original, unrotated union. Retain that
+    // anchor even when a rotated member shifts the visual bounding box.
+    let candidate = visual.translate(center - view.project(raw.center()));
+    if !candidate.is_finite() || !candidate.is_positive() {
+        return center;
+    }
+    let obstacles: Vec<Rect> = existing
+        .shapes()
+        .iter()
+        .map(|s| library_visual_bounds(s, view).expand(GAP * 0.5))
+        .filter(|r| r.is_finite() && r.is_positive())
+        .collect();
+    let free = |offset: Vec2| {
+        let bounds = candidate.translate(offset).expand(GAP * 0.5);
+        !obstacles.iter().any(|r| r.intersects(bounds))
+    };
+    if free(Vec2::ZERO) {
+        return center;
+    }
+    let step = candidate.size() + Vec2::splat(GAP + 0.5);
+    for ring in 1_i32..=8 {
+        let mut best: Option<Vec2> = None;
+        // Favor rightward placement for ties, but use all four directions
+        // and the corners before placing anything farther away.
+        for x in (-ring..=ring).rev() {
+            for y in -ring..=ring {
+                if x.abs().max(y.abs()) != ring {
+                    continue;
+                }
+                let delta = Vec2::new(x as f32 * step.x, y as f32 * step.y);
+                if screen.contains_rect(candidate.translate(delta))
+                    && free(delta)
+                    && best.is_none_or(|p| delta.length_sq() < p.length_sq())
+                {
+                    best = Some(delta);
+                }
+            }
+        }
+        if let Some(delta) = best {
+            return center + delta;
+        }
+    }
+    // A crowded viewport may have no room. Place next to its obstacle
+    // envelope rather than falling back to the original overlapping center.
+    let Some(envelope) = obstacles.iter().copied().reduce(|a, b| a.union(b)) else {
+        return center;
+    };
+    let gap = GAP * 0.5 + 0.5;
+    [
+        Vec2::new(envelope.right() - candidate.left() + gap, 0.),
+        Vec2::new(envelope.left() - candidate.right() - gap, 0.),
+        Vec2::new(0., envelope.bottom() - candidate.top() + gap),
+        Vec2::new(0., envelope.top() - candidate.bottom() - gap),
+    ]
+    .into_iter()
+    .filter(|d| d.is_finite() && free(*d))
+    .min_by(|a, b| a.length_sq().total_cmp(&b.length_sq()))
+    .map(|delta| center + delta)
+    .unwrap_or(center)
+}
+
 /// Owns the shared engine and the desktop-only GPU texture for the canvas.
 #[derive(Default)]
 pub(super) struct ShapeCanvas {
@@ -139,15 +244,29 @@ impl ShapeCanvas {
         self.engine.selected_fragment()
     }
 
-    /// Insert a fresh editable instance at the visible canvas center, through the shared engine.
+    /// Click-to-add prefers the center, then a nearby free position with a small
+    /// screen-space gap. Explicit drag/drop never uses this placement rule.
     pub(super) fn insert_library(
         &mut self,
         scene: &drawcraft_scene::Scene,
         screen: Rect,
     ) -> Result<(), String> {
-        self.document_snapshot();
+        self.finish_document_input();
+        let view = self.view(screen);
+        let at = library_click_position(scene, self.engine.scene(), view, screen);
+        self.engine.insert_fragment(scene, view.unproject(at))
+    }
+
+    /// Library drops reuse the same engine operation as clicks, with a live canvas point.
+    pub(super) fn insert_library_at(
+        &mut self,
+        scene: &drawcraft_scene::Scene,
+        screen: Rect,
+        at: Pos2,
+    ) -> Result<(), String> {
+        self.finish_document_input();
         self.engine
-            .insert_fragment(scene, self.view(screen).unproject(screen.center()))
+            .insert_fragment(scene, self.view(screen).unproject(at))
     }
 
     /// Only a completed collective selection has a Group or Ungroup menu row.
@@ -1741,6 +1860,151 @@ mod tests {
                 "{name}: mean {mean:.2} ms, max {max:.2} ms, uploaded {pixels} pixels over {} frames",
                 samples.len()
             );
+        }
+    }
+
+    /// Profile actual large drawings through the desktop painter and selection engine.
+    /// The supplied path keeps these optional measurements independent of personal files.
+    #[test]
+    #[ignore = "explicit performance measurement with DRAWCRAFT_BENCH_DOCUMENT"]
+    fn measure_large_document_frames() {
+        let path = std::env::var_os("DRAWCRAFT_BENCH_DOCUMENT").expect("drawing path");
+        let started = std::time::Instant::now();
+        let scene = drawcraft_storage::load(std::path::Path::new(&path)).unwrap();
+        println!(
+            "native decode + validation {:.2} ms",
+            started.elapsed().as_secs_f64() * 1000.
+        );
+        let count = scene.shapes().len();
+        let mut canvas = ShapeCanvas::default();
+        let copy = scene.clone();
+        let started = std::time::Instant::now();
+        canvas.open_document(copy).unwrap();
+        println!(
+            "install in canvas {:.2} ms",
+            started.elapsed().as_secs_f64() * 1000.
+        );
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280., 900.));
+        let ctx = egui::Context::default();
+        let frame = |canvas: &mut ShapeCanvas| {
+            let start = std::time::Instant::now();
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    focused: true,
+                    ..Default::default()
+                },
+                |ui| {
+                    canvas.paint(ui, screen, Color32::BLACK);
+                    canvas.paint_selection_box(ui, screen, Color32::BLUE);
+                },
+            );
+            let uploaded = output
+                .textures_delta
+                .set
+                .values()
+                .flatten()
+                .map(|d| {
+                    let [w, h] = d.image.resolution();
+                    w * h
+                })
+                .sum::<usize>();
+            output.textures_delta.clear();
+            let _ = ctx.tessellate(output.shapes, output.pixels_per_point);
+            (start.elapsed().as_secs_f64() * 1000., uploaded)
+        };
+        let report = |label: &str, samples: &[(f64, usize)]| {
+            let mean = samples.iter().map(|s| s.0).sum::<f64>() / samples.len() as f64;
+            let max = samples.iter().map(|s| s.0).fold(0., f64::max);
+            println!(
+                "{label}: mean {mean:.2} ms max {max:.2} ms upload {} pixels",
+                samples.iter().map(|s| s.1).sum::<usize>()
+            );
+        };
+        println!("Document objects: {count}");
+        report("cold", &[frame(&mut canvas)]);
+        report(
+            "idle",
+            &(0..5).map(|_| frame(&mut canvas)).collect::<Vec<_>>(),
+        );
+        canvas.live_zoom = true;
+        canvas.zoom_until = 10_000.;
+        report(
+            "zoom",
+            &(0..8)
+                .map(|i| {
+                    canvas
+                        .camera
+                        .zoom_at(screen, screen.center(), 0.8 + i as f32 * 0.05);
+                    frame(&mut canvas)
+                })
+                .collect::<Vec<_>>(),
+        );
+        canvas.live_zoom = false;
+        report("settle", &[frame(&mut canvas)]);
+        canvas.engine.select_all();
+        report(
+            "selected",
+            &(0..5).map(|_| frame(&mut canvas)).collect::<Vec<_>>(),
+        );
+        let anchor = canvas.engine.multi_selection_box().unwrap().center();
+        let start = std::time::Instant::now();
+        canvas.engine.begin_selection(anchor);
+        println!("press {:.2} ms", start.elapsed().as_secs_f64() * 1000.);
+        let mut motions = Vec::new();
+        let mut frames = Vec::new();
+        for i in 1..=8 {
+            let start = std::time::Instant::now();
+            canvas.engine.update_selection_drag(
+                anchor + drawcraft_scene::Point::new(i as f64 * 3., i as f64 * 2.).to_vec2(),
+            );
+            motions.push((start.elapsed().as_secs_f64() * 1000., 0));
+            frames.push(frame(&mut canvas));
+        }
+        report("move engine", &motions);
+        report("move frame", &frames);
+        canvas.engine.finish_selection_drag();
+        report("release", &[frame(&mut canvas)]);
+        assert!(canvas.engine.undo());
+        assert_eq!(canvas.engine.scene(), &scene);
+        // Measure real library insertion and capture, including the first displayed frame.
+        let mut blank = ShapeCanvas::default();
+        let started = std::time::Instant::now();
+        blank
+            .insert_library_at(&scene, screen, screen.center())
+            .unwrap();
+        println!(
+            "library insertion {:.2} ms",
+            started.elapsed().as_secs_f64() * 1000.
+        );
+        report("insert first paint", &[frame(&mut blank)]);
+        let started = std::time::Instant::now();
+        let fragment = blank.engine.selected_fragment().unwrap();
+        println!(
+            "capture editable group {:.2} ms",
+            started.elapsed().as_secs_f64() * 1000.
+        );
+        assert_eq!(fragment.shapes().len(), count);
+        if let Some(path) = std::env::var_os("DRAWCRAFT_BENCH_LIBRARY") {
+            let started = std::time::Instant::now();
+            let items = drawcraft_storage::library::load(std::path::Path::new(&path)).unwrap();
+            println!(
+                "library catalog {} items {:.2} ms",
+                items.len(),
+                started.elapsed().as_secs_f64() * 1000.
+            );
+        }
+        if let Some(path) = std::env::var_os("DRAWCRAFT_BENCH_SVG") {
+            for _ in 0..3 {
+                let started = std::time::Instant::now();
+                let image = drawcraft_render::load_image(std::path::Path::new(&path)).unwrap();
+                println!(
+                    "SVG decode {}x{} {:.2} ms",
+                    image.asset.width(),
+                    image.asset.height(),
+                    started.elapsed().as_secs_f64() * 1000.
+                );
+            }
         }
     }
 

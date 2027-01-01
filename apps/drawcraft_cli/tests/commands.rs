@@ -156,6 +156,8 @@ fn real_drawing_commands_and_exports() {
         "4",
         "--font-size",
         "30",
+        "--font-family",
+        "rouge-script",
     ]);
     w.ok(&["edit", "circuit.drawcraft", "group", "1", "2"]);
     let path = w.file("circuit.drawcraft");
@@ -173,6 +175,11 @@ fn real_drawing_commands_and_exports() {
     assert_eq!(scene.shapes()[0].bounds.width(), 120.);
     assert_eq!(scene.style(1).stroke, Some([0x33, 0x44, 0x55, 0xff]));
     assert_eq!(scene.text(4), Some("Voltage $V=IR$ αβ"));
+    // The new font must survive native save/open and export, not only the UI.
+    assert_eq!(
+        scene.style(4).text.family,
+        drawcraft_scene::style::TextFamily::RougeScript
+    );
     assert_eq!(scene.style(4).text.size, 30.);
     assert_eq!(scene.table(7).unwrap().cell(1, 2), Some("resistor"));
     assert_eq!(scene.group_of(1), Some([1, 2].as_slice()));

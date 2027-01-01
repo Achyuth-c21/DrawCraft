@@ -553,6 +553,39 @@ impl Scene {
         true
     }
 
+    /// Apply a collective rigid transform in one scene pass instead of searching
+    /// the entire stacking list for every selected object on every pointer sample.
+    /// Connected arrows keep their existing endpoint-aware transformation path.
+    pub fn transform_unconnected_shapes(
+        &mut self,
+        originals: &[Shape],
+        transform: impl Fn(Shape) -> (Rect, Option<f64>),
+    ) -> bool {
+        let originals: HashMap<_, _> = originals.iter().map(|s| (s.id, *s)).collect();
+        let mut changed = false;
+        for shape in &mut self.shapes {
+            let Some(original) = originals.get(&shape.id).copied() else {
+                continue;
+            };
+            if self.connectors.contains_key(&shape.id) {
+                continue;
+            }
+            let (bounds, angle) = transform(original);
+            // Match the existing individual setters' independent validation and no-op behavior.
+            if valid_bounds(bounds) && shape.bounds != bounds {
+                shape.bounds = bounds;
+                changed = true;
+            }
+            if let Some(angle) = angle.filter(|a| a.is_finite())
+                && shape.angle != angle
+            {
+                shape.angle = angle;
+                changed = true;
+            }
+        }
+        changed
+    }
+
     /// Change only the orientation, leaving object ID, center, and dimensions untouched.
     pub fn set_shape_angle(&mut self, id: u64, angle: f64) -> bool {
         if !angle.is_finite() {

@@ -162,6 +162,11 @@ impl TextEditor {
                 egui::FontFamily::Name("DrawCraft Monospace".into()),
                 egui::FontFamily::Monospace,
             ),
+            // The canvas editor uses the same script face as saved and exported text.
+            drawcraft_scene::style::TextFamily::RougeScript => (
+                egui::FontFamily::Name("DrawCraft Rouge Script".into()),
+                egui::FontFamily::Proportional,
+            ),
             _ => (
                 egui::FontFamily::Proportional,
                 egui::FontFamily::Proportional,
@@ -374,6 +379,7 @@ pub(super) fn ensure_native_fallbacks(
             egui::FontFamily::Monospace,
             egui::FontFamily::Name("DrawCraft Serif".into()),
             egui::FontFamily::Name("DrawCraft Monospace".into()),
+            egui::FontFamily::Name("DrawCraft Rouge Script".into()),
         ]
         .into_iter()
         .filter(|family| fonts.definitions().families.contains_key(family))
@@ -666,6 +672,55 @@ mod tests {
         assert_eq!(
             family,
             Some(egui::FontFamily::Name("DrawCraft Serif".into()))
+        );
+    }
+
+    /// A Rouge Script edit must not silently use the proportional Inter family.
+    #[test]
+    fn rouge_script_editor_uses_named_script_family() {
+        let ctx = egui::Context::default();
+        crate::configure_fonts(&ctx);
+        let screen = UiRect::from_min_size(Pos2::ZERO, Vec2::new(800., 600.));
+        let mut editor = TextEditor::new(Point::new(100., 100.));
+        editor.content = "love you".into();
+        editor.format.text.family = drawcraft_scene::style::TextFamily::RougeScript;
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                // Verify the primary desktop face uses the exact shared font
+                // bytes and collection index, not merely a renamed sans family.
+                let expected = drawcraft_render::resolve_text_face(
+                    drawcraft_scene::style::TextFamily::RougeScript,
+                )
+                .expect("bundled Rouge Script face");
+                ui.fonts(|fonts| {
+                    let data = fonts
+                        .definitions()
+                        .font_data
+                        .get("DrawCraft Rouge Script")
+                        .unwrap();
+                    assert_eq!(data.index, expected.index);
+                    assert_eq!(data.bytes(), expected.data.as_ref());
+                });
+                editor.paint(ui, screen, Color32::BLACK);
+            },
+        );
+        let family = out.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.job.text == "love you" => t
+                .galley
+                .job
+                .sections
+                .first()
+                .map(|r| r.format.font_id.family.clone()),
+            _ => None,
+        });
+        out.textures_delta.clear();
+        assert_eq!(
+            family,
+            Some(egui::FontFamily::Name("DrawCraft Rouge Script".into()))
         );
     }
 

@@ -492,7 +492,7 @@ impl PropertiesPanel {
             y += 39.;
             label(ui, Pos2::new(left, y + 16.), "Font style", colors.text, 12.);
             let r = control_rect(rect, y, 0, 1);
-            // Three bundled/system generic families retain native Parley fallback.
+            // Bundled and generic families all retain native Parley fallback.
             ui.scope_builder(egui::UiBuilder::new().max_rect(r), |ui| {
                 egui::ComboBox::from_id_salt("font-family")
                     .width(132.)
@@ -500,12 +500,14 @@ impl PropertiesPanel {
                         TextFamily::Inter => "Inter",
                         TextFamily::Serif => "Serif",
                         TextFamily::Monospace => "Monospace",
+                        TextFamily::RougeScript => "Rouge Script",
                     })
                     .show_ui(ui, |ui| {
                         for (family, name) in [
                             (TextFamily::Inter, "Inter"),
                             (TextFamily::Serif, "Serif"),
                             (TextFamily::Monospace, "Monospace"),
+                            (TextFamily::RougeScript, "Rouge Script"),
                         ] {
                             ui.selectable_value(&mut style.text.family, family, name);
                         }

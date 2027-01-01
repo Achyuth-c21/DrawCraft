@@ -76,11 +76,13 @@ impl Engine {
 
     /// Populate the same movement gesture for a temporary selection or persistent group.
     pub(super) fn start_collective_move(&mut self, point: Point) {
+        // Index selected IDs once; pressing a large group must not scan its ID list for every shape.
+        let selected: std::collections::HashSet<_> = self.multi_selected.iter().copied().collect();
         let originals = self
             .scene
             .shapes()
             .iter()
-            .filter(|shape| self.multi_selected.contains(&shape.id))
+            .filter(|shape| selected.contains(&shape.id))
             .copied()
             .collect();
         self.movement = Some(SelectionDrag::Move {
@@ -129,12 +131,14 @@ impl Engine {
         };
         let center = bounds.center();
         let offset = point - center;
+        // Use the same linear membership lookup for starting rotation.
+        let selected: std::collections::HashSet<_> = self.multi_selected.iter().copied().collect();
         self.movement = Some(SelectionDrag::Rotate {
             originals: self
                 .scene
                 .shapes()
                 .iter()
-                .filter(|s| self.multi_selected.contains(&s.id))
+                .filter(|s| selected.contains(&s.id))
                 .copied()
                 .collect(),
             center,
@@ -270,6 +274,11 @@ fn contains_rect(outer: Rect, inner: Rect) -> bool {
 /// Enclose transformed geometry and path bends; straight or horizontal lines can have zero-height bounds.
 fn world_bounds(scene: &Scene, shape: Shape) -> Rect {
     let b = shape.bounds;
+    // Axis-aligned area shapes already have their exact envelope; avoid vertex
+    // allocation and trigonometry for thousands of ordinary board details.
+    if shape.angle == 0. && !shape.kind.is_segment() && shape.kind != ShapeKind::Pen {
+        return b;
+    }
     let c = b.center();
     if shape.kind.is_segment() {
         let mut points = scene.segment_points(shape);

@@ -251,6 +251,11 @@ pub fn render_scene_view(
         }
         // Share the exact outline/fill geometry with vector export.
         vector_paths(scene, shape, color, fade, |path, ink, stroke, matrix| {
+            // A fully transparent source-over stroke/fill is a no-op. Complex
+            // imported drawings have thousands of these; avoid their raster work.
+            if ink[3] == 0 {
+                return;
+            }
             let mut paint = Paint::default();
             paint.set_color_rgba8(ink[0], ink[1], ink[2], ink[3]);
             paint.anti_alias = true;

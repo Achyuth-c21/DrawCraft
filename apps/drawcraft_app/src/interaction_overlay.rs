@@ -893,6 +893,11 @@ fn paint_area_styled(
             }
         }
     }
+    // Invisible strokes create no pixels. Avoid building their tessellation
+    // geometry during live navigation (common on detailed filled board artwork).
+    if stroke.color.a() == 0 {
+        return;
+    }
     // Project exactly the same world-space traces as the raster renderer so selection,
     // dragging and zooming do not change the apparent sketchiness of the ellipse.
     if shape.kind == ShapeKind::Circle && style.roughness != Roughness::Architect {

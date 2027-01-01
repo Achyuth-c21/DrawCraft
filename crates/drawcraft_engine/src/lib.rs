@@ -678,18 +678,33 @@ impl Engine {
                     }
                     self.history.selection_start = Some(self.scene.clone());
                 }
-                let mut changed = false;
-                for shape in originals.iter() {
-                    // Connected paths may already have changed angle/bounds as their targets moved.
-                    // Translate the press-time vertices instead of reusing their transient enclosure.
+                // A large group previously performed one linear scene search for every member.
+                // Update ordinary geometry in one pass; attached paths retain their original vertices.
+                let changed = if originals.len() == 1 {
+                    let shape = originals[0];
                     if self.scene.attachments(shape.id) != [None, None]
                         && let Some(before) = &self.history.selection_start
                     {
-                        changed |= self.scene.translate_connected(before, shape.id, delta);
+                        self.scene.translate_connected(before, shape.id, delta)
                     } else {
-                        changed |= self.scene.set_shape_bounds(shape.id, shape.bounds + delta);
+                        self.scene.set_shape_bounds(shape.id, shape.bounds + delta)
                     }
-                }
+                } else {
+                    let mut changed = self.scene.transform_unconnected_shapes(originals, |shape| {
+                        (shape.bounds + delta, None)
+                    });
+                    if self.scene.has_connectors()
+                        && let Some(before) = &self.history.selection_start
+                    {
+                        for shape in originals
+                            .iter()
+                            .filter(|s| before.attachments(s.id) != [None, None])
+                        {
+                            changed |= self.scene.translate_connected(before, shape.id, delta);
+                        }
+                    }
+                    changed
+                };
                 if changed {
                     // Single-object rendering can reuse its surrounding layers. Multiple
                     // objects alter several layers, so invalidate the existing scene cache.
@@ -748,16 +763,19 @@ impl Engine {
                     .history
                     .selection_start
                     .get_or_insert_with(|| self.scene.clone());
-                let mut changed = false;
-                for shape in originals.iter() {
-                    if before.attachments(shape.id) != [None, None] {
+                // Rotation uses the same linear-time batch path as collective movement.
+                let mut changed = self.scene.transform_unconnected_shapes(originals, |shape| {
+                    (
+                        moved_bounds(&shape),
+                        Some((shape.angle + next).rem_euclid(std::f64::consts::TAU)),
+                    )
+                });
+                if before.has_connectors() {
+                    for shape in originals
+                        .iter()
+                        .filter(|s| before.attachments(s.id) != [None, None])
+                    {
                         changed |= self.scene.rotate_connected(before, shape.id, *center, next);
-                    } else {
-                        changed |= self.scene.set_shape_bounds(shape.id, moved_bounds(shape));
-                        changed |= self.scene.set_shape_angle(
-                            shape.id,
-                            (shape.angle + next).rem_euclid(std::f64::consts::TAU),
-                        );
                     }
                 }
                 // Refresh attached arrows only after all target shapes have rotated.
@@ -806,10 +824,14 @@ impl Engine {
             return;
         }
         if let Some(SelectionDrag::Move { originals, .. }) = self.movement.take() {
-            let mut changed = false;
-            for shape in &originals {
-                changed |= self.scene.set_shape_bounds(shape.id, shape.bounds);
-            }
+            // Cancel restores press-time bounds using the same linear batch path.
+            let changed = if originals.len() == 1 {
+                self.scene
+                    .set_shape_bounds(originals[0].id, originals[0].bounds)
+            } else {
+                self.scene
+                    .transform_unconnected_shapes(&originals, |shape| (shape.bounds, None))
+            };
             if changed {
                 // Match live movement's cache policy when restoring geometry.
                 if originals.len() == 1 {
