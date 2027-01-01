@@ -28,7 +28,23 @@ pub struct ImportedImage {
 
 /// Read only the explicitly chosen local file and enforce a size cap before decoding.
 pub fn load_image(path: &Path) -> Result<ImportedImage, String> {
+    // A FIFO can block at open, before the worker can decode or report an
+    // error. Reject non-regular paths before opening, then check the descriptor.
+    if !path
+        .metadata()
+        .map_err(|e| format!("Could not open image: {e}"))?
+        .is_file()
+    {
+        return Err("Not a regular image file".into());
+    }
     let file = File::open(path).map_err(|e| format!("Could not open image: {e}"))?;
+    if !file
+        .metadata()
+        .map_err(|e| format!("Could not inspect image: {e}"))?
+        .is_file()
+    {
+        return Err("Not a regular image file".into());
+    }
     let mut bytes = Vec::new();
     file.take(MAX_FILE_BYTES + 1)
         .read_to_end(&mut bytes)
@@ -186,6 +202,33 @@ mod tests {
     use crate::render_shapes;
     use drawcraft_scene::{Point, Rect, Scene};
     use image::{DynamicImage, ImageFormat, RgbaImage};
+
+    /// A user-selected FIFO must fail before the worker blocks opening it.
+    #[cfg(unix)]
+    #[test]
+    fn image_import_rejects_named_pipe() {
+        let path =
+            std::env::temp_dir().join(format!("drawcraft-image-pipe-{}.png", std::process::id()));
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let worker_path = path.clone();
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = send.send(load_image(&worker_path));
+        });
+        let result = receive.recv_timeout(std::time::Duration::from_secs(2));
+        // Remove only the test-created pipe, including after a timeout.
+        std::fs::remove_file(path).unwrap();
+        let error = result
+            .expect("image import blocked opening a named pipe")
+            .unwrap_err();
+        assert!(error.contains("Not a regular image file"), "{error}");
+    }
 
     /// All common requested raster decoders must interpret real encoded files, not just extensions.
     #[test]
