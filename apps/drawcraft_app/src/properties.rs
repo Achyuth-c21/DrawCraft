@@ -1568,7 +1568,7 @@ mod tests {
         let start = picker.min + Vec2::new(80., 135.);
         let end = picker.min + Vec2::new(160., 185.);
         run(&mut app, click(start, true));
-        run(&mut app, vec![egui::Event::PointerMoved(end)]);
+        let shapes = run(&mut app, vec![egui::Event::PointerMoved(end)]);
         assert_eq!(
             app.shape_canvas.document_scene(),
             &scene,
@@ -1580,8 +1580,20 @@ mod tests {
             .expect("active color draft");
         let fill = preview.fill.unwrap();
         let rgba = Color32::from_rgba_unmultiplied(fill[0], fill[1], fill[2], fill[3]);
-        let shapes = run(&mut app, vec![]);
-        assert!(shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Path(path) if path.fill == rgba && Rect::from_points(&path.points).contains(center))), "actual selected rectangle should use draft fill before release");
+        let ink = shapes.iter().position(|s| matches!(&s.shape, egui::Shape::Path(path)
+            if path.fill == rgba && Rect::from_points(&path.points).contains(center)))
+            .expect("selected rectangle must use the draft fill in the same input frame, before release");
+        let panel_label = shapes
+            .iter()
+            .position(|s| {
+                matches!(&s.shape, egui::Shape::Text(text)
+            if text.galley.text() == "Properties")
+            })
+            .expect("properties label");
+        assert!(
+            ink < panel_label,
+            "canvas ink must remain below the controls"
+        );
         assert_eq!(app.shape_canvas.document_scene(), &scene);
         run(&mut app, click(end, false));
         assert_eq!(
@@ -1592,6 +1604,43 @@ mod tests {
             app.properties
                 .preview_style(app.shape_canvas.selected_properties(screen).unwrap())
                 .is_none()
+        );
+        let filled = app.shape_canvas.document_scene().clone();
+        app.properties.close_picker();
+        run(&mut app, vec![]);
+        let selected = app.shape_canvas.selected_properties(screen).unwrap();
+        let rect = bounds(super::super::toolbar_layout(screen)[0], screen, selected);
+        // Rectangle has six ordinary rows followed by the two-row fill-pattern grid.
+        let y = rect.top() + 49. + 6. * 39. + 88. + 16.;
+        let start = Pos2::new(rect.right() - 120., y);
+        let end = Pos2::new(rect.right() - 96., y);
+        run(&mut app, click(start, true));
+        let shapes = run(&mut app, vec![egui::Event::PointerMoved(end)]);
+        let (_, preview) = app
+            .properties
+            .preview_style(selected)
+            .expect("held opacity draft");
+        assert!(preview.opacity < 100);
+        let [r, g, b, a] = preview.background(1.).unwrap();
+        let rgba = Color32::from_rgba_unmultiplied(r, g, b, a);
+        assert!(
+            shapes
+                .iter()
+                .any(|s| matches!(&s.shape, egui::Shape::Path(path)
+            if path.fill == rgba && Rect::from_points(&path.points).contains(center))),
+            "opacity must update selected ink in the same input frame"
+        );
+        assert_eq!(app.shape_canvas.document_scene(), &filled);
+        run(&mut app, click(end, false));
+        assert_eq!(
+            app.shape_canvas.document_scene().style(object.id).opacity,
+            preview.opacity
+        );
+        app.shape_canvas.history_action(false);
+        assert_eq!(
+            app.shape_canvas.document_scene(),
+            &filled,
+            "one undo restores opacity"
         );
         app.shape_canvas.history_action(false);
         assert_eq!(

@@ -660,8 +660,21 @@ impl eframe::App for DrawCraft {
                 &occupied,
                 self.active == Icon::Hand,
             );
+        // Keep a paint-only canvas layer below the existing controls. This
+        // lets controls process the current input before the scene is painted,
+        // without drawing ink over widgets or changing their hit-test layer.
+        let control_layer = ui.layer_id();
+        let canvas_layer =
+            egui::LayerId::new(control_layer.order, control_layer.id.with("canvas-ink"));
+        ui.ctx().set_sublayer(canvas_layer, control_layer);
+        let canvas_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt("canvas-ink")
+                .layer_id(canvas_layer)
+                .max_rect(screen),
+        );
         // Grid and content use the transform after this frame's navigation events.
-        self.paint_canvas(ui, screen, colors);
+        self.paint_canvas(&canvas_ui, screen, colors);
         if blocked || navigation || property_popup || library_dragging {
             // No stale eraser cursor should remain underneath a modal or Library drag.
             self.shape_canvas.clear_eraser_cursor();
@@ -741,24 +754,6 @@ impl eframe::App for DrawCraft {
                 &occupied,
             );
         }
-        // The previous input frame's draft appearance is render-only. Read it
-        // after any dismissal/selection change and before painting the scene.
-        let property_preview = self
-            .shape_canvas
-            .selected_properties(screen)
-            .and_then(|selected| self.properties.preview_style(selected));
-        self.shape_canvas.set_property_preview(property_preview);
-        self.shape_canvas.paint(ui, screen, colors.text);
-        // Paint the selection rectangle over the drawing but beneath floating panels.
-        self.shape_canvas
-            .paint_selection_box(ui, screen, colors.active_border);
-        // Magnetic snapping is visible in the arrow's ordinary preview geometry;
-        // drawing another marker here would obscure the tip or the target outline.
-        // Hover feedback stays separate from the saved rasterized grid.
-        self.shape_canvas.paint_table_guide(ui, screen, colors.text);
-        self.shape_canvas
-            .paint_eraser_cursor(ui, screen, colors.text);
-        self.shape_canvas.paint_laser(ui, screen);
         // Overlay native text editing on the canvas before painting the unchanged floating panels.
         // An active file/menu/modal surface owns input, including presses that
         // would otherwise commit a text draft behind the confirmation.
@@ -781,7 +776,7 @@ impl eframe::App for DrawCraft {
         }
         // Reuse the width calculated for popup hit testing above.
         self.paint_title_panel(ui, title_rect, colors, scale);
-        // Draw and dispatch property edits after the scene, never directly mutating UI-owned geometry.
+        // Resolve current-frame property edits before painting the scene; the engine owns committed geometry.
         let selected = self.shape_canvas.selected_properties(screen);
         let view = self.shape_canvas.view(screen);
         let pointer = ui.input(|i| i.pointer.hover_pos());
@@ -810,15 +805,21 @@ impl eframe::App for DrawCraft {
             // Never retain the picker after a document change or deselection.
             self.properties.close_picker();
         }
-        // Property controls paint after the canvas. A changed draft requests
-        // the next frame immediately, without a scene revision or history edit.
-        let next_preview = self
+        // Paint the current gesture's draft, not the previous frame's value.
+        // The draft remains render-only and release still records one edit.
+        let property_preview = self
             .shape_canvas
             .selected_properties(screen)
             .and_then(|selected| self.properties.preview_style(selected));
-        if next_preview != property_preview {
-            ui.ctx().request_repaint();
-        }
+        self.shape_canvas.set_property_preview(property_preview);
+        self.shape_canvas.paint(&canvas_ui, screen, colors.text);
+        self.shape_canvas
+            .paint_selection_box(&canvas_ui, screen, colors.active_border);
+        self.shape_canvas
+            .paint_table_guide(&canvas_ui, screen, colors.text);
+        self.shape_canvas
+            .paint_eraser_cursor(&canvas_ui, screen, colors.text);
+        self.shape_canvas.paint_laser(&canvas_ui, screen);
         self.paint_tools_panel(ui, tools_rect, colors, button_width, scale, frame);
         self.paint_utility_panel(ui, utility_rect, colors, button_width, scale);
         if zoom_rect.is_positive() {
