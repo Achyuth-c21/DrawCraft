@@ -3,13 +3,21 @@
 #[derive(Clone, Default)]
 pub(super) struct NativeDialogs {
     pub file: rfd::FileDialog,
-    pub message: rfd::MessageDialog,
 }
 impl NativeDialogs {
     pub fn parented(frame: &eframe::Frame) -> Self {
         Self {
             file: rfd::FileDialog::new().set_parent(frame),
-            message: rfd::MessageDialog::new().set_parent(frame),
         }
     }
+}
+
+/// The native chooser only confirms the selected filename, not a different
+/// path after extension normalization. Ask inside the parent window instead
+/// of using rfd's Linux message backend, which ignores its parent handle.
+pub(super) fn needs_replace_confirmation(
+    chosen: &std::path::Path,
+    target: &std::path::Path,
+) -> bool {
+    chosen != target && target.exists()
 }

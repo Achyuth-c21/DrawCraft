@@ -42,32 +42,6 @@ impl ImageImport {
         });
     }
 
-    /// Capture the parent before spawning. Keep the existing import busy/close
-    /// guard active until the error dialog closes, just as for the chooser.
-    pub(super) fn show_error(
-        &mut self,
-        message: String,
-        ctx: &egui::Context,
-        parent: &eframe::Frame,
-    ) {
-        if self.pending.is_some() {
-            return;
-        }
-        let dialog = rfd::MessageDialog::new()
-            .set_parent(parent)
-            .set_title("Image import")
-            .set_description(message)
-            .set_level(rfd::MessageLevel::Error);
-        let (tx, rx) = mpsc::channel();
-        self.pending = Some(rx);
-        let ctx = ctx.clone();
-        std::thread::spawn(move || {
-            dialog.show();
-            let _ = tx.send(Ok(None));
-            ctx.request_repaint();
-        });
-    }
-
     /// Poll without blocking the canvas; cancellation leaves the scene unchanged.
     pub(super) fn poll(
         &mut self,

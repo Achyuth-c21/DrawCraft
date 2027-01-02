@@ -24,6 +24,7 @@ pub(super) enum FileResult {
     New,
     // The chooser has accepted a path; only now may the UI commit its live editor.
     SaveDestination(PathBuf),
+    ConfirmSaveDestination(PathBuf),
     Saved(PathBuf, Scene),
     // The worker prepares the saved baseline as well as the scene, so the UI
     // can install a large drawing without copying all its objects on that frame.
@@ -121,7 +122,7 @@ impl DocumentFiles {
 fn choose_save_path(
     current: Option<&Path>,
     dialogs: &super::native_dialogs::NativeDialogs,
-) -> Result<Option<PathBuf>, String> {
+) -> Result<Option<FileResult>, String> {
     let mut dialog = dialogs
         .file
         .clone()
@@ -139,21 +140,15 @@ fn choose_save_path(
         return Ok(None);
     };
     let normalized = drawcraft_storage::native_path(&chosen);
-    // If the extension was appended, the native dialog may not have confirmed this actual target.
-    if normalized != chosen
-        && normalized.exists()
-        && dialogs
-            .message
-            .clone()
-            .set_title("Replace drawing?")
-            .set_description(format!("Replace {}?", normalized.display()))
-            .set_buttons(rfd::MessageButtons::YesNo)
-            .show()
-            != rfd::MessageDialogResult::Yes
-    {
-        return Ok(None);
-    }
-    Ok(Some(normalized))
+    // Do not commit the live editor or write the normalized target until
+    // its distinct replacement is explicitly confirmed in DrawCraft.
+    Ok(Some(
+        if super::native_dialogs::needs_replace_confirmation(&chosen, &normalized) {
+            FileResult::ConfirmSaveDestination(normalized)
+        } else {
+            FileResult::SaveDestination(normalized)
+        },
+    ))
 }
 
 /// Dialog cancellation returns no result; errors retain the original drawing.
@@ -169,12 +164,8 @@ fn execute(
             drawcraft_storage::save(&path, &scene)?;
             Ok(Some(FileResult::Saved(path, scene)))
         }
-        (FileAction::Save, None) => {
-            Ok(choose_save_path(None, dialogs)?.map(FileResult::SaveDestination))
-        }
-        (FileAction::SaveAs, current) => {
-            Ok(choose_save_path(current.as_deref(), dialogs)?.map(FileResult::SaveDestination))
-        }
+        (FileAction::Save, None) => choose_save_path(None, dialogs),
+        (FileAction::SaveAs, current) => choose_save_path(current.as_deref(), dialogs),
         (FileAction::Open, _) => {
             let Some(path) = dialogs
                 .file

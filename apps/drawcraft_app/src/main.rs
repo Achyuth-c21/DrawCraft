@@ -506,7 +506,7 @@ impl eframe::App for DrawCraft {
                     self.active = Icon::Select;
                 }
                 Ok(None) => {} // The user canceled the picker; no object is created.
-                Err(message) => self.image_import.show_error(message, ui.ctx(), frame),
+                Err(message) => self.modal.show_notice(format!("Image import: {message}")),
             }
         }
 
@@ -857,17 +857,36 @@ impl eframe::App for DrawCraft {
         }
         self.export.paint(ui, screen, colors);
         // Unsaved-change confirmation is inside DrawCraft, never hidden behind the desktop window.
-        if self.modal.confirmation().is_some() {
+        if let Some(action) = self.modal.confirmation() {
             // Escape cancels without choosing a destructive action.
             let mut choice = ui
                 .ctx()
                 .input(|i| i.key_pressed(egui::Key::Escape))
                 .then_some(3);
-            egui::Window::new("Unsaved drawing")
-                .collapsible(false)
-                .resizable(false)
-                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-                .show(ui.ctx(), |ui| {
+            let overwrite = match action {
+                FileAction::SaveTo(path) => Some(path.display().to_string()),
+                _ => None,
+            };
+            egui::Window::new(if overwrite.is_some() {
+                "Replace drawing?"
+            } else {
+                "Unsaved drawing"
+            })
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ui.ctx(), |ui| {
+                if let Some(path) = overwrite {
+                    ui.label(format!("Replace {path}?"));
+                    ui.horizontal(|ui| {
+                        if ui.button("Replace").clicked() {
+                            choice = Some(1);
+                        }
+                        if ui.button("Cancel").clicked() {
+                            choice = Some(3);
+                        }
+                    });
+                } else {
                     ui.label("Save changes before leaving this drawing?");
                     ui.horizontal(|ui| {
                         if ui.button("Save").clicked() {
@@ -880,7 +899,8 @@ impl eframe::App for DrawCraft {
                             choice = Some(3);
                         }
                     });
-                });
+                }
+            });
             if let Some(choice) = choice {
                 self.resolve_file_confirmation(choice, ui.ctx());
             }
@@ -1024,6 +1044,16 @@ impl DrawCraft {
         let Some(action) = self.modal.take_confirmation() else {
             return;
         };
+        if matches!(action, FileAction::SaveTo(_)) {
+            if choice == 1 {
+                self.start_file_worker(action, ctx);
+            } else {
+                // Canceling a normalized replacement leaves the old file and
+                // the live text draft untouched, including a pending leave.
+                self.after_save = None;
+            }
+            return;
+        }
         if choice == 1 {
             self.after_save = Some(action);
             self.start_file_action(FileAction::Save, ctx);
@@ -1049,6 +1079,9 @@ impl DrawCraft {
         ctx: &egui::Context,
     ) {
         match result {
+            Ok(Some(FileResult::ConfirmSaveDestination(path))) => {
+                self.modal = ModalState::Confirm(FileAction::SaveTo(path));
+            }
             Ok(Some(FileResult::SaveDestination(path))) => {
                 // A confirmed chooser result is the first time we commit
                 // the editor and capture pixels/data for the write worker.
@@ -2216,6 +2249,44 @@ mod stability_ui_consistency_tests {
         app.shape_canvas
             .insert_library_at(&marker_scene(), screen, screen.center())
             .unwrap();
+    }
+
+    #[test]
+    fn normalized_save_requires_explicit_replacement_and_preserves_cancelled_work() {
+        let dir = NativeOpenTestDir::new("normalized-save");
+        let path = dir.0.join("chosen.drawcraft");
+        let old = marker_scene();
+        drawcraft_storage::save(&path, &old).unwrap();
+        assert!(native_dialogs::needs_replace_confirmation(
+            &dir.0.join("chosen"),
+            &path
+        ));
+        let ctx = egui::Context::default();
+        let mut app = DrawCraft::default();
+        app.shape_canvas.open_document(old.clone()).unwrap();
+        app.files.saved(path.clone(), old.clone());
+        edit_open_document(&mut app);
+        let edited = app.shape_canvas.document_scene().clone();
+        app.after_save = Some(FileAction::New);
+        app.apply_file_result(
+            Ok(Some(FileResult::ConfirmSaveDestination(path.clone()))),
+            &ctx,
+        );
+        assert!(matches!(app.modal.confirmation(), Some(FileAction::SaveTo(p)) if p == &path));
+        assert_eq!(drawcraft_storage::load(&path).unwrap(), old);
+        app.resolve_file_confirmation(3, &ctx);
+        assert!(!app.files.busy() && app.after_save.is_none());
+        assert_eq!(app.shape_canvas.document_scene(), &edited);
+        assert_eq!(drawcraft_storage::load(&path).unwrap(), old);
+        app.apply_file_result(
+            Ok(Some(FileResult::ConfirmSaveDestination(path.clone()))),
+            &ctx,
+        );
+        app.resolve_file_confirmation(1, &ctx);
+        let result = wait_file_worker(&mut app);
+        app.apply_file_result(result, &ctx);
+        assert_eq!(drawcraft_storage::load(&path).unwrap(), edited);
+        assert!(!app.files.dirty(app.shape_canvas.document_scene()));
     }
 
     /// A dirty, named drawing remains editable if the user cancels or the

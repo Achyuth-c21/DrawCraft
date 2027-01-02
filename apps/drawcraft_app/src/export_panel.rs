@@ -8,6 +8,18 @@ use std::{
     sync::mpsc::{self, Receiver, TryRecvError},
 };
 
+/// Native chooser success may still require explicit confirmation if the
+/// extension changed the destination. Preserve the chosen options through it.
+struct ExportRequest {
+    path: PathBuf,
+    format: Format,
+    options: Options,
+}
+enum ExportResult {
+    Saved,
+    ConfirmReplace(ExportRequest),
+}
+
 /// A transient export snapshot, cached preview and background native save dialog.
 #[derive(Default)]
 pub(super) struct ExportPanel {
@@ -17,7 +29,8 @@ pub(super) struct ExportPanel {
     preview: Option<egui::TextureHandle>,
     // Visual options and the actual preview allocation width.
     preview_key: Option<(bool, bool, u32)>,
-    pending: Option<Receiver<Result<Option<PathBuf>, String>>>,
+    pending: Option<Receiver<Result<Option<ExportResult>, String>>>,
+    overwrite: Option<ExportRequest>,
     notice: Option<String>,
     dialogs: super::native_dialogs::NativeDialogs,
 }
@@ -32,6 +45,7 @@ impl ExportPanel {
         self.preview = None;
         self.preview_key = None;
         self.notice = None;
+        self.overwrite = None;
         self.options = Options::default();
     }
     pub(super) fn set_dialogs(&mut self, dialogs: super::native_dialogs::NativeDialogs) {
@@ -39,7 +53,7 @@ impl ExportPanel {
     }
     /// Keep the file picker and encoding off the UI thread; canceling is harmless.
     fn start(&mut self, format: Format, ctx: &egui::Context) {
-        if self.pending.is_some() {
+        if self.pending.is_some() || self.overwrite.is_some() {
             return;
         }
         let Some(scene) = self.scene.clone() else {
@@ -74,27 +88,42 @@ impl ExportPanel {
                     return Ok(None);
                 };
                 let path = drawcraft_export::export_path(&chosen, format);
-                // A changed extension may point to a file the picker did not confirm.
-                if chosen != path
-                    && path.exists()
-                    && dialogs
-                        .message
-                        .clone()
-                        .set_title("Replace exported image?")
-                        .set_description(format!("Replace {}?", path.display()))
-                        .set_buttons(rfd::MessageButtons::YesNo)
-                        .show()
-                        != rfd::MessageDialogResult::Yes
-                {
-                    return Ok(None);
+                if super::native_dialogs::needs_replace_confirmation(&chosen, &path) {
+                    return Ok(Some(ExportResult::ConfirmReplace(ExportRequest {
+                        path,
+                        format,
+                        options: opts,
+                    })));
                 }
                 drawcraft_export::save(&path, &scene, format, opts)?;
-                Ok(Some(path))
+                Ok(Some(ExportResult::Saved))
             })();
             let _ = tx.send(result);
             ctx.request_repaint();
         });
     }
+    fn resolve_overwrite(&mut self, replace: bool, ctx: &egui::Context) {
+        let Some(request) = self.overwrite.take() else {
+            return;
+        };
+        if !replace {
+            return;
+        }
+        let Some(scene) = self.scene.clone() else {
+            return;
+        };
+        let (tx, rx) = mpsc::channel();
+        self.pending = Some(rx);
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let result =
+                drawcraft_export::save(&request.path, &scene, request.format, request.options)
+                    .map(|_| Some(ExportResult::Saved));
+            let _ = tx.send(result);
+            ctx.request_repaint();
+        });
+    }
+
     fn poll(&mut self) {
         if let Some(rx) = &self.pending {
             let result = match rx.try_recv() {
@@ -106,9 +135,13 @@ impl ExportPanel {
             self.notice = match result {
                 // A confirmed write completes the export workflow; keeping the preview open
                 // with a saved-path notice previously forced the user to dismiss it again.
-                Ok(Some(_)) => {
+                Ok(Some(ExportResult::Saved)) => {
                     self.scene = None;
                     self.preview = None;
+                    None
+                }
+                Ok(Some(ExportResult::ConfirmReplace(request))) => {
+                    self.overwrite = Some(request);
                     None
                 }
                 // Cancellation and write errors keep the selection and options available to retry.
@@ -125,6 +158,32 @@ impl ExportPanel {
             return;
         };
         let ctx = ui.ctx().clone();
+        if let Some(request) = &self.overwrite {
+            // This owned confirmation cannot be hidden behind the desktop
+            // window. No export controls or document gestures run underneath.
+            let mut choice = ui
+                .input(|i| i.key_pressed(egui::Key::Escape))
+                .then_some(false);
+            egui::Window::new("Replace exported image?")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(&ctx, |ui| {
+                    ui.label(format!("Replace {}?", request.path.display()));
+                    ui.horizontal(|ui| {
+                        if ui.button("Replace").clicked() {
+                            choice = Some(true);
+                        }
+                        if ui.button("Cancel").clicked() {
+                            choice = Some(false);
+                        }
+                    });
+                });
+            if let Some(replace) = choice {
+                self.resolve_overwrite(replace, &ctx);
+            }
+            return;
+        }
         if self.pending.is_none() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.scene = None;
             return;
@@ -673,7 +732,7 @@ mod tests {
         for result in [
             Ok(None),
             Err("Unable to write".into()),
-            Ok(Some(PathBuf::from("Test.png"))),
+            Ok(Some(ExportResult::Saved)),
         ] {
             let success = matches!(&result, Ok(Some(_)));
             let (tx, rx) = mpsc::channel();
@@ -682,6 +741,67 @@ mod tests {
             panel.poll();
             assert_eq!(panel.open(), !success);
             assert!(panel.pending.is_none());
+        }
+    }
+
+    #[test]
+    fn normalized_export_requires_explicit_replacement() {
+        let dir =
+            std::env::temp_dir().join(format!("drawcraft-export-confirm-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+        let chosen = dir.join("old");
+        let path = drawcraft_export::export_path(&chosen, Format::Png);
+        std::fs::write(&path, b"original image").unwrap();
+        assert!(super::super::native_dialogs::needs_replace_confirmation(
+            &chosen, &path
+        ));
+        assert!(!super::super::native_dialogs::needs_replace_confirmation(
+            &path, &path
+        ));
+        let mut scene = Scene::default();
+        scene
+            .add_shape(ShapeKind::Rectangle, WorldRect::new(10., 10., 70., 70.))
+            .unwrap();
+        let mut panel = ExportPanel::default();
+        panel.show(scene, "test".into());
+        let ctx = egui::Context::default();
+        for replace in [false, true] {
+            let (tx, rx) = mpsc::channel();
+            panel.pending = Some(rx);
+            tx.send(Ok(Some(ExportResult::ConfirmReplace(ExportRequest {
+                path: path.clone(),
+                format: Format::Png,
+                options: Options::default(),
+            }))))
+            .unwrap();
+            panel.poll();
+            assert_eq!(std::fs::read(&path).unwrap(), b"original image");
+            assert!(panel.open() && panel.overwrite.is_some());
+            panel.resolve_overwrite(replace, &ctx);
+            if replace {
+                let started = std::time::Instant::now();
+                while panel.pending.is_some() {
+                    panel.poll();
+                    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                assert!(!panel.open());
+                assert!(
+                    std::fs::read(&path)
+                        .unwrap()
+                        .starts_with(b"\x89PNG\r\n\x1a\n")
+                );
+            } else {
+                assert!(panel.open() && panel.pending.is_none());
+                assert_eq!(std::fs::read(&path).unwrap(), b"original image");
+            }
         }
     }
 
