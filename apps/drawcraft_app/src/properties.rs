@@ -533,35 +533,7 @@ impl PropertiesPanel {
             y += 39.;
             label(ui, Pos2::new(left, y + 16.), "Font style", colors.text, 12.);
             let r = control_rect(rect, y, 0, 1);
-            // Bundled and generic families all retain native Parley fallback.
-            ui.scope_builder(egui::UiBuilder::new().max_rect(r), |ui| {
-                egui::ComboBox::from_id_salt("font-family")
-                    .width(132.)
-                    .selected_text(match style.text.family {
-                        TextFamily::Inter => "Inter",
-                        TextFamily::Serif => "Serif",
-                        TextFamily::Monospace => "Monospace",
-                        TextFamily::RougeScript => "Rouge Script",
-                        TextFamily::Agbalumo => "Agbalumo",
-                        TextFamily::Chewy => "Chewy",
-                        TextFamily::Montez => "Montez",
-                        TextFamily::PlaywriteEs => "Playwrite ES",
-                    })
-                    .show_ui(ui, |ui| {
-                        for (family, name) in [
-                            (TextFamily::Inter, "Inter"),
-                            (TextFamily::Serif, "Serif"),
-                            (TextFamily::Monospace, "Monospace"),
-                            (TextFamily::RougeScript, "Rouge Script"),
-                            (TextFamily::Agbalumo, "Agbalumo"),
-                            (TextFamily::Chewy, "Chewy"),
-                            (TextFamily::Montez, "Montez"),
-                            (TextFamily::PlaywriteEs, "Playwrite ES"),
-                        ] {
-                            ui.selectable_value(&mut style.text.family, family, name);
-                        }
-                    });
-            });
+            font_family_selector(ui, r, colors, &mut style.text.family);
             y += 39.;
             label(ui, Pos2::new(left, y + 16.), "Alignment", colors.text, 12.);
             for (i, align) in [TextAlign::Left, TextAlign::Center, TextAlign::Right]
@@ -894,6 +866,114 @@ fn opacity_slider(ui: &mut egui::Ui, r: Rect, opacity: &mut u8) -> egui::Respons
     .inner
 }
 
+// The approved FigCraft text-properties control is the same 132×32 rounded
+// tile as the other controls, with a centered family name and no arrow.
+// Keep egui's native popup lifecycle, focus and keyboard handling.
+fn font_family_selector(ui: &mut egui::Ui, rect: Rect, colors: Palette, family: &mut TextFamily) {
+    const FAMILIES: [TextFamily; 8] = [
+        TextFamily::Inter,
+        TextFamily::Serif,
+        TextFamily::Monospace,
+        TextFamily::RougeScript,
+        TextFamily::Agbalumo,
+        TextFamily::Chewy,
+        TextFamily::Montez,
+        TextFamily::PlaywriteEs,
+    ];
+    // Exhaustive naming avoids a runtime assertion if a font variant is added.
+    let label = |family| match family {
+        TextFamily::Inter => "Inter",
+        TextFamily::Serif => "Serif",
+        TextFamily::Monospace => "Monospace",
+        TextFamily::RougeScript => "Rouge Script",
+        TextFamily::Agbalumo => "Agbalumo",
+        TextFamily::Chewy => "Chewy",
+        TextFamily::Montez => "Montez",
+        TextFamily::PlaywriteEs => "Playwrite ES",
+    };
+    let name = label(*family);
+    let id = ui.scope_id().with(("properties", "font-family"));
+    let response = ui.interact(rect, id, Sense::click());
+    let popup_id = id.with("popup");
+    let open = egui::Popup::is_id_open(ui.ctx(), popup_id);
+    response.widget_info(|| {
+        let mut info =
+            egui::WidgetInfo::labeled(egui::Role::ComboBox, ui.is_enabled(), "Font style");
+        info.current_text_value = Some(name.to_owned());
+        info
+    });
+    ui.painter().rect(
+        rect,
+        8.,
+        if open || response.hovered() {
+            colors.active
+        } else {
+            colors.button
+        },
+        if open || response.has_focus() {
+            Stroke::new(1., colors.active_border)
+        } else {
+            Stroke::NONE
+        },
+        StrokeKind::Inside,
+    );
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        name,
+        FontId::proportional(12.),
+        colors.text,
+    );
+
+    // Reuse the popup's native viewport placement and scroll its rows on a short
+    // viewport. Its own memory ID keeps the existing canvas/shortcut gates intact.
+    let max_height = (ui.ctx().content_rect().height() - 32.).clamp(32., 280.);
+    egui::Popup::menu(&response)
+        .id(popup_id)
+        .width(rect.width())
+        .frame(
+            egui::Frame::popup(ui.style())
+                .fill(colors.panel)
+                .stroke(Stroke::new(1., colors.border))
+                .corner_radius(8.)
+                .inner_margin(4),
+        )
+        .show(|ui| {
+            ui.spacing_mut().item_spacing.y = 3.;
+            egui::ScrollArea::vertical()
+                .max_height(max_height)
+                .show(ui, |ui| {
+                    let width = rect.width() - 10.;
+                    let visuals = &mut ui.visuals_mut().widgets;
+                    for widget in [
+                        &mut visuals.inactive,
+                        &mut visuals.hovered,
+                        &mut visuals.active,
+                    ] {
+                        widget.corner_radius = CornerRadius::same(8);
+                        widget.fg_stroke.color = colors.text;
+                    }
+                    visuals.hovered.weak_bg_fill = colors.active;
+                    visuals.active.weak_bg_fill = colors.active;
+                    ui.visuals_mut().selection.bg_fill = colors.active;
+                    ui.visuals_mut().selection.stroke = Stroke::new(1., colors.active_border);
+                    for candidate in FAMILIES {
+                        let row = egui::Button::selectable(
+                            *family == candidate,
+                            egui::RichText::new(label(candidate))
+                                .size(12.)
+                                .color(colors.text),
+                        )
+                        .corner_radius(8.);
+                        if ui.add_sized(Vec2::new(width, 28.), row).clicked() {
+                            *family = candidate;
+                            ui.close();
+                        }
+                    }
+                });
+        });
+}
+
 fn step(
     ui: &mut egui::Ui,
     rect: Rect,
@@ -1086,6 +1166,82 @@ mod tests {
             );
             assert!(panel.font_step_anchor.is_none());
         }
+    }
+
+    #[test]
+    fn font_selector_matches_tile_and_retains_native_popup_selection() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800., 600.));
+        let rect = Rect::from_min_size(Pos2::new(100., 100.), Vec2::new(132., 32.));
+        let palette = Palette::new(false);
+        let mut family = TextFamily::Inter;
+        let mut id = egui::Id::NULL;
+        let mut run = |family: &mut TextFamily, events: Vec<egui::Event>| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    focused: true,
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    id = ui.scope_id().with(("properties", "font-family"));
+                    font_family_selector(ui, rect, palette, family);
+                },
+            );
+            out.textures_delta.clear();
+            out.shapes
+        };
+        let click = |pos, pressed| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+        let shapes = run(&mut family, vec![]);
+        assert!(shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
+            if r.rect == rect && r.fill == palette.button && r.corner_radius == CornerRadius::same(8))),
+            "the selector must use the approved control geometry and palette");
+        run(&mut family, click(rect.center(), true));
+        run(&mut family, click(rect.center(), false));
+        let shapes = run(&mut family, vec![]);
+        assert!(egui::Popup::is_any_open(&ctx));
+        let chewy = shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == "Chewy" => {
+                    Some(t.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .expect("the native popup shows Chewy");
+        run(&mut family, click(chewy, true));
+        run(&mut family, click(chewy, false));
+        run(&mut family, vec![]);
+        assert_eq!(family, TextFamily::Chewy);
+        assert!(!egui::Popup::is_any_open(&ctx));
+        run(&mut family, click(rect.center(), true));
+        run(&mut family, click(rect.center(), false));
+        run(&mut family, vec![]);
+        assert!(egui::Popup::is_any_open(&ctx));
+        run(
+            &mut family,
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(!egui::Popup::is_any_open(&ctx));
+        assert_eq!(family, TextFamily::Chewy);
+        assert_ne!(id, egui::Id::NULL);
     }
 
     /// The object-wide opacity rail must keep a held gesture render-only,
