@@ -22,7 +22,7 @@ mod files;
 #[command(
     name = "drawcraft-cli",
     version,
-    about = "Create, edit, inspect and export DrawCraft drawings"
+    about = "Create, edit, inspect, recover and export DrawCraft drawings"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -37,6 +37,9 @@ enum Command {
         #[arg(long)]
         force: bool,
     },
+    /// Recover a complete staged .drawcraft-PID-ID.tmp into a fresh file.
+    /// The original staged file is retained; existing destination files are never replaced.
+    Recover { staged: PathBuf, file: PathBuf },
     /// Show objects, stable IDs, bounds, text, groups and appearance.
     #[command(alias = "list")]
     Inspect { file: PathBuf },
@@ -498,6 +501,11 @@ fn run(cli: Cli) -> Result<(), String> {
             drop(lock);
             // Report the requested path after successful publication, not before it.
             report_committed(|out| writeln!(out, "created {}", path.display()));
+        }
+        Command::Recover { staged, file } => {
+            let output = files::destination(&drawcraft_storage::native_path(&file))?;
+            drawcraft_storage::recover_staged_document(&staged, &output)?;
+            report_committed(|out| writeln!(out, "recovered {}", output.display()));
         }
         Command::Inspect { file } => {
             let scene = drawcraft_storage::load(&file)?;

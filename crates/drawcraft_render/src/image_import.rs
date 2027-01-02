@@ -2,7 +2,6 @@
 
 use drawcraft_scene::{ImageAsset, Shape};
 use std::{
-    fs::File,
     io::{Cursor, Read},
     path::Path,
 };
@@ -40,7 +39,16 @@ pub fn load_image(path: &Path) -> Result<ImportedImage, String> {
     {
         return Err("Not a regular image file".into());
     }
-    let file = File::open(path).map_err(|e| format!("Could not open image: {e}"))?;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options
+        .open(path)
+        .map_err(|e| format!("Could not open image: {e}"))?;
     if !file
         .metadata()
         .map_err(|e| format!("Could not inspect image: {e}"))?

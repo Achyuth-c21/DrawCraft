@@ -36,13 +36,7 @@ pub fn existing_drawing(path: &Path) -> Result<PathBuf, String> {
 /// Lock a stable sibling entry, not the drawing inode that atomic replacement changes.
 /// Empty lock files persist under a hidden directory; the OS releases the lock on process exit.
 pub fn lock_drawing(path: &Path) -> Result<File, String> {
-    let parent = path.parent().ok_or("Drawing has no parent")?;
-    let name = path.file_name().ok_or("Drawing has no name")?;
-    // A stable separate inode is necessary because atomic save replaces the drawing inode.
-    let directory = parent.join(".drawcraft-locks");
-    fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
-    // Use the storage layer's stable-file lock policy for both drawing and Library writes.
-    drawcraft_storage::try_lock_file(&directory.join(name))
+    drawcraft_storage::lock_drawing(path)
 }
 
 /// Check directory entries without following symlinks (even broken shortcuts exist).

@@ -10,6 +10,7 @@ name = "drawcraft"
 path = "src/main.rs"
 
 [dependencies]
+base64 = "=0.22.1"
 eframe.workspace = true
 egui.workspace = true
 wgpu.workspace = true

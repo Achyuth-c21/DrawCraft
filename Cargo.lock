@@ -1001,6 +1001,7 @@ checksum = "d8b14ccef22fc6f5a8f4d7d768562a182c04ce9a3b3157b91390b52ddfdf1a76"
 name = "drawcraft_app"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "drawcraft_engine",
  "drawcraft_export",
  "drawcraft_math",
@@ -1067,6 +1068,7 @@ dependencies = [
  "drawcraft_math",
  "drawcraft_scene",
  "image",
+ "libc",
  "parley",
  "resvg",
  "skrifa",
@@ -1091,6 +1093,7 @@ version = "0.1.0"
 dependencies = [
  "ciborium",
  "drawcraft_scene",
+ "libc",
  "serde",
 ]
 

@@ -140,14 +140,26 @@ mod stability_image_validation_tests {
 }
 
 /// Lossless packed hex is more compact than a JSON array of decimal byte values.
-/// Keep the existing lossless pixel representation independent of the native document codec.
+/// Binary codecs store the original lossless bytes. Human-readable serializers and legacy hex inputs retain their existing compatible representation.
 mod hex_pixels {
-    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+    use serde::{
+        Deserializer, Serializer,
+        de::{Error, Visitor},
+    };
     use std::sync::Arc;
 
     pub(super) fn serialize<S: Serializer>(pixels: &Arc<Vec<u8>>, s: S) -> Result<S::Ok, S::Error> {
+        if !s.is_human_readable() {
+            return s.serialize_bytes(pixels);
+        }
         const HEX: &[u8; 16] = b"0123456789abcdef";
-        let mut out = String::with_capacity(pixels.len() * 2);
+        let capacity = pixels
+            .len()
+            .checked_mul(2)
+            .ok_or_else(|| serde::ser::Error::custom("image hex length overflow"))?;
+        let mut out = String::new();
+        out.try_reserve_exact(capacity)
+            .map_err(serde::ser::Error::custom)?;
         for &byte in pixels.iter() {
             out.push(HEX[(byte >> 4) as usize] as char);
             out.push(HEX[(byte & 15) as usize] as char);
@@ -155,13 +167,49 @@ mod hex_pixels {
         s.serialize_str(&out)
     }
 
+    const MAX_BYTES: usize = 32 * 1024 * 1024 * 4;
     pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Arc<Vec<u8>>, D::Error> {
-        // The deserializer already owns the hex string. Reuse that allocation
-        // instead of allocating a second full decoded-image buffer alongside it.
-        let mut pixels = String::deserialize(d)?.into_bytes();
+        struct Pixels;
+        impl<'de> Visitor<'de> for Pixels {
+            type Value = Arc<Vec<u8>>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("native image bytes or legacy hexadecimal pixels")
+            }
+            fn visit_byte_buf<E: Error>(self, pixels: Vec<u8>) -> Result<Self::Value, E> {
+                if pixels.len() > MAX_BYTES {
+                    return Err(E::custom("invalid image payload length"));
+                }
+                Ok(Arc::new(pixels))
+            }
+            fn visit_bytes<E: Error>(self, bytes: &[u8]) -> Result<Self::Value, E> {
+                if bytes.len() > MAX_BYTES {
+                    return Err(E::custom("invalid image payload length"));
+                }
+                let mut pixels = Vec::new();
+                pixels.try_reserve_exact(bytes.len()).map_err(E::custom)?;
+                pixels.extend_from_slice(bytes);
+                Ok(Arc::new(pixels))
+            }
+            fn visit_string<E: Error>(self, hex: String) -> Result<Self::Value, E> {
+                decode_hex(hex.into_bytes())
+            }
+            fn visit_str<E: Error>(self, hex: &str) -> Result<Self::Value, E> {
+                if hex.len() > MAX_BYTES * 2 {
+                    return Err(E::custom("invalid image payload length"));
+                }
+                let mut bytes = Vec::new();
+                bytes.try_reserve_exact(hex.len()).map_err(E::custom)?;
+                bytes.extend_from_slice(hex.as_bytes());
+                decode_hex(bytes)
+            }
+        }
+        d.deserialize_any(Pixels)
+    }
+    fn decode_hex<E: Error>(mut pixels: Vec<u8>) -> Result<Arc<Vec<u8>>, E> {
+        // Reuse the deserializer's owned string allocation for legacy v1.
         // Reject odd lengths and oversized input before decoding.
-        if pixels.len() % 2 != 0 || pixels.len() > 32 * 1024 * 1024 * 8 {
-            return Err(D::Error::custom("invalid image payload length"));
+        if !pixels.len().is_multiple_of(2) || pixels.len() > MAX_BYTES * 2 {
+            return Err(E::custom("invalid image payload length"));
         }
         let nibble = |b: u8| match b {
             b'0'..=b'9' => Some(b - b'0'),
@@ -174,9 +222,8 @@ mod hex_pixels {
         for i in 0..decoded_len {
             // Reading two input bytes before writing one earlier byte cannot
             // overwrite any unread pair, including when i == 0.
-            let a = nibble(pixels[2 * i]).ok_or_else(|| D::Error::custom("invalid image hex"))?;
-            let b =
-                nibble(pixels[2 * i + 1]).ok_or_else(|| D::Error::custom("invalid image hex"))?;
+            let a = nibble(pixels[2 * i]).ok_or_else(|| E::custom("invalid image hex"))?;
+            let b = nibble(pixels[2 * i + 1]).ok_or_else(|| E::custom("invalid image hex"))?;
             pixels[i] = a * 16 + b;
         }
         pixels.truncate(decoded_len);

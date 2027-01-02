@@ -308,7 +308,7 @@ mod tests {
         // Embedded export metadata must contain exactly the new native binary document,
         // not merely a named text chunk with obsolete JSON data.
         let native_bytes = drawcraft_storage::encode(&scene).unwrap();
-        assert!(native_bytes.starts_with(b"DRAWCBR\0"));
+        assert!(native_bytes.starts_with(b"DRAWCB2\0"));
         assert_eq!(
             STANDARD
                 .decode(&reader.info().uncompressed_latin1_text[0].text)

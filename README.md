@@ -233,10 +233,13 @@ The Linux package builders, verification process, and distribution matrix are do
 ## Documents and privacy
 
 Drawings are stored locally in DrawCraft's native versioned CBOR format. CBOR is a
-binary serialization format, **not encryption**. Older JSON prototype files and
-Excalidraw files are not compatible with the version-1 CBOR document format. The Library stores
-reusable editable scene fragments locally. Keep backups of important documents;
-undo history is session-based and the CLI does not synchronize open GUI sessions.
+binary serialization format, **not encryption**. Version 2 stores images as native byte
+strings and includes a CRC32C integrity checksum. Existing version-1 CBOR drawings and
+libraries remain readable; older DrawCraft builds cannot open newly saved version-2 files.
+Older JSON prototype files and Excalidraw files are not compatible. The Library stores
+reusable editable scene fragments locally. Keep backups of important documents.
+Desktop and CLI share writer locks; a stale desktop save refuses to overwrite external
+changes. This is not live synchronization, and undo history remains session-based.
 
 ## Roadmap
 

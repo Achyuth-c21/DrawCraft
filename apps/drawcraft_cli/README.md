@@ -65,18 +65,33 @@ drawcraft-cli apply circuit.drawcraft - < edits.tsv
 ```
 
 The command fails without changing the saved file if any operation is invalid.
-The CLI refuses a concurrent CLI write to the same canonical drawing path,
+The CLI and desktop share a writer lock for the same canonical drawing path,
 including forced recreation. An active batch may hold an OS lock while waiting
 for input; retry the rejected command after the first command completes.
 Empty lock files persist in a hidden .drawcraft-locks directory beside drawings;
 the operating system releases actual locks on exit (including after a crash).
-Do not remove the lock directory while CLI commands are running.
+Do not remove the lock directory while CLI commands or desktop saves are running.
 Native document changes are not automatically synchronized with a simultaneously
-open desktop window; close/reopen or coordinate edits explicitly.
+open desktop window; stale named desktop saves refuse to overwrite a changed file.
+Close/reopen or Save As to preserve edits. Version 2 native files use binary image bytes
+and CRC32C; v1 files remain readable, but older builds cannot read newly saved v2 files.
 A completed save remains successful if the output consumer disconnects;
 inspect the drawing before retrying if the new-object acknowledgement was lost. Collaboration,
 persistent undo across CLI invocations, and MCP are not part of this first CLI
 version.
+
+## Recover a complete staged drawing
+
+After an interrupted save, a complete `.drawcraft-PID-ID.tmp` may remain beside
+the original document. Recovery is explicit and validates the staged native
+drawing (including its v2 integrity checksum) before writing a fresh destination:
+
+```sh
+drawcraft-cli recover .drawcraft-12345-0.tmp recovered.drawcraft
+```
+
+The staged file is retained and an existing destination is never overwritten.
+Do not delete staged files until you have verified the recovered content.
 
 ## Development
 

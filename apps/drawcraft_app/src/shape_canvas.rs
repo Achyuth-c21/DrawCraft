@@ -26,44 +26,60 @@ pub(super) struct RasterKey {
     hidden_cell: Option<(u64, usize, usize)>,
 }
 
-// egui exposes system clipboard text, not arbitrary application MIME payloads.
-// A marked hex encoding retains the existing binary format without a new dependency.
-const CLIPBOARD_PREFIX: &str = "DrawCraft-CBOR-1:";
+// egui exposes text clipboard transport, not arbitrary native MIME bytes.
+// Use compact base64 for new data; the previous hexadecimal prefix stays readable.
+const CLIPBOARD_PREFIX: &str = "DrawCraft-CBOR-2:";
+const LEGACY_CLIPBOARD_PREFIX: &str = "DrawCraft-CBOR-1:";
 
 fn encode_clipboard(scene: &drawcraft_scene::Scene) -> Result<String, String> {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
     let bytes = drawcraft_storage::encode(scene)?;
     let mut text = String::from(CLIPBOARD_PREFIX);
-    text.try_reserve(bytes.len().checked_mul(2).ok_or("Clipboard too large")?)
+    let needed = base64::encoded_len(bytes.len(), true).ok_or("Clipboard too large")?;
+    text.try_reserve_exact(needed)
         .map_err(|_| "Not enough memory for clipboard".to_owned())?;
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    for b in bytes {
-        text.push(HEX[(b >> 4) as usize] as char);
-        text.push(HEX[(b & 15) as usize] as char);
-    }
+    STANDARD.encode_string(&bytes, &mut text);
     Ok(text)
 }
 
-/// Unrelated clipboard text is not a drawing; malformed marked data is rejected.
+/// Unrelated clipboard text isn't a drawing. Both supported transports must
+/// pass native decoding, including the version-two integrity checksum.
 fn decode_clipboard(text: &str) -> Result<Option<drawcraft_scene::Scene>, String> {
-    let Some(payload) = text.strip_prefix(CLIPBOARD_PREFIX) else {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let bytes = if let Some(payload) = text.strip_prefix(CLIPBOARD_PREFIX) {
+        let maximum = (payload.len() / 4)
+            .checked_add(1)
+            .and_then(|n| n.checked_mul(3))
+            .ok_or("Clipboard too large")?;
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(maximum)
+            .map_err(|_| "Not enough memory for clipboard".to_owned())?;
+        STANDARD
+            .decode_vec(payload, &mut bytes)
+            .map_err(|_| "Invalid DrawCraft clipboard data".to_owned())?;
+        bytes
+    } else if let Some(payload) = text.strip_prefix(LEGACY_CLIPBOARD_PREFIX) {
+        if !payload.len().is_multiple_of(2) {
+            return Err("Invalid DrawCraft clipboard data".into());
+        }
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(payload.len() / 2)
+            .map_err(|_| "Not enough memory for clipboard".to_owned())?;
+        for pair in payload.as_bytes().as_chunks::<2>().0 {
+            let high = (pair[0] as char)
+                .to_digit(16)
+                .ok_or("Invalid DrawCraft clipboard data")?;
+            let low = (pair[1] as char)
+                .to_digit(16)
+                .ok_or("Invalid DrawCraft clipboard data")?;
+            bytes.push((high * 16 + low) as u8);
+        }
+        bytes
+    } else {
         return Ok(None);
     };
-    if !payload.len().is_multiple_of(2) {
-        return Err("Invalid DrawCraft clipboard data".into());
-    }
-    let mut bytes = Vec::new();
-    bytes
-        .try_reserve_exact(payload.len() / 2)
-        .map_err(|_| "Not enough memory for clipboard".to_owned())?;
-    for pair in payload.as_bytes().as_chunks::<2>().0 {
-        let high = (pair[0] as char)
-            .to_digit(16)
-            .ok_or("Invalid DrawCraft clipboard data")?;
-        let low = (pair[1] as char)
-            .to_digit(16)
-            .ok_or("Invalid DrawCraft clipboard data")?;
-        bytes.push((high * 16 + low) as u8);
-    }
     drawcraft_storage::decode(&bytes).map(Some)
 }
 
@@ -3204,6 +3220,31 @@ mod tests {
         );
         assert!(decode_clipboard("DrawCraft-CBOR-1:zz").is_err());
         assert!(decode_clipboard("DrawCraft-CBOR-1:00").is_err());
+    }
+
+    #[test]
+    fn compact_clipboard_reads_real_legacy_hex_and_rejects_corruption() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        let legacy =
+            include_bytes!("../../../crates/drawcraft_storage/tests/fixtures/legacy-v1.drawcraft");
+        let hex = legacy
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+        let old = format!("{LEGACY_CLIPBOARD_PREFIX}{hex}");
+        let scene = decode_clipboard(&old).unwrap().unwrap();
+        assert_eq!(scene, drawcraft_storage::decode(legacy).unwrap());
+        let new = encode_clipboard(&scene).unwrap();
+        assert!(new.starts_with(CLIPBOARD_PREFIX));
+        assert_eq!(decode_clipboard(&new).unwrap().unwrap(), scene);
+        let payload = new.strip_prefix(CLIPBOARD_PREFIX).unwrap();
+        let mut bytes = STANDARD.decode(payload).unwrap();
+        assert!(payload.len() < bytes.len() * 2);
+        *bytes.last_mut().unwrap() ^= 1;
+        assert!(
+            decode_clipboard(&format!("{CLIPBOARD_PREFIX}{}", STANDARD.encode(bytes))).is_err()
+        );
+        assert!(decode_clipboard("DrawCraft-CBOR-2:!").is_err());
     }
 
     /// Both deletion keys use the same group-aware history command as the context menu.

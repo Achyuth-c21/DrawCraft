@@ -39,8 +39,8 @@ pub fn load(path: &Path) -> Result<Vec<LibraryItem>, String> {
     if !path.try_exists().map_err(|e| e.to_string())? {
         return Ok(Vec::new());
     }
-    let catalog: Catalog = read_native(path)?;
-    if catalog.format != "drawcraft-library" || catalog.version != VERSION {
+    let (catalog, frame_version): (Catalog, u32) = read_native(path)?;
+    if catalog.format != "drawcraft-library" || catalog.version != frame_version {
         return Err("Unsupported Library format or version".into());
     }
     validate(&catalog.items)?;

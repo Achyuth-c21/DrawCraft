@@ -1,6 +1,7 @@
 //! Native DrawCraft files: versioned CBOR, validated loading and atomic saving.
 use drawcraft_scene::Scene;
 // The reusable-object catalog has its own versioned envelope.
+mod integrity;
 pub mod library;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
@@ -11,10 +12,12 @@ use std::{
 };
 
 /// File version is independent of the app version.
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
+const LEGACY_VERSION: u32 = 1;
 const FORMAT: &str = "drawcraft";
 // A fixed binary signature distinguishes native files from textual prototypes.
-const HEADER: &[u8; 8] = b"DRAWCBR\0";
+const LEGACY_HEADER: &[u8; 8] = b"DRAWCBR\0";
+const HEADER: &[u8; 8] = b"DRAWCB2\0";
 static TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
 /// The borrowed envelope avoids cloning the document during serialization.
@@ -76,6 +79,39 @@ pub fn save(path: &Path, scene: &Scene) -> Result<(), String> {
 pub fn save_new(path: &Path, scene: &Scene) -> Result<(), String> {
     // A new CLI drawing must not overwrite a file created after the preliminary check.
     save_document(path, scene, false)
+}
+
+/// Recover a complete staged native drawing into a distinct, new file.
+/// The original staged bytes are never removed or modified, and an existing
+/// destination cannot be replaced. Recovery is explicit, never startup cleanup.
+pub fn recover_staged_document(staged: &Path, destination: &Path) -> Result<(), String> {
+    let name = staged
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or("Choose a DrawCraft staged file")?;
+    let parts = name
+        .strip_prefix(".drawcraft-")
+        .and_then(|n| n.strip_suffix(".tmp"))
+        .and_then(|n| n.split_once('-'));
+    if !parts.is_some_and(|(pid, id)| {
+        !pid.is_empty()
+            && !id.is_empty()
+            && pid.bytes().all(|c| c.is_ascii_digit())
+            && id.bytes().all(|c| c.is_ascii_digit())
+    }) {
+        return Err("Choose a .drawcraft-PID-ID.tmp staged drawing".into());
+    }
+    if !fs::symlink_metadata(staged)
+        .map_err(|e| e.to_string())?
+        .is_file()
+    {
+        return Err("Staged drawing is not a regular file".into());
+    }
+    let scene = load(staged)?;
+    let lock = lock_drawing(destination)?;
+    let result = save_new(destination, &scene);
+    let _ = lock.unlock();
+    result
 }
 
 /// Keep validation and streaming identical for both replacement and exclusive creation.
@@ -147,7 +183,9 @@ pub fn publish_atomic(temp: &Path, path: &Path, replace: bool) -> Result<(), Str
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.to_string()),
         }
-        return fs::rename(temp, path).map_err(|e| e.to_string());
+        fs::rename(temp, path).map_err(|e| e.to_string())?;
+        sync_published_parent(path);
+        return Ok(());
     }
     // Exclusive link creation fails if any entry exists, closing the check/save race.
     fs::hard_link(temp, path).map_err(|e| {
@@ -160,7 +198,25 @@ pub fn publish_atomic(temp: &Path, path: &Path, replace: bool) -> Result<(), Str
     })?;
     // The destination is already complete; cleanup failure must not report a failed save.
     let _ = fs::remove_file(temp);
+    sync_published_parent(path);
     Ok(())
+}
+
+// Publication is already visible. A directory-sync failure means durability
+// is uncertain, not that an earlier file still exists or a retry is safe.
+fn sync_published_parent(path: &Path) {
+    #[cfg(unix)]
+    {
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        if let Err(error) = File::open(parent).and_then(|dir| dir.sync_all()) {
+            eprintln!("DrawCraft file published; parent directory sync failed: {error}");
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
 }
 
 /// Native exports that require a complete in-memory payload reserve capacity fallibly.
@@ -181,7 +237,51 @@ impl Write for FallibleBuffer {
 /// application size cutoff, determines whether a native save can complete.
 fn write_native(mut writer: impl Write, value: &impl Serialize) -> Result<(), String> {
     writer.write_all(HEADER).map_err(|e| e.to_string())?;
-    ciborium::into_writer(value, writer).map_err(|e| e.to_string())
+    let mut checked = integrity::ChecksumWriter::new(&mut writer);
+    ciborium::into_writer(value, &mut checked).map_err(|e| e.to_string())?;
+    let checksum = checked.checksum();
+    writer
+        .write_all(&checksum.to_be_bytes())
+        .map_err(|e| e.to_string())
+}
+
+/// The same stable sibling lock for desktop and CLI drawing writers.
+/// Canonicalizing the parent makes directory aliases cooperate.
+pub fn lock_drawing(path: &Path) -> Result<File, String> {
+    let name = path.file_name().ok_or("Drawing has no name")?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let directory = parent
+        .canonicalize()
+        .map_err(|e| e.to_string())?
+        .join(".drawcraft-locks");
+    fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
+    if !fs::symlink_metadata(&directory)
+        .map_err(|e| e.to_string())?
+        .is_dir()
+    {
+        return Err("Drawing lock directory is not a regular directory".into());
+    }
+    try_lock_file(&directory.join(name))
+}
+
+/// Desktop saves compare the exact last-opened/saved scene under the same
+/// lock used by CLI edits. A conflict never replaces either version.
+pub fn save_checked(path: &Path, scene: &Scene, expected: Option<&Scene>) -> Result<(), String> {
+    let lock = lock_drawing(path)?;
+    let result = (|| {
+        if let Some(expected) = expected {
+            let actual = load(path).map_err(|e|format!("Drawing changed or disappeared on disk; use Save As to preserve your edits: {e}"))?;
+            if &actual != expected {
+                return Err("Drawing changed on disk; use Save As to preserve your edits".into());
+            }
+        }
+        save(path, scene)
+    })();
+    let _ = lock.unlock();
+    result
 }
 
 /// Acquire a persistent regular lock entry without waiting for another writer.
@@ -195,12 +295,16 @@ pub fn try_lock_file(path: &Path) -> Result<File, String> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.to_string()),
     }
-    let lock = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path)
-        .map_err(|e| e.to_string())?;
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // The actual open is nonblocking even if the directory entry changes
+        // after the metadata guard, and a lock alias is never followed.
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    }
+    let lock = options.open(path).map_err(|e| e.to_string())?;
     // Confirm the actual opened entry is a regular file before locking it.
     if !lock.metadata().map_err(|e| e.to_string())?.is_file() {
         return Err("Write lock is not a regular file".into());
@@ -211,13 +315,21 @@ pub fn try_lock_file(path: &Path) -> Result<File, String> {
 }
 
 /// Stream exactly one native document; reject legacy text, truncation and trailing data.
-fn read_native<T: DeserializeOwned>(path: &Path) -> Result<T, String> {
+fn read_native<T: DeserializeOwned>(path: &Path) -> Result<(T, u32), String> {
     // A named pipe blocks in File::open before a descriptor can be inspected.
     // Reject special paths first, then validate the actual opened descriptor as well.
     if !fs::metadata(path).map_err(|e| e.to_string())?.is_file() {
         return Err("Not a regular DrawCraft file".into());
     }
-    let file = File::open(path).map_err(|e| e.to_string())?;
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Preserve regular file aliases, but never block on a raced FIFO.
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options.open(path).map_err(|e| e.to_string())?;
     let info = file.metadata().map_err(|e| e.to_string())?;
     if !info.is_file() {
         return Err("Not a regular DrawCraft file".into());
@@ -227,20 +339,35 @@ fn read_native<T: DeserializeOwned>(path: &Path) -> Result<T, String> {
 }
 
 /// Validate the same native envelope from files or in-memory clipboard data.
-fn read_native_from<T: DeserializeOwned>(mut reader: impl Read) -> Result<T, String> {
+fn read_native_from<T: DeserializeOwned>(mut reader: impl Read) -> Result<(T, u32), String> {
     let mut header = [0; HEADER.len()];
     reader
         .read_exact(&mut header)
         .map_err(|_| "Missing DrawCraft binary header".to_owned())?;
-    if &header != HEADER {
+    let (document, frame_version) = if &header == LEGACY_HEADER {
+        (
+            ciborium::from_reader(&mut reader).map_err(|e| e.to_string())?,
+            LEGACY_VERSION,
+        )
+    } else if &header == HEADER {
+        let mut checked = integrity::ChecksumReader::new(&mut reader);
+        let document = ciborium::from_reader(&mut checked).map_err(|e| e.to_string())?;
+        let computed = checked.checksum();
+        let mut footer = [0u8; 4];
+        reader
+            .read_exact(&mut footer)
+            .map_err(|_| "Missing DrawCraft integrity checksum".to_owned())?;
+        if u32::from_be_bytes(footer) != computed {
+            return Err("DrawCraft integrity checksum mismatch".into());
+        }
+        (document, VERSION)
+    } else {
         return Err("Not a supported DrawCraft binary file".into());
-    }
-    let document = ciborium::from_reader(&mut reader).map_err(|e| e.to_string())?;
-    // Reject appended bytes rather than silently treating corrupt or concatenated files as valid.
+    };
     if reader.read(&mut [0]).map_err(|e| e.to_string())? != 0 {
         return Err("Unexpected trailing drawing data".into());
     }
-    Ok(document)
+    Ok((document, frame_version))
 }
 
 /// Load the complete editable scene; reject malformed input and unsupported versions.
@@ -254,8 +381,8 @@ pub fn decode(bytes: &[u8]) -> Result<Scene, String> {
 }
 
 /// Both clipboard and disk input must pass version and scene validation.
-fn validate_document(document: LoadedDocument) -> Result<Scene, String> {
-    if document.format != FORMAT || document.version != VERSION {
+fn validate_document((document, frame_version): (LoadedDocument, u32)) -> Result<Scene, String> {
+    if document.format != FORMAT || document.version != frame_version {
         return Err("Unsupported DrawCraft file format or version".into());
     }
     document.scene.validate()?;
@@ -472,7 +599,7 @@ mod tests {
         assert!(fs::read(&path).unwrap().starts_with(HEADER));
         let original = fs::read(&path).unwrap();
         // Mutate valid binary data rather than testing JSON parse failures.
-        let mut value: ciborium::Value = read_native(&path).unwrap();
+        let mut value: ciborium::Value = read_native(&path).unwrap().0;
         *field_mut(&mut value, "version") = ciborium::Value::Integer(999.into());
         write_atomic(&path, &value, true).unwrap(); // Replace the fixture with the next malformed case.
         assert!(load(&path).is_err());
@@ -547,7 +674,7 @@ mod tests {
         assert!(scene.group_shapes(&[a.id, b.id]));
         save(&path, &scene).unwrap();
         assert_eq!(load(&path).unwrap(), scene);
-        let mut invalid: ciborium::Value = read_native(&path).unwrap();
+        let mut invalid: ciborium::Value = read_native(&path).unwrap().0;
         *field_mut(field_mut(&mut invalid, "scene"), "groups") =
             ciborium::Value::Array(vec![ciborium::Value::Array(vec![
                 ciborium::Value::Integer(a.id.into()),
@@ -576,5 +703,280 @@ mod runtime_index_tests {
         assert_eq!(decoded, scene);
         assert_eq!(decoded.take_dirty_objects(), DirtyObjects::All);
         assert_ne!(decoded.object_revision(a.id), scene.object_revision(a.id));
+    }
+}
+
+#[cfg(test)]
+mod phase_six_bench {
+    use super::*;
+    use drawcraft_scene::{ImageAsset, Rect, ShapeKind};
+    use std::{hint::black_box, time::Instant};
+    #[test]
+    #[ignore = "opt-in storage size and native save/open benchmark"]
+    fn measure_native_image_storage() {
+        let mut scene = Scene::default();
+        let image = ImageAsset::from_rgba(1920, 1080, vec![255; 1920 * 1080 * 4]).unwrap();
+        scene
+            .add_image(image, Rect::new(0., 0., 1920., 1080.))
+            .unwrap();
+        for i in 0..2000 {
+            let x = f64::from(i % 80) * 30.;
+            let y = f64::from(i / 80) * 20.;
+            scene
+                .add_text(format!("Label {i}"), Rect::new(x, y, x + 28., y + 18.))
+                .unwrap();
+        }
+        let path = std::env::temp_dir().join(format!(
+            "drawcraft-storage-bench-{}.drawcraft",
+            std::process::id()
+        ));
+        let start = Instant::now();
+        let bytes = encode(&scene).unwrap();
+        let encoded = start.elapsed();
+        let start = Instant::now();
+        assert_eq!(decode(&bytes).unwrap(), scene);
+        let decoded = start.elapsed();
+        let start = Instant::now();
+        save(&path, &scene).unwrap();
+        let saved = start.elapsed();
+        let start = Instant::now();
+        assert_eq!(load(&path).unwrap(), scene);
+        let opened = start.elapsed();
+        let size = fs::metadata(&path).unwrap().len();
+        assert_eq!(size, bytes.len() as u64);
+        fs::remove_file(&path).unwrap();
+        println!(
+            "native bytes {size}; encode {:.3} ms decode {:.3} ms save {:.3} ms open {:.3} ms",
+            encoded.as_secs_f64() * 1000.,
+            decoded.as_secs_f64() * 1000.,
+            saved.as_secs_f64() * 1000.,
+            opened.as_secs_f64() * 1000.
+        );
+        black_box(bytes);
+        // Only the baseline binary writes this tiny v1 fixture when requested.
+        if let Some(path) = std::env::var_os("DRAWCRAFT_V1_FIXTURE") {
+            let mut fixture = Scene::default();
+            let a = fixture
+                .add_image(
+                    ImageAsset::from_rgba(2, 1, vec![255, 0, 0, 255, 0, 128, 255, 128]).unwrap(),
+                    Rect::new(0., 0., 20., 10.),
+                )
+                .unwrap();
+            let b = fixture
+                .add_shape(ShapeKind::Circle, Rect::new(30., 0., 50., 20.))
+                .unwrap();
+            assert!(fixture.group_shapes(&[a.id, b.id]));
+            save_new(Path::new(&path), &fixture).unwrap();
+        }
+    }
+}
+
+#[cfg(test)]
+mod v2_integrity_tests {
+    use super::*;
+    use drawcraft_scene::{ImageAsset, Rect, ShapeKind};
+
+    const LEGACY: &[u8] = include_bytes!("../tests/fixtures/legacy-v1.drawcraft");
+    #[test]
+    fn genuine_v1_image_group_reads_and_v2_round_trip_uses_bytes() {
+        assert!(LEGACY.starts_with(LEGACY_HEADER));
+        let scene = decode(LEGACY).unwrap();
+        assert_eq!(scene.shapes().len(), 2);
+        let image = scene.image(scene.shapes()[0].id).unwrap();
+        assert_eq!(image.pixels(), &[255, 0, 0, 255, 0, 64, 128, 128]);
+        assert_eq!(scene.group_of(scene.shapes()[0].id).unwrap().len(), 2);
+        let bytes = encode(&scene).unwrap();
+        assert!(bytes.starts_with(HEADER));
+        assert_eq!(decode(&bytes).unwrap(), scene);
+        // The stored payload is the actual eight original premultiplied bytes;
+        // legacy only contains their sixteen ASCII hex digits.
+        assert!(
+            bytes
+                .windows(image.pixels().len())
+                .any(|window| window == image.pixels())
+        );
+        assert!(
+            !bytes
+                .windows(16)
+                .any(|window| window == b"ff0000ff00408080")
+        );
+        assert!(bytes.len() < LEGACY.len() + 4);
+    }
+
+    #[test]
+    fn v2_checksum_rejects_valid_looking_pixel_bit_flip_and_bad_footer() {
+        let scene = decode(LEGACY).unwrap();
+        let bytes = encode(&scene).unwrap();
+        let mut bad = bytes.clone();
+        let marker = scene.image(scene.shapes()[0].id).unwrap().pixels();
+        let index = bad
+            .windows(marker.len())
+            .position(|window| window == marker)
+            .unwrap();
+        bad[index + 1] ^= 1;
+        assert!(decode(&bad).unwrap_err().contains("checksum mismatch"));
+        let mut footer = bytes.clone();
+        *footer.last_mut().unwrap() ^= 1;
+        assert!(decode(&footer).unwrap_err().contains("checksum mismatch"));
+        assert!(decode(&bytes[..bytes.len() - 1]).is_err());
+        let mut appended = bytes.clone();
+        appended.push(0);
+        assert!(decode(&appended).is_err());
+        assert_eq!(decode(&bytes).unwrap(), scene);
+    }
+
+    #[test]
+    fn old_library_envelope_and_new_catalog_are_compatible() {
+        // Reuse the exact legacy scene encoded by the old executable.
+        let (document, version): (ciborium::Value, u32) = read_native_from(LEGACY).unwrap();
+        assert_eq!(version, 1);
+        let ciborium::Value::Map(fields) = document else {
+            panic!("legacy envelope");
+        };
+        let scene = fields
+            .into_iter()
+            .find_map(|(key, value)| (key.as_text() == Some("scene")).then_some(value))
+            .unwrap();
+        let item = ciborium::Value::Map(vec![
+            (
+                ciborium::Value::Text("name".into()),
+                ciborium::Value::Text("Legacy".into()),
+            ),
+            (ciborium::Value::Text("scene".into()), scene),
+        ]);
+        let catalog = ciborium::Value::Map(vec![
+            (
+                ciborium::Value::Text("format".into()),
+                ciborium::Value::Text("drawcraft-library".into()),
+            ),
+            (
+                ciborium::Value::Text("version".into()),
+                ciborium::Value::Integer(1.into()),
+            ),
+            (
+                ciborium::Value::Text("items".into()),
+                ciborium::Value::Array(vec![item]),
+            ),
+        ]);
+        let dir = std::env::temp_dir().join(format!("drawcraft-v2-library-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("catalog.drawcraft");
+        let mut bytes = LEGACY_HEADER.to_vec();
+        ciborium::into_writer(&catalog, &mut bytes).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        let old = library::load(&path).unwrap();
+        assert_eq!(old[0].scene, decode(LEGACY).unwrap());
+        let updated = library::update(&path, |items| items[0].name = "Updated".into()).unwrap();
+        assert!(fs::read(&path).unwrap().starts_with(HEADER));
+        assert_eq!(updated, library::load(&path).unwrap());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn cooperating_desktop_cli_save_refuses_stale_baseline_and_lock_contention() {
+        let dir =
+            std::env::temp_dir().join(format!("drawcraft-v2-conflict-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("doc.drawcraft");
+        let original = decode(LEGACY).unwrap();
+        save(&path, &original).unwrap();
+        let mut external = original.clone();
+        external
+            .add_text("CLI change".into(), Rect::new(1., 30., 100., 60.))
+            .unwrap();
+        let mut ours = original.clone();
+        ours.add_shape(ShapeKind::Triangle, Rect::new(10., 50., 40., 80.))
+            .unwrap();
+        let lock = lock_drawing(&path).unwrap();
+        assert!(save_checked(&path, &ours, Some(&original)).is_err());
+        save(&path, &external).unwrap(); // Simulate a CLI edit holding the shared lock.
+        lock.unlock().unwrap();
+        assert!(
+            save_checked(&path, &ours, Some(&original))
+                .unwrap_err()
+                .contains("changed on disk")
+        );
+        assert_eq!(load(&path).unwrap(), external);
+        let copy = dir.join("preserved.drawcraft");
+        save_checked(&copy, &ours, None).unwrap();
+        assert_eq!(load(&copy).unwrap(), ours);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[ignore = "opt-in >512 MiB streaming compatibility and integrity check"]
+    fn large_v2_document_has_no_total_size_cap() {
+        let asset = ImageAsset::from_rgba(4096, 4096, vec![255; 4096 * 4096 * 4]).unwrap();
+        let mut scene = Scene::default();
+        for i in 0..10 {
+            scene
+                .add_image(
+                    asset.clone(),
+                    Rect::new(f64::from(i) * 100., 0., f64::from(i) * 100. + 64., 64.),
+                )
+                .unwrap();
+        }
+        let path = std::env::temp_dir().join(format!(
+            "drawcraft-v2-large-{}.drawcraft",
+            std::process::id()
+        ));
+        let start = std::time::Instant::now();
+        save_new(&path, &scene).unwrap();
+        let saved = start.elapsed();
+        let size = fs::metadata(&path).unwrap().len();
+        assert!(size > 512 * 1024 * 1024);
+        let start = std::time::Instant::now();
+        assert_eq!(load(&path).unwrap(), scene);
+        let opened = start.elapsed();
+        fs::remove_file(&path).unwrap();
+        println!(
+            "large v2 {} bytes save {:.3}s open {:.3}s",
+            size,
+            saved.as_secs_f64(),
+            opened.as_secs_f64()
+        );
+    }
+    /// Read the user's existing files only when supplied explicitly for the
+    /// optional compatibility test; migrate a disposable copy, not originals.
+    #[test]
+    #[ignore = "opt-in real legacy document and Library compatibility"]
+    fn verify_real_legacy_documents_and_library() {
+        for name in ["DRAWCRAFT_LEGACY_DOCUMENT", "DRAWCRAFT_LEGACY_SECOND"] {
+            if let Some(path) = std::env::var_os(name) {
+                let path = Path::new(&path);
+                let old = fs::read(path).unwrap();
+                let scene = decode(&old).unwrap();
+                let new = encode(&scene).unwrap();
+                assert_eq!(decode(&new).unwrap(), scene);
+                assert_eq!(fs::read(path).unwrap(), old);
+                println!(
+                    "real drawing {} objects: {} legacy bytes, {} v2 bytes",
+                    scene.shapes().len(),
+                    old.len(),
+                    new.len()
+                );
+            }
+        }
+        if let Some(path) = std::env::var_os("DRAWCRAFT_LEGACY_LIBRARY") {
+            let path = Path::new(&path);
+            let old = fs::read(path).unwrap();
+            let items = library::load(path).unwrap();
+            let dir = std::env::temp_dir()
+                .join(format!("drawcraft-v2-real-library-{}", std::process::id()));
+            fs::create_dir_all(&dir).unwrap();
+            let copy = dir.join("library.drawcraft");
+            fs::write(&copy, &old).unwrap();
+            let copied = library::update(&copy, |_| {}).unwrap();
+            assert_eq!(copied, items);
+            assert_eq!(library::load(&copy).unwrap(), items);
+            assert_eq!(fs::read(path).unwrap(), old);
+            println!(
+                "real Library {} items, {} legacy bytes, {} v2 bytes; original unchanged",
+                items.len(),
+                old.len(),
+                fs::metadata(&copy).unwrap().len()
+            );
+            fs::remove_dir_all(dir).unwrap();
+        }
     }
 }

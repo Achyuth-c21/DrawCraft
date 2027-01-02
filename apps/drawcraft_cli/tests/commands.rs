@@ -525,3 +525,31 @@ fn special_file_paths_fail_promptly() {
     ]);
     assert_eq!(w.ok(&["inspect", "sample.drawcraft"]), "objects=0\n");
 }
+
+#[test]
+fn recover_complete_temp_to_new_drawing_never_overwrites_or_deletes() {
+    let w = Workspace::new();
+    let staged = w.file(".drawcraft-12345-0.tmp");
+    let legacy =
+        include_bytes!("../../../crates/drawcraft_storage/tests/fixtures/legacy-v1.drawcraft");
+    let scene = drawcraft_storage::decode(legacy).unwrap();
+    let bytes = drawcraft_storage::encode(&scene).unwrap();
+    fs::write(&staged, &bytes).unwrap();
+    w.ok(&["recover", ".drawcraft-12345-0.tmp", "recovered"]);
+    assert_eq!(
+        drawcraft_storage::load(&w.file("recovered.drawcraft")).unwrap(),
+        scene
+    );
+    assert_eq!(fs::read(&staged).unwrap(), bytes);
+    w.fail(&["recover", ".drawcraft-12345-0.tmp", "recovered"]);
+    assert_eq!(
+        drawcraft_storage::load(&w.file("recovered.drawcraft")).unwrap(),
+        scene
+    );
+    let mut damaged = bytes.clone();
+    *damaged.last_mut().unwrap() ^= 1;
+    fs::write(&staged, &damaged).unwrap();
+    w.fail(&["recover", ".drawcraft-12345-0.tmp", "bad"]);
+    assert!(!w.file("bad.drawcraft").exists());
+    assert_eq!(fs::read(&staged).unwrap(), damaged);
+}

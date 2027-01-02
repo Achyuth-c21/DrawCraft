@@ -4,7 +4,10 @@ use eframe::egui;
 use std::{
     cell::Cell,
     path::{Path, PathBuf},
-    sync::mpsc::{self, Receiver, TryRecvError},
+    sync::{
+        Arc,
+        mpsc::{self, Receiver, TryRecvError},
+    },
 };
 
 /// Requests are shared by the menu and its keyboard shortcuts.
@@ -37,7 +40,7 @@ pub(super) enum FileResult {
 #[derive(Default)]
 pub(super) struct DocumentFiles {
     path: Option<PathBuf>,
-    saved: Scene,
+    saved: Arc<Scene>,
     dirty_cache: Cell<Option<(drawcraft_engine::DocumentStamp, bool)>>,
     pending: Option<Receiver<Result<Option<FileResult>, String>>>,
     dialogs: super::native_dialogs::NativeDialogs,
@@ -75,12 +78,13 @@ impl DocumentFiles {
             return;
         }
         let current = self.path.clone();
+        let saved = Arc::clone(&self.saved);
         let (tx, rx) = mpsc::channel();
         self.pending = Some(rx);
         let ctx = ctx.clone();
         let dialogs = self.dialogs.clone();
         std::thread::spawn(move || {
-            let result = execute(action, current, scene, &dialogs);
+            let result = execute(action, current, scene, &dialogs, Some(&saved));
             let _ = tx.send(result);
             ctx.request_repaint();
         });
@@ -100,14 +104,14 @@ impl DocumentFiles {
     /// A fresh blank document has no filename and no unsaved changes.
     pub(super) fn new_document(&mut self) {
         self.path = None;
-        self.saved = Scene::default();
+        self.saved = Arc::new(Scene::default());
         self.dirty_cache.set(None);
     }
 
     /// Update the current filename only after a verified save or open.
     pub(super) fn saved(&mut self, path: PathBuf, scene: Scene) {
         self.path = Some(path);
-        self.saved = scene;
+        self.saved = Arc::new(scene);
         self.dirty_cache.set(None);
     }
     /// A named drawing deserves its own window when another file arrives from the OS.
@@ -130,7 +134,7 @@ impl DocumentFiles {
 
     /// Compare with the saved scene, so undoing back to the saved state is clean.
     pub(super) fn dirty(&self, scene: &Scene) -> bool {
-        scene != &self.saved
+        scene != self.saved.as_ref()
     }
 }
 
@@ -174,11 +178,25 @@ fn execute(
     current: Option<PathBuf>,
     scene: Scene,
     dialogs: &super::native_dialogs::NativeDialogs,
+    saved: Option<&Scene>,
 ) -> Result<Option<FileResult>, String> {
     match (action, current) {
-        // Named Save and the confirmed second stage share the same write path.
-        (FileAction::Save, Some(path)) | (FileAction::SaveTo(path), _) => {
-            drawcraft_storage::save(&path, &scene)?;
+        (FileAction::Save, Some(path)) => {
+            drawcraft_storage::save_checked(&path, &scene, saved)?;
+            Ok(Some(FileResult::Saved(path, scene)))
+        }
+        (FileAction::SaveTo(path), current) => {
+            let same = current.as_ref().is_some_and(|old| {
+                old == &path
+                    || old
+                        .canonicalize()
+                        .ok()
+                        .zip(path.canonicalize().ok())
+                        .is_some_and(|(a, b)| a == b)
+            });
+            // A new/explicitly confirmed Save As destination uses the shared
+            // lock; saving the same document still checks the saved baseline.
+            drawcraft_storage::save_checked(&path, &scene, if same { saved } else { None })?;
             Ok(Some(FileResult::Saved(path, scene)))
         }
         (FileAction::Save, None) => choose_save_path(None, dialogs),
@@ -239,6 +257,7 @@ mod tests {
             None,
             Scene::default(),
             &Default::default(),
+            None,
         )
         .unwrap();
         let Some(FileResult::Opened(opened, loaded, baseline)) = result else {
@@ -252,7 +271,8 @@ mod tests {
                 FileAction::OpenPath(dir.join("missing.drawcraft")),
                 None,
                 Scene::default(),
-                &Default::default()
+                &Default::default(),
+                None
             )
             .is_err()
         );
@@ -286,6 +306,7 @@ mod tests {
             Some(old.clone()),
             snapshot.clone(),
             &Default::default(),
+            None,
         )
         .unwrap();
         assert!(
@@ -320,6 +341,47 @@ mod tests {
         engine.open_scene(Scene::default()).unwrap();
         files.new_document();
         assert!(!files.dirty_at(engine.scene(), engine.document_stamp()));
+    }
+
+    #[test]
+    fn named_desktop_save_reports_external_change_and_keeps_dirty_baseline() {
+        let dir =
+            std::env::temp_dir().join(format!("drawcraft-desktop-conflict-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("drawing.drawcraft");
+        let mut original = Scene::default();
+        original
+            .add_shape(ShapeKind::Rectangle, Rect::new(1., 1., 20., 20.))
+            .unwrap();
+        drawcraft_storage::save(&path, &original).unwrap();
+        let mut files = DocumentFiles::default();
+        files.saved(path.clone(), original.clone());
+        let mut ours = original.clone();
+        ours.add_text("unsaved".into(), Rect::new(5., 30., 80., 50.))
+            .unwrap();
+        let mut external = original.clone();
+        external
+            .add_shape(ShapeKind::Circle, Rect::new(100., 100., 130., 130.))
+            .unwrap();
+        drawcraft_storage::save_checked(&path, &external, Some(&original)).unwrap();
+        let ctx = egui::Context::default();
+        files.start(FileAction::Save, ours.clone(), &ctx);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let error = loop {
+            if let Some(result) = files.poll() {
+                match result {
+                    Err(error) => break error,
+                    Ok(_) => panic!("stale save succeeded"),
+                }
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        };
+        assert!(error.contains("changed on disk"));
+        assert!(files.dirty(&ours));
+        assert!(!files.dirty(&original));
+        assert_eq!(drawcraft_storage::load(&path).unwrap(), external);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Dirty state follows content rather than selection or history changes.
@@ -383,6 +445,7 @@ mod stability_path_tests {
                 Some(path),
                 loaded.clone(),
                 &Default::default(),
+                Some(&baseline),
             )
             .unwrap();
             assert!(
