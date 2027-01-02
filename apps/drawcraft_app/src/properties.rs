@@ -1864,7 +1864,7 @@ mod tests {
             |ui| app.document_shortcuts(ui),
         );
         out.textures_delta.clear();
-        assert!(app.confirm_file_action.is_none());
+        assert!(app.modal.confirmation().is_none());
         assert!(!app.files.busy());
         assert!(app.properties.picker_open());
     }

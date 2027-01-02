@@ -40,8 +40,12 @@ mod library_panel;
 // The approved Export Image dialog routes to the dedicated file exporter.
 mod export_panel;
 // Reuse the approved shape picker without changing toolbar dimensions.
+mod modal_state;
+mod native_dialogs;
+use native_dialogs::NativeDialogs;
 mod shape_picker;
 use icons::paint_icon;
+use modal_state::ModalState;
 
 // Shared panel metrics in logical screen points, taken from the approved design.
 const BUTTON_W: f32 = 56.0;
@@ -180,13 +184,11 @@ struct DrawCraft {
     // Native save/open path, dirty baseline and menu visibility.
     files: DocumentFiles,
     desktop_open: desktop_open::OpenRequests,
-    file_menu_open: bool,
+    modal: ModalState,
     allow_close: bool,
     // Remember an OS close intent while another modal/worker owns document input.
     pending_close: bool,
-    file_notice: Option<String>,
-    // In-app unsaved-changes decision; a successful Save resumes the pending action.
-    confirm_file_action: Option<FileAction>,
+    // A successful Save resumes this pending action.
     after_save: Option<FileAction>,
     // Drawing state lives in the shared engine; the adapter handles desktop presentation.
     shape_canvas: shape_canvas::ShapeCanvas,
@@ -210,11 +212,9 @@ impl Default for DrawCraft {
             image_import: image_import::ImageImport::default(),
             files: DocumentFiles::default(),
             desktop_open: desktop_open::OpenRequests::default(),
-            file_menu_open: false,
+            modal: ModalState::default(),
             allow_close: false,
             pending_close: false,
-            file_notice: None,
-            confirm_file_action: None,
             after_save: None,
             // Initialize the same shared engine and raster cache under the generalized name.
             shape_canvas: shape_canvas::ShapeCanvas::default(),
@@ -459,6 +459,11 @@ impl eframe::App for DrawCraft {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let colors = Palette::new(self.dark);
         let screen = ui.max_rect();
+        // Acquire native handles on this window's UI thread before any action
+        // can start a file worker. Never ask a worker for a window handle.
+        let dialogs = NativeDialogs::parented(frame);
+        self.files.set_dialogs(dialogs.clone());
+        self.export.set_dialogs(dialogs);
         // Drain Wayland even when a minimized surface returns early. The factor
         // belongs to this frame, never a later visible or modal-free frame.
         #[cfg(target_os = "linux")]
@@ -472,8 +477,7 @@ impl eframe::App for DrawCraft {
         if !self.files.busy()
             && !self.image_import.busy()
             && !self.export.open()
-            && self.confirm_file_action.is_none()
-            && self.file_notice.is_none()
+            && !self.modal.dialog_open()
             && !self.library.naming()
             && let Some(path) = self.desktop_open.take(ui.ctx())
         {
@@ -482,7 +486,7 @@ impl eframe::App for DrawCraft {
                 || self.shape_canvas.has_pending_text();
             if self.files.is_named() || dirty {
                 if let Err(error) = desktop_open::new_window(&path) {
-                    self.file_notice = Some(error);
+                    self.modal.show_notice(error);
                 }
             } else {
                 self.start_file_worker(FileAction::OpenPath(path), ui.ctx());
@@ -502,7 +506,7 @@ impl eframe::App for DrawCraft {
                     self.active = Icon::Select;
                 }
                 Ok(None) => {} // The user canceled the picker; no object is created.
-                Err(message) => image_import::show_error(message),
+                Err(message) => self.image_import.show_error(message, ui.ctx(), frame),
             }
         }
 
@@ -525,14 +529,7 @@ impl eframe::App for DrawCraft {
         let button_width = toolbar_button_width(screen.width());
         // The shape slot is the fourth toolbar button, so use its exact existing hit area.
         let anchor = tool_button_rect(tools_rect, 3, button_width, scale);
-        let popup = if self.files.busy()
-            || self.image_import.busy()
-            || self.export.open()
-            || self.library.naming()
-            || self.file_menu_open
-            || self.confirm_file_action.is_some()
-            || self.file_notice.is_some()
-        {
+        let popup = if self.canvas_modal_open() || self.image_import.busy() {
             // Modal surfaces own input; stale hover/keyboard popup state cannot consume their keys.
             self.shape_picker.close();
             None
@@ -553,67 +550,43 @@ impl eframe::App for DrawCraft {
             .library
             .open
             .then(|| self.library.bounds(screen, utility_rect));
-        self.library.interact_context(
-            ui,
-            screen,
-            &[
-                title_rect,
-                tools_rect,
-                utility_rect,
-                zoom_rect,
-                history_rect,
-                props_rect.unwrap_or(Rect::NOTHING),
-                library_rect.unwrap_or(Rect::NOTHING),
-                popup.unwrap_or(Rect::NOTHING),
-            ],
-            // The same modal surfaces that block canvas gestures must also
-            // dismiss the selection menu rather than leave actions behind them.
-            self.active == Icon::Select
-                // A card drag owns pointer input, including secondary clicks.
-                && !library_panel::LibraryPanel::dragging(ui.ctx())
-                && !self.files.busy()
-                && !self.image_import.busy()
-                && !self.export.open()
-                && !self.library.naming()
-                && !self.file_menu_open
-                && self.confirm_file_action.is_none()
-                && self.file_notice.is_none()
-                && !self.properties.picker_open()
-                && !egui::Popup::is_any_open(ui.ctx()),
-            &self.shape_canvas,
-        );
-        let occupied = [
+        // One registry for the visible control geometry. The final slot
+        // is populated after the context menu processes this frame's input.
+        const PROPERTIES_SLOT: usize = 6;
+        const CONTEXT_SLOT: usize = 8;
+        let mut occupied = [
             title_rect,
             tools_rect,
             utility_rect,
             zoom_rect,
             history_rect,
-            // When the popup is closed, an empty rectangle blocks no canvas input.
             popup.unwrap_or(Rect::NOTHING),
             props_rect.unwrap_or(Rect::NOTHING),
             library_rect.unwrap_or(Rect::NOTHING),
-            self.library.context_bounds().unwrap_or(Rect::NOTHING),
+            Rect::NOTHING,
         ];
+        self.library.interact_context(
+            ui,
+            screen,
+            &occupied[..CONTEXT_SLOT],
+            // Context menu and canvas gesture routing share the same modal policy.
+            self.active == Icon::Select
+                && !library_panel::LibraryPanel::dragging(ui.ctx())
+                && !self.canvas_modal_open()
+                && !self.image_import.busy()
+                && !self.property_popup_open(ui.ctx()),
+            &self.shape_canvas,
+        );
+        occupied[CONTEXT_SLOT] = self.library.context_bounds().unwrap_or(Rect::NOTHING);
         // A blank canvas click dismisses Library only when no popup owns that click.
-        if !self.file_menu_open
-            && !self.properties.picker_open()
-            && !egui::Popup::is_any_open(ui.ctx())
-            && !self.files.busy()
-            && self.file_notice.is_none()
-            && self.confirm_file_action.is_none()
-        {
+        if !self.modal.is_open() && !self.property_popup_open(ui.ctx()) && !self.files.busy() {
             self.library
                 .dismiss_on_empty_canvas(ui, screen, &occupied, &self.shape_canvas);
         }
         // Navigation owns its gesture before editing tools receive pointer events.
-        let blocked = self.export.open()
-            || self.library.naming()
-            || self.files.busy()
-            || self.file_menu_open
-            || self.file_notice.is_some()
-            || self.confirm_file_action.is_some();
+        let blocked = self.canvas_modal_open();
         // The custom picker owns canvas input while its floating surface is open.
-        let property_popup = egui::Popup::is_any_open(ui.ctx()) || self.properties.picker_open();
+        let property_popup = self.property_popup_open(ui.ctx());
         // Read context geometry before entering the input lock. The picker
         // uses the same content rectangle when painting its foreground area.
         let picker_screen = ui.ctx().content_rect();
@@ -767,11 +740,7 @@ impl eframe::App for DrawCraft {
         });
 
         // Disable control activation while a native document dialog owns the input.
-        if self.export.open()
-            || self.files.busy()
-            || self.file_notice.is_some()
-            || self.confirm_file_action.is_some()
-        {
+        if self.export.open() || self.files.busy() || self.modal.dialog_open() {
             ui.disable();
         }
         // Reuse the width calculated for popup hit testing above.
@@ -787,6 +756,7 @@ impl eframe::App for DrawCraft {
             pointer,
             egui::Popup::is_any_open(ui.ctx()),
         );
+        occupied[PROPERTIES_SLOT] = props_rect.unwrap_or(Rect::NOTHING);
         if let (Some(selected), Some(r)) = (selected, props_rect) {
             // A compositor-forced tiny viewport may have no feasible panel.
             if r.is_positive() {
@@ -860,7 +830,7 @@ impl eframe::App for DrawCraft {
                 .shape_canvas
                 .insert_library(&fragment, screen, available)
             {
-                self.file_notice = Some(message);
+                self.modal.show_notice(message);
             } else {
                 self.active = Icon::Select;
             }
@@ -875,14 +845,11 @@ impl eframe::App for DrawCraft {
             !blocked
                 && !property_popup
                 && !self.image_import.busy()
-                && !self.export.open()
-                && !self.files.busy()
-                && !self.file_menu_open
-                && self.file_notice.is_none()
-                && self.confirm_file_action.is_none(),
+                && !self.canvas_modal_open()
+                && !self.property_popup_open(ui.ctx()),
         ) {
             if let Err(message) = self.shape_canvas.insert_library_at(&fragment, screen, at) {
-                self.file_notice = Some(message);
+                self.modal.show_notice(message);
             } else {
                 self.active = Icon::Select;
             }
@@ -890,7 +857,7 @@ impl eframe::App for DrawCraft {
         }
         self.export.paint(ui, screen, colors);
         // Unsaved-change confirmation is inside DrawCraft, never hidden behind the desktop window.
-        if self.confirm_file_action.is_some() {
+        if self.modal.confirmation().is_some() {
             // Escape cancels without choosing a destructive action.
             let mut choice = ui
                 .ctx()
@@ -919,7 +886,7 @@ impl eframe::App for DrawCraft {
             }
         }
         // In-app feedback avoids native error dialogs appearing behind the main window.
-        if let Some(message) = self.file_notice.clone() {
+        if let Some(message) = self.modal.notice().map(str::to_owned) {
             egui::Window::new("Drawing file")
                 .collapsible(false)
                 .resizable(false)
@@ -928,7 +895,7 @@ impl eframe::App for DrawCraft {
                     ui.set_max_width(420.);
                     ui.label(message);
                     if ui.button("OK").clicked() {
-                        self.file_notice = None;
+                        self.modal.dismiss_notice();
                     }
                 });
         }
@@ -936,6 +903,18 @@ impl eframe::App for DrawCraft {
 }
 
 impl DrawCraft {
+    /// Modal owners blocking document gestures. Image decoding has a separate
+    /// worker lifetime: the existing interaction gate may still allow the canvas
+    /// after its native chooser closes.
+    fn canvas_modal_open(&self) -> bool {
+        self.export.open() || self.library.naming() || self.files.busy() || self.modal.is_open()
+    }
+
+    /// Native menus and the custom color picker both own pointer/keyboard input.
+    fn property_popup_open(&self, ctx: &egui::Context) -> bool {
+        egui::Popup::is_any_open(ctx) || self.properties.picker_open()
+    }
+
     /// Paint the canvas background and optional visual grid.
     fn paint_canvas(&self, ui: &egui::Ui, screen: Rect, colors: Palette) {
         // Fill the full viewport before drawing floating controls on top.
@@ -953,8 +932,7 @@ impl DrawCraft {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             // A repeated OS request during its own save/confirmation does not
             // create a second close intent after the user cancels that decision.
-            if !matches!(self.confirm_file_action, Some(FileAction::Close))
-                && !matches!(self.after_save, Some(FileAction::Close))
+            if !self.modal.confirming_close() && !matches!(self.after_save, Some(FileAction::Close))
             {
                 self.pending_close = true;
             }
@@ -977,10 +955,8 @@ impl DrawCraft {
         // input. File/history actions must not appear behind either surface.
         if !self.export.open()
             && !self.files.busy()
-            && self.file_notice.is_none()
-            && self.confirm_file_action.is_none()
-            && !self.properties.picker_open()
-            && !egui::Popup::is_any_open(ui.ctx())
+            && !self.modal.dialog_open()
+            && !self.property_popup_open(ui.ctx())
         {
             // Consume the more specific Save As shortcut before the ordinary Save shortcut.
             let action = ui.input_mut(|i| {
@@ -1004,11 +980,7 @@ impl DrawCraft {
             }
             // File actions can start a dialog in this frame; don't forward undo
             // after opening one, or while the Library's own text input is active.
-            if !self.files.busy()
-                && !self.file_menu_open
-                && self.confirm_file_action.is_none()
-                && !self.library.editing(ui.ctx())
-            {
+            if !self.files.busy() && !self.modal.is_open() && !self.library.editing(ui.ctx()) {
                 self.shape_canvas.history_shortcuts(ui);
                 // Object commands share the same modal and Library focus gate as history.
                 // Select/Paste/Duplicate return to Select so the handles are immediately usable.
@@ -1016,7 +988,7 @@ impl DrawCraft {
                     match self.shape_canvas.selection_shortcuts(ui) {
                         Ok(true) => self.active = Icon::Select,
                         Ok(false) => {}
-                        Err(error) => self.file_notice = Some(error),
+                        Err(error) => self.modal.show_notice(error),
                     }
                 }
             }
@@ -1026,14 +998,10 @@ impl DrawCraft {
     /// Capture completed edits and start one native document operation.
     /// Return whether the coordinator accepted the request.
     fn start_file_action(&mut self, action: FileAction, ctx: &egui::Context) -> bool {
-        if self.files.busy()
-            || self.image_import.busy()
-            || self.confirm_file_action.is_some()
-            || self.file_notice.is_some()
-        {
+        if self.files.busy() || self.image_import.busy() || self.modal.dialog_open() {
             return false;
         }
-        self.file_menu_open = false;
+        self.modal.close_menu();
         // Check dirty state before committing any editor. A Cancel or failed Open
         // must leave the live text draft exactly where the user was typing.
         let leaving = matches!(
@@ -1044,7 +1012,7 @@ impl DrawCraft {
             && (self.files.dirty(self.shape_canvas.document_scene())
                 || self.shape_canvas.has_pending_text())
         {
-            self.confirm_file_action = Some(action);
+            self.modal = ModalState::Confirm(action);
         } else {
             self.start_file_worker(action, ctx);
         }
@@ -1053,7 +1021,7 @@ impl DrawCraft {
 
     /// Resolve the existing Save/Discard/Cancel dialog without committing a draft on discard.
     fn resolve_file_confirmation(&mut self, choice: u8, ctx: &egui::Context) {
-        let Some(action) = self.confirm_file_action.take() else {
+        let Some(action) = self.modal.take_confirmation() else {
             return;
         };
         if choice == 1 {
@@ -1099,7 +1067,7 @@ impl DrawCraft {
                         self.files.saved(path, *baseline);
                         self.active = Icon::Select;
                     }
-                    Err(message) => self.file_notice = Some(message),
+                    Err(message) => self.modal.show_notice(message),
                 }
             }
             Ok(Some(FileResult::New)) => {
@@ -1111,7 +1079,7 @@ impl DrawCraft {
                         self.files.new_document();
                         self.active = Icon::Select;
                     }
-                    Err(message) => self.file_notice = Some(message),
+                    Err(message) => self.modal.show_notice(message),
                 }
             }
             Ok(Some(FileResult::Close)) => {
@@ -1123,7 +1091,7 @@ impl DrawCraft {
             }
             Err(message) => {
                 self.after_save = None;
-                self.file_notice = Some(message);
+                self.modal.show_notice(message);
             }
         }
     }
@@ -1165,17 +1133,21 @@ impl DrawCraft {
             Icon::Menu,
             "",
             "Menu",
-            (self.file_menu_open, !self.files.busy()),
+            (self.modal.menu_open(), !self.files.busy()),
             colors,
         ) {
-            self.file_menu_open = !self.file_menu_open;
+            self.modal.toggle_menu();
         }
         // Draw the exact approved 190-by-265 menu below the full title panel.
-        if self.file_menu_open
-            && let Some(action) =
-                document_menu::paint(ui, title_rect, colors, scale, &mut self.file_menu_open)
-        {
-            self.start_file_action(action, ui.ctx());
+        if self.modal.menu_open() {
+            let mut open = true;
+            let action = document_menu::paint(ui, title_rect, colors, scale, &mut open);
+            if !open {
+                self.modal.close_menu();
+            }
+            if let Some(action) = action {
+                self.start_file_action(action, ui.ctx());
+            }
         }
         // Show the title and folder whenever the allocated panel has space to do so.
         if title_rect.width() / scale >= MIN_TITLE_WITH_TEXT - 0.01 {
@@ -1319,7 +1291,7 @@ impl DrawCraft {
                                 self.library.set_open(false);
                                 self.export.show(scene, self.files.title());
                             }
-                            Err(message) => self.file_notice = Some(message),
+                            Err(message) => self.modal.show_notice(message),
                         }
                     }
 
@@ -1785,7 +1757,7 @@ mod stability_shortcut_tests {
                 },
             );
             out.textures_delta.clear();
-            app.confirm_file_action.is_some()
+            app.modal.confirmation().is_some()
         };
         egui::Popup::open_id(&ctx, id);
         assert!(
@@ -1808,13 +1780,16 @@ mod stability_close_tests {
     fn close_request_survives_busy_modal() {
         let ctx = egui::Context::default();
         let mut app = DrawCraft {
-            file_notice: Some("test notice".into()),
+            modal: ModalState::Notice {
+                message: "test notice".into(),
+                resume: None,
+            },
             ..Default::default()
         };
         app.handle_window_close(true, &ctx);
         assert!(app.pending_close);
         assert!(!app.files.busy());
-        app.file_notice = None;
+        app.modal.dismiss_notice();
         app.handle_window_close(false, &ctx);
         assert!(!app.pending_close);
         assert!(app.files.busy());
@@ -1898,7 +1873,7 @@ mod stability_cancel_file_tests {
         assert!(app.shape_canvas.has_pending_text());
         assert!(app.shape_canvas.document_scene().shapes().is_empty());
         assert!(app.start_file_action(FileAction::New, &ctx));
-        assert!(matches!(app.confirm_file_action, Some(FileAction::New)));
+        assert!(matches!(app.modal.confirmation(), Some(FileAction::New)));
         assert!(app.shape_canvas.document_scene().shapes().is_empty());
         // The actual modal-click frame must not commit the draft behind the panel.
         let outside = Pos2::new(400., 350.);
@@ -2287,9 +2262,9 @@ mod stability_ui_consistency_tests {
         assert!(!app.files.dirty(&old));
         app.shape_canvas.history_action(true);
         assert_eq!(app.shape_canvas.document_scene(), &edited);
-        app.file_notice = None;
+        app.modal.dismiss_notice();
         assert!(app.start_file_action(FileAction::OpenPath(next_path), &ctx));
-        assert!(app.confirm_file_action.is_some());
+        assert!(app.modal.confirmation().is_some());
         app.resolve_file_confirmation(2, &ctx);
         assert_eq!(app.shape_canvas.document_scene(), &edited);
         let result = wait_file_worker(&mut app);
@@ -2315,7 +2290,7 @@ mod stability_ui_consistency_tests {
             let old = marker_scene();
             app.shape_canvas.open_document(old.clone()).unwrap();
             assert!(app.start_file_action(action, &ctx));
-            assert!(app.confirm_file_action.is_some());
+            assert!(app.modal.confirmation().is_some());
             app.resolve_file_confirmation(2, &ctx);
             assert_eq!(app.shape_canvas.document_scene(), &old);
             let result = wait_file_worker(&mut app);
@@ -2380,11 +2355,11 @@ mod stability_ui_consistency_tests {
                 let started = Instant::now();
                 assert!(app.start_file_action(FileAction::OpenPath(path.clone()), &ctx));
                 if scenario >= 2 {
-                    assert!(app.confirm_file_action.is_some());
+                    assert!(app.modal.confirmation().is_some());
                     // No artificial delay for the user's Discard click. Replay the
                     // exact former call only for the comparison, never in production.
                     if scenario == 2 {
-                        let action = app.confirm_file_action.take().unwrap();
+                        let action = app.modal.take_confirmation().unwrap();
                         app.files
                             .start(action, app.shape_canvas.document_scene().clone(), &ctx);
                     } else {
@@ -2396,7 +2371,7 @@ mod stability_ui_consistency_tests {
                 let worker_end = Instant::now();
                 app.apply_file_result(result, &ctx);
                 let end = Instant::now();
-                assert!(app.file_notice.is_none());
+                assert!(app.modal.notice().is_none());
                 assert_eq!(app.shape_canvas.document_scene(), &large);
                 assert!(!app.files.dirty(app.shape_canvas.document_scene()));
                 samples[scenario].push([

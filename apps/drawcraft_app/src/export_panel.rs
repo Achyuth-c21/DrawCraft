@@ -19,6 +19,7 @@ pub(super) struct ExportPanel {
     preview_key: Option<(bool, bool, u32)>,
     pending: Option<Receiver<Result<Option<PathBuf>, String>>>,
     notice: Option<String>,
+    dialogs: super::native_dialogs::NativeDialogs,
 }
 impl ExportPanel {
     pub fn open(&self) -> bool {
@@ -32,6 +33,9 @@ impl ExportPanel {
         self.preview_key = None;
         self.notice = None;
         self.options = Options::default();
+    }
+    pub(super) fn set_dialogs(&mut self, dialogs: super::native_dialogs::NativeDialogs) {
+        self.dialogs = dialogs;
     }
     /// Keep the file picker and encoding off the UI thread; canceling is harmless.
     fn start(&mut self, format: Format, ctx: &egui::Context) {
@@ -55,10 +59,13 @@ impl ExportPanel {
         self.pending = Some(rx);
         self.notice = None;
         let ctx = ctx.clone();
+        let dialogs = self.dialogs.clone();
         std::thread::spawn(move || {
             let result = (|| {
                 let ext = format.extension();
-                let Some(chosen) = rfd::FileDialog::new()
+                let Some(chosen) = dialogs
+                    .file
+                    .clone()
                     .set_title("Export DrawCraft image")
                     .add_filter(ext.to_uppercase(), &[ext])
                     .set_file_name(format!("{name}.{ext}"))
@@ -70,7 +77,9 @@ impl ExportPanel {
                 // A changed extension may point to a file the picker did not confirm.
                 if chosen != path
                     && path.exists()
-                    && rfd::MessageDialog::new()
+                    && dialogs
+                        .message
+                        .clone()
                         .set_title("Replace exported image?")
                         .set_description(format!("Replace {}?", path.display()))
                         .set_buttons(rfd::MessageButtons::YesNo)

@@ -37,6 +37,7 @@ pub(super) struct DocumentFiles {
     path: Option<PathBuf>,
     saved: Scene,
     pending: Option<Receiver<Result<Option<FileResult>, String>>>,
+    dialogs: super::native_dialogs::NativeDialogs,
 }
 
 impl DocumentFiles {
@@ -61,6 +62,10 @@ impl DocumentFiles {
             .unwrap_or_else(|| "Not saved".into())
     }
 
+    pub(super) fn set_dialogs(&mut self, dialogs: super::native_dialogs::NativeDialogs) {
+        self.dialogs = dialogs;
+    }
+
     /// Capture the filename and snapshot at the beginning of a native dialog operation.
     pub(super) fn start(&mut self, action: FileAction, scene: Scene, ctx: &egui::Context) {
         if self.busy() {
@@ -70,8 +75,9 @@ impl DocumentFiles {
         let (tx, rx) = mpsc::channel();
         self.pending = Some(rx);
         let ctx = ctx.clone();
+        let dialogs = self.dialogs.clone();
         std::thread::spawn(move || {
-            let result = execute(action, current, scene);
+            let result = execute(action, current, scene, &dialogs);
             let _ = tx.send(result);
             ctx.request_repaint();
         });
@@ -112,8 +118,13 @@ impl DocumentFiles {
 
 /// Choose and confirm a native destination without touching the live document.
 /// Cancellation returns no path; the caller has not committed its draft yet.
-fn choose_save_path(current: Option<&Path>) -> Result<Option<PathBuf>, String> {
-    let mut dialog = rfd::FileDialog::new()
+fn choose_save_path(
+    current: Option<&Path>,
+    dialogs: &super::native_dialogs::NativeDialogs,
+) -> Result<Option<PathBuf>, String> {
+    let mut dialog = dialogs
+        .file
+        .clone()
         .set_title("Save DrawCraft drawing")
         .add_filter("DrawCraft", &["drawcraft"]);
     if let Some(current) = current {
@@ -131,7 +142,9 @@ fn choose_save_path(current: Option<&Path>) -> Result<Option<PathBuf>, String> {
     // If the extension was appended, the native dialog may not have confirmed this actual target.
     if normalized != chosen
         && normalized.exists()
-        && rfd::MessageDialog::new()
+        && dialogs
+            .message
+            .clone()
             .set_title("Replace drawing?")
             .set_description(format!("Replace {}?", normalized.display()))
             .set_buttons(rfd::MessageButtons::YesNo)
@@ -148,6 +161,7 @@ fn execute(
     action: FileAction,
     current: Option<PathBuf>,
     scene: Scene,
+    dialogs: &super::native_dialogs::NativeDialogs,
 ) -> Result<Option<FileResult>, String> {
     match (action, current) {
         // Named Save and the confirmed second stage share the same write path.
@@ -155,12 +169,16 @@ fn execute(
             drawcraft_storage::save(&path, &scene)?;
             Ok(Some(FileResult::Saved(path, scene)))
         }
-        (FileAction::Save, None) => Ok(choose_save_path(None)?.map(FileResult::SaveDestination)),
+        (FileAction::Save, None) => {
+            Ok(choose_save_path(None, dialogs)?.map(FileResult::SaveDestination))
+        }
         (FileAction::SaveAs, current) => {
-            Ok(choose_save_path(current.as_deref())?.map(FileResult::SaveDestination))
+            Ok(choose_save_path(current.as_deref(), dialogs)?.map(FileResult::SaveDestination))
         }
         (FileAction::Open, _) => {
-            let Some(path) = rfd::FileDialog::new()
+            let Some(path) = dialogs
+                .file
+                .clone()
                 .set_title("Open DrawCraft drawing")
                 .add_filter("DrawCraft", &["drawcraft"])
                 .pick_file()
@@ -208,7 +226,13 @@ mod tests {
             .add_shape(ShapeKind::Rectangle, Rect::new(2., 3., 60., 90.))
             .unwrap();
         drawcraft_storage::save(&path, &scene).unwrap();
-        let result = execute(FileAction::OpenPath(path.clone()), None, Scene::default()).unwrap();
+        let result = execute(
+            FileAction::OpenPath(path.clone()),
+            None,
+            Scene::default(),
+            &Default::default(),
+        )
+        .unwrap();
         let Some(FileResult::Opened(opened, loaded, baseline)) = result else {
             panic!("expected document")
         };
@@ -219,7 +243,8 @@ mod tests {
             execute(
                 FileAction::OpenPath(dir.join("missing.drawcraft")),
                 None,
-                Scene::default()
+                Scene::default(),
+                &Default::default()
             )
             .is_err()
         );
@@ -252,6 +277,7 @@ mod tests {
             FileAction::SaveTo(new.clone()),
             Some(old.clone()),
             snapshot.clone(),
+            &Default::default(),
         )
         .unwrap();
         assert!(
@@ -317,7 +343,13 @@ mod stability_path_tests {
             loaded
                 .add_shape(ShapeKind::Circle, Rect::new(50., 50., 90., 90.))
                 .unwrap();
-            let result = execute(FileAction::Save, Some(path), loaded.clone()).unwrap();
+            let result = execute(
+                FileAction::Save,
+                Some(path),
+                loaded.clone(),
+                &Default::default(),
+            )
+            .unwrap();
             assert!(
                 matches!(result, Some(FileResult::Saved(path, saved)) if path == target && saved == loaded)
             );
