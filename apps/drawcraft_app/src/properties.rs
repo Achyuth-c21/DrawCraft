@@ -1,5 +1,5 @@
 //! Object-specific controls using the approved floating-panel geometry.
-use super::{Palette, color_picker::ColorPicker, panel};
+use super::{Palette, canvas_view::View, color_picker::ColorPicker, panel};
 use drawcraft_scene::{
     ObjectStyle, ShapeKind,
     style::{FillPattern, LineStyle, Roughness, TextAlign, TextFamily},
@@ -26,6 +26,9 @@ pub(super) struct PropertiesPanel {
     selected: Option<u64>,
     // A single shared custom picker follows the active stroke or fill swatch.
     picker: Option<ColorPicker>,
+    // A completed font-size step can reflow the selection under the pointer.
+    // Retain the panel's screen position until that interaction ends.
+    font_step_anchor: Option<(u64, View, Rect)>,
 }
 
 /// Full height follows the object-specific controls and preserves the approved width.
@@ -125,6 +128,44 @@ pub(super) enum PropertyAction {
     Dimensions(usize, usize),
 }
 impl PropertiesPanel {
+    /// Use the same pinned rectangle for input exclusion and actual painting.
+    /// Re-anchor when the pointer leaves, selection changes, or camera/viewport moves.
+    pub(super) fn panel_bounds(
+        &mut self,
+        title: Rect,
+        view: View,
+        selected: Option<SelectedProperties>,
+        pointer: Option<Pos2>,
+    ) -> Option<Rect> {
+        if let Some((id, original, rect)) = self.font_step_anchor
+            && selected.is_some_and(|p| p.id == id)
+            && view.screen == original.screen
+            && view.camera == original.camera
+            && pointer.is_some_and(|p| rect.contains(p))
+        {
+            return Some(rect);
+        }
+        self.font_step_anchor = None;
+        selected.map(|p| bounds(title, view.screen, p))
+    }
+
+    /// Pin only successful stepper actions, rather than freezing normal panel placement.
+    pub(super) fn remember_font_step(
+        &mut self,
+        selected: SelectedProperties,
+        action: &PropertyAction,
+        view: View,
+        rect: Rect,
+        pointer: Option<Pos2>,
+    ) {
+        if let PropertyAction::Style(style) = action
+            && style.text.size != selected.style.text.size
+            && pointer.is_some_and(|p| rect.contains(p))
+        {
+            self.font_step_anchor = Some((selected.id, view, rect));
+        }
+    }
+
     /// While open, the picker owns canvas input and text shortcuts.
     pub(super) fn picker_open(&self) -> bool {
         self.picker.is_some()
@@ -911,6 +952,139 @@ mod tests {
                     assert!(!r.intersects(bottom), "{r:?} overlaps {bottom:?}");
                 }
             }
+        }
+    }
+
+    /// Repeated presses at the original stepper coordinates must change the
+    /// font size, even when the resulting text becomes wider or taller.
+    #[test]
+    fn font_size_stepper_stays_under_stationary_pointer() {
+        use super::super::{DrawCraft, Icon};
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280., 800.));
+        let mut app = DrawCraft::default();
+        let mut scene = drawcraft_scene::Scene::default();
+        let text = "The quick brown fox jumps over the lazy dog";
+        let format = drawcraft_scene::style::TextFormat::default();
+        let (w, h) = drawcraft_render::measure_styled_text(text, None, format);
+        let object = scene
+            .add_text(
+                text.into(),
+                drawcraft_scene::Rect::new(100., 200., 100. + w, 200. + h),
+            )
+            .unwrap();
+        app.shape_canvas.open_document(scene.clone()).unwrap();
+        app.active = Icon::Select;
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut run = |app: &mut DrawCraft, events: Vec<egui::Event>| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    focused: true,
+                    events,
+                    ..Default::default()
+                },
+                |ui| eframe::App::ui(app, ui, &mut frame),
+            );
+            out.textures_delta.clear();
+        };
+        let click = |pos: Pos2, pressed| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+        run(&mut app, vec![]);
+        let center = Pos2::new(100. + w as f32 / 2., 200. + h as f32 / 2.);
+        run(&mut app, click(center, true));
+        run(&mut app, click(center, false));
+        run(&mut app, vec![]);
+        let selected = app.shape_canvas.selected_properties(screen).unwrap();
+        assert_eq!(selected.id, object.id);
+        let original = bounds(super::super::toolbar_layout(screen)[0], screen, selected);
+        let row = original.top() + 49. + 39.;
+        let plus = control_rect(original, row, 2, 3).center();
+        let minus = control_rect(original, row, 0, 3).center();
+        for offset in 1..=8 {
+            run(&mut app, click(plus, true));
+            run(&mut app, click(plus, false));
+            run(&mut app, vec![]);
+            assert_eq!(
+                app.shape_canvas.document_scene().style(object.id).text.size,
+                format.size + offset as f32,
+                "stationary plus press {offset} missed its control"
+            );
+        }
+        for offset in 1..=8 {
+            run(&mut app, click(minus, true));
+            run(&mut app, click(minus, false));
+            run(&mut app, vec![]);
+            assert_eq!(
+                app.shape_canvas.document_scene().style(object.id).text.size,
+                format.size + (8 - offset) as f32,
+                "stationary minus press {offset} missed its control"
+            );
+        }
+        app.shape_canvas.history_action(false);
+        assert_eq!(
+            app.shape_canvas.document_scene().style(object.id).text.size,
+            format.size + 1.
+        );
+        app.shape_canvas.history_action(true);
+        assert_eq!(
+            app.shape_canvas.document_scene().style(object.id).text.size,
+            format.size
+        );
+    }
+
+    #[test]
+    fn font_step_anchor_releases_on_pointer_exit_selection_and_view_changes() {
+        let mut panel = PropertiesPanel::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280., 800.));
+        let title = super::super::toolbar_layout(screen)[0];
+        let view = View::from(screen);
+        let selected = SelectedProperties {
+            id: 1,
+            kind: ShapeKind::Text,
+            style: ObjectStyle::default(),
+            table: None,
+            anchor: Rect::from_min_size(Pos2::new(100., 200.), Vec2::new(180., 30.)),
+        };
+        let rect = bounds(title, screen, selected);
+        let mut changed = selected;
+        changed.anchor.max.x += 120.;
+        let mut style = selected.style;
+        style.text.size += 1.;
+        let action = PropertyAction::Style(style);
+        let pointer = Some(rect.center());
+        let mut moved_view = view;
+        moved_view.camera.zoom = 2.;
+        let mut resized_view = view;
+        resized_view.screen.max.x -= 100.;
+        let mut other = changed;
+        other.id = 2;
+        for (next_view, next_selected, next_pointer) in [
+            (view, Some(changed), Some(Pos2::new(10., 700.))),
+            (view, None, pointer),
+            (view, Some(other), pointer),
+            (moved_view, Some(changed), pointer),
+            (resized_view, Some(changed), pointer),
+        ] {
+            panel.remember_font_step(selected, &action, view, rect, pointer);
+            assert_eq!(
+                panel.panel_bounds(title, view, Some(changed), pointer),
+                Some(rect)
+            );
+            assert_eq!(
+                panel.panel_bounds(title, next_view, next_selected, next_pointer),
+                next_selected.map(|s| bounds(title, next_view.screen, s))
+            );
+            assert!(panel.font_step_anchor.is_none());
         }
     }
 

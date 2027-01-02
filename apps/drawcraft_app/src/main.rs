@@ -541,7 +541,12 @@ impl eframe::App for DrawCraft {
         };
         // The properties panel follows the selected object and shares its input exclusion rectangle.
         let props = self.shape_canvas.selected_properties(screen);
-        let props_rect = props.map(|p| properties::bounds(title_rect, screen, p));
+        let props_rect = self.properties.panel_bounds(
+            title_rect,
+            self.shape_canvas.view(screen),
+            props,
+            ui.input(|i| i.pointer.hover_pos()),
+        );
         // Share the exact Library/context-menu bounds with canvas gesture routing.
         let library_rect = self
             .library
@@ -775,11 +780,20 @@ impl eframe::App for DrawCraft {
         // Reuse the width calculated for popup hit testing above.
         self.paint_title_panel(ui, title_rect, colors, scale);
         // Draw and dispatch property edits after the scene, never directly mutating UI-owned geometry.
-        if let Some(selected) = self.shape_canvas.selected_properties(screen) {
-            let r = properties::bounds(title_rect, screen, selected);
+        let selected = self.shape_canvas.selected_properties(screen);
+        let view = self.shape_canvas.view(screen);
+        let pointer = ui.input(|i| i.pointer.hover_pos());
+        let props_rect = self
+            .properties
+            .panel_bounds(title_rect, view, selected, pointer);
+        if let (Some(selected), Some(r)) = (selected, props_rect) {
             // A compositor-forced tiny viewport may have no feasible panel.
             if r.is_positive() {
                 if let Some(action) = self.properties.paint(ui, r, colors, selected) {
+                    // Retain the rectangle that actually received a font-size step
+                    // before engine reflow changes the selected object's bounds.
+                    self.properties
+                        .remember_font_step(selected, &action, view, r, pointer);
                     self.shape_canvas.apply_property(selected.id, action);
                     ui.ctx().request_repaint();
                 }
