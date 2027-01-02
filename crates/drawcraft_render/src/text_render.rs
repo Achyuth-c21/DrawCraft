@@ -10,7 +10,7 @@ use skrifa::{
     instance::{LocationRef, Size},
     outline::{DrawSettings, OutlinePen},
 };
-use std::{borrow::Cow, cell::RefCell, sync::Arc};
+use std::{borrow::Cow, cell::RefCell, collections::VecDeque, sync::Arc};
 use tiny_skia::{FillRule, Mask, Paint, PathBuilder, Pixmap, Transform};
 
 /// Default canvas text size in logical points, also used by the desktop editor.
@@ -20,9 +20,17 @@ pub const TEXT_SIZE: f32 = 20.;
 struct TextLayout {
     fonts: FontContext,
     context: LayoutContext<()>,
-    // A standalone paragraph keeps shaped glyphs across successive resize widths.
-    reflow: Option<CachedReflow>,
+    // Reuse a bounded set of shaped paragraphs, not just the most recent one.
+    reflow: VecDeque<CachedReflow>,
+    // Cell measurement and immediate paint share an identical plain layout.
+    plain: Option<PlainLayout>,
 }
+struct PlainLayout {
+    text: String,
+    width: Option<f32>,
+    layout: Layout<()>,
+}
+
 /// Reuse a shaped standalone paragraph while its width changes.
 struct CachedReflow {
     text: String,
@@ -67,7 +75,8 @@ impl TextLayout {
         Self {
             fonts,
             context: LayoutContext::new(),
-            reflow: None,
+            reflow: VecDeque::new(),
+            plain: None,
         }
     }
 
@@ -146,11 +155,28 @@ impl TextLayout {
         builder.build(&shaped_text)
     }
 
-    /// Tables retain their existing independent layout path.
-    fn layout(&mut self, text: &str, wrap: Option<f64>) -> Layout<()> {
-        let mut layout = self.shape(text, wrap.is_some());
-        layout.break_all_lines(wrap.map(|w| w.max(1.) as f32));
-        layout
+    /// Measure and paint a table cell using the same shaped plain layout.
+    /// The exact wrap key preserves the existing fitting/line break behavior.
+    fn plain_layout(&mut self, text: &str, wrap: Option<f64>) -> &Layout<()> {
+        let width = wrap.map(|w| w.max(1.) as f32);
+        if !self
+            .plain
+            .as_ref()
+            .is_some_and(|c| c.text == text && c.width == width)
+        {
+            let mut layout = self.shape(text, width.is_some());
+            layout.break_all_lines(width);
+            self.plain = Some(PlainLayout {
+                text: text.to_owned(),
+                width,
+                layout,
+            });
+        }
+        &self
+            .plain
+            .as_ref()
+            .expect("plain layout initialized")
+            .layout
     }
 
     /// Only line breaking changes during standalone resize, not font discovery or shaping.
@@ -164,33 +190,50 @@ impl TextLayout {
         format: TextFormat,
     ) -> &CachedReflow {
         let width = wrap.map(|w| w.max(1.) as f32);
-        if !self.reflow.as_ref().is_some_and(|c| {
+        let matches = |c: &CachedReflow| {
             c.text == text && c.width.is_some() == width.is_some() && c.format == format
-        }) {
-            // The replacement characters belong only to layout; the source string stays intact.
-            let prepared = drawcraft_math::paragraph(text, format.size);
-            let mut layout = self.shape_with_equations(
-                &prepared.text,
-                width.is_some(),
-                format,
-                &prepared.equations,
-            );
-            // Parley applies alignment during line breaking, not retroactively.
-            // Set the requested alignment first so the actual positioned runs move.
-            apply_alignment(&mut layout, format);
-            layout.break_all_lines(math_wrap_width(width, &prepared.equations));
-            self.reflow = Some(CachedReflow {
-                text: text.to_owned(),
-                layout,
-                width,
-                format,
-                equations: prepared.equations,
-            });
+        };
+        if !self.reflow.back().is_some_and(matches) {
+            if let Some(index) = self.reflow.iter().position(matches) {
+                let cached = self
+                    .reflow
+                    .remove(index)
+                    .expect("matched existing paragraph");
+                self.reflow.push_back(cached);
+            } else {
+                let prepared = drawcraft_math::paragraph(text, format.size);
+                let mut layout = self.shape_with_equations(
+                    &prepared.text,
+                    width.is_some(),
+                    format,
+                    &prepared.equations,
+                );
+                // Parley aligns during line breaking; preserve the old policy.
+                apply_alignment(&mut layout, format);
+                layout.break_all_lines(math_wrap_width(width, &prepared.equations));
+                self.reflow.push_back(CachedReflow {
+                    text: text.to_owned(),
+                    layout,
+                    width,
+                    format,
+                    equations: prepared.equations,
+                });
+            }
+            // Bound retained source/layout entries per rendering thread. A
+            // single exceptionally large active paragraph may exceed the source
+            // budget, but is never rejected or kept alongside other entries.
+            const MAX_ENTRIES: usize = 128;
+            const MAX_SOURCE_BYTES: usize = 256 * 1024;
+            let mut bytes = self.reflow.iter().map(|c| c.text.len()).sum::<usize>();
+            while self.reflow.len() > 1
+                && (self.reflow.len() > MAX_ENTRIES || bytes > MAX_SOURCE_BYTES)
+            {
+                if let Some(old) = self.reflow.pop_front() {
+                    bytes = bytes.saturating_sub(old.text.len());
+                }
+            }
         }
-        let cached = self
-            .reflow
-            .as_mut()
-            .expect("paragraph was just initialized");
+        let cached = self.reflow.back_mut().expect("paragraph initialized");
         if cached.width != width {
             // Reflow must retain the same alignment policy before line breaking.
             apply_alignment(&mut cached.layout, format);
@@ -291,7 +334,8 @@ pub fn text_size(text: &str) -> (f64, f64) {
 /// Measure natural or wrapped text with the exact same font and shaping as rasterization.
 pub fn measure_text(text: &str, wrap: Option<f64>) -> (f64, f64) {
     LAYOUT.with(|ctx| {
-        let layout = ctx.borrow_mut().layout(text, wrap);
+        let mut ctx = ctx.borrow_mut();
+        let layout = ctx.plain_layout(text, wrap);
         (
             f64::from(layout.width().max(2.)),
             f64::from(layout.height().max(TEXT_SIZE)),
@@ -610,6 +654,53 @@ pub(super) enum TextVector<'a> {
     },
 }
 
+struct EquationPaint {
+    key: (u64, [u32; 4]),
+    svg: String,
+    tree: resvg::usvg::Tree,
+}
+thread_local! {
+    static EQUATION_PAINT: RefCell<VecDeque<EquationPaint>> = const { RefCell::new(VecDeque::new()) };
+}
+fn with_equation_paint(
+    equation: &drawcraft_math::Equation,
+    rgba: [f32; 4],
+    emit: impl FnOnce(&str, &resvg::usvg::Tree),
+) {
+    EQUATION_PAINT.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        let key = (equation.cache_id(), rgba.map(f32::to_bits));
+        if let Some(index) = cache.iter().position(|entry| entry.key == key) {
+            let entry = cache.remove(index).expect("matched equation");
+            cache.push_back(entry);
+        } else {
+            let svg = equation.svg(rgba);
+            let Ok(tree) = resvg::usvg::Tree::from_str(&svg, &resvg::usvg::Options::default())
+            else {
+                return;
+            };
+            const MAX_SVG_BYTES: usize = 4 * 1024 * 1024;
+            if svg.len() > MAX_SVG_BYTES {
+                // Render a large valid equation, but do not retain its tree.
+                emit(&svg, &tree);
+                return;
+            }
+            let mut bytes = cache.iter().map(|entry| entry.svg.len()).sum::<usize>() + svg.len();
+            while cache.len() >= 256 || bytes > MAX_SVG_BYTES {
+                if let Some(entry) = cache.pop_front() {
+                    bytes -= entry.svg.len();
+                } else {
+                    break;
+                }
+            }
+            cache.push_back(EquationPaint { key, svg, tree });
+        }
+        if let Some(entry) = cache.back() {
+            emit(&entry.svg, &entry.tree);
+        }
+    });
+}
+
 /// Visit the same outlines and positioned inline math for raster and vector drawing exports.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn visit_layout(
@@ -624,10 +715,8 @@ pub(super) fn visit_layout(
 ) {
     LAYOUT.with(|ctx| {
         let mut ctx = ctx.borrow_mut();
-        let owned;
         let (layout, equations) = if fit {
-            owned = ctx.layout(text, wrap);
-            (&owned, &[][..])
+            (ctx.plain_layout(text, wrap), &[][..])
         } else {
             let cached = ctx.reflow_format(text, wrap, format);
             (&cached.layout, cached.equations.as_slice())
@@ -660,11 +749,8 @@ pub(super) fn visit_layout(
                     PositionedLayoutItem::InlineBox(b) => {
                         // Draw RaTeX's self-contained vector SVG at Parley's exact positioned inline box.
                         if let Some(item) = equations.get(b.id as usize) {
-                            let svg = item.equation.svg(rgba);
-                            if let Ok(tree) =
-                                resvg::usvg::Tree::from_str(&svg, &resvg::usvg::Options::default())
-                            {
-                                // RaTeX SVG uses pt units; normalize to the measured pixel box before rotation and zoom.
+                            with_equation_paint(&item.equation, rgba, |svg, tree| {
+                                // RaTeX SVG uses pt units; normalize to the measured pixel box.
                                 let local = Transform::from_scale(
                                     b.width / tree.size().width(),
                                     b.height / tree.size().height(),
@@ -672,11 +758,11 @@ pub(super) fn visit_layout(
                                 .post_translate(b.x, b.y)
                                 .post_concat(transform);
                                 emit(TextVector::Equation {
-                                    svg: &svg,
-                                    tree: &tree,
+                                    svg,
+                                    tree,
                                     transform: local,
                                 });
-                            }
+                            });
                         }
                         continue;
                     }
@@ -1151,6 +1237,186 @@ mod stability_literal_dollar_tests {
         assert!(
             actual.data() == expected.data(),
             "literal dollar changed legacy fitted pixels"
+        );
+    }
+}
+
+#[cfg(test)]
+mod bounded_cache_tests {
+    use super::*;
+    use drawcraft_scene::{Point, Rect, Scene, ShapeKind};
+
+    #[test]
+    fn paragraph_cache_reuses_shaping_and_evicts_old_layouts() {
+        let mut ctx = TextLayout::new();
+        let source = r"Example $\frac{x^2}{3}$ and $\cb{1}$";
+        let first = ctx
+            .reflow_format(source, Some(240.), TextFormat::default())
+            .equations[0]
+            .equation
+            .cache_id();
+        ctx.reflow_format("another paragraph", None, TextFormat::default());
+        let resized = ctx.reflow_format(source, Some(100.), TextFormat::default());
+        assert_eq!(resized.equations[0].equation.cache_id(), first);
+        assert_eq!(resized.width, Some(100.));
+        let changed = TextFormat {
+            size: 40.,
+            ..Default::default()
+        };
+        assert_ne!(
+            ctx.reflow_format(source, Some(100.), changed).equations[0]
+                .equation
+                .cache_id(),
+            first
+        );
+        for i in 0..140 {
+            ctx.reflow_format(&format!("Paragraph {i}"), None, TextFormat::default());
+        }
+        assert!(ctx.reflow.len() <= 128);
+        assert!(!ctx.reflow.iter().any(|entry| entry.text == source));
+    }
+
+    #[test]
+    fn equation_cache_keys_exact_ink_and_layout_identity() {
+        EQUATION_PAINT.with(|cache| cache.borrow_mut().clear());
+        let equation = drawcraft_math::Equation::parse(r"\frac{x^2}{3}", false, 20.).unwrap();
+        for rgba in [[0., 0., 0., 1.], [1., 0., 0., 0.6], [0., 0., 0., 1.]] {
+            let expected = equation.svg(rgba);
+            with_equation_paint(&equation, rgba, |svg, _| assert_eq!(svg, expected));
+        }
+        EQUATION_PAINT.with(|cache| {
+            let cache = cache.borrow();
+            assert_eq!(cache.len(), 2);
+            assert_eq!(
+                cache.back().unwrap().key,
+                (equation.cache_id(), [0f32, 0., 0., 1.].map(f32::to_bits))
+            );
+        });
+    }
+
+    #[test]
+    fn warm_layout_and_equation_cache_preserve_exact_raster_and_svg_output() {
+        let mut scene = Scene::default();
+        let text = scene
+            .add_text(
+                r"Mixed $\frac{x^2}{3}$, $\cb{1}$ and tabs".into(),
+                Rect::new(10., 10., 320., 100.),
+            )
+            .unwrap();
+        scene.set_text_wrap(text.id, true);
+        let table = scene
+            .add_table(
+                drawcraft_scene::table::Table::new(2, 2).unwrap(),
+                Rect::new(10., 140., 350., 250.),
+            )
+            .unwrap();
+        scene.set_cell(table.id, 0, 0, "unicode Ω".into());
+        scene.set_cell(table.id, 1, 1, "a\tb".into());
+        let viewport = crate::RenderViewport {
+            width: 400,
+            height: 300,
+            pixels_per_point: 1.25,
+            origin: Point::ZERO,
+        };
+        let ink = [12, 34, 56, 200];
+        let clear = || {
+            LAYOUT.with(|ctx| {
+                let mut ctx = ctx.borrow_mut();
+                ctx.reflow.clear();
+                ctx.plain = None;
+            });
+            EQUATION_PAINT.with(|cache| cache.borrow_mut().clear());
+        };
+        clear();
+        let cold = crate::render_scene_view(&scene, None, None, viewport, ink).unwrap();
+        let cold_svg = crate::render_svg_elements(&scene, ink).unwrap();
+        let warm = crate::render_scene_view(&scene, None, None, viewport, ink).unwrap();
+        assert_eq!(warm.data(), cold.data());
+        assert_eq!(crate::render_svg_elements(&scene, ink).unwrap(), cold_svg);
+        clear();
+        assert_eq!(
+            crate::render_scene_view(&scene, None, None, viewport, ink)
+                .unwrap()
+                .data(),
+            cold.data()
+        );
+        assert_eq!(scene.shape(text.id).unwrap().kind, ShapeKind::Text);
+    }
+}
+
+#[cfg(test)]
+mod glyph_cache_evaluation {
+    use super::*;
+    /// A favorable repeated single-glyph experiment, excluding shaping and
+    /// raster fill. Evaluate a cached origin path before adding production cache.
+    #[test]
+    #[ignore = "opt-in glyph-outline evaluation"]
+    fn measure_glyph_outline_prototype() {
+        let font = FontRef::from_index(
+            include_bytes!("../../../assets/fonts/inter/Inter-Regular.ttf"),
+            0,
+        )
+        .unwrap();
+        let glyph = font.charmap().map('A').unwrap();
+        let outlines = font.outline_glyphs();
+        let outline = outlines.get(glyph).unwrap();
+        let settings = || DrawSettings::unhinted(Size::new(20.), LocationRef::default());
+        let mut origin = PathBuilder::new();
+        outline
+            .draw(
+                settings(),
+                &mut GlyphPen {
+                    path: &mut origin,
+                    x: 0.,
+                    baseline: 0.,
+                },
+            )
+            .unwrap();
+        let origin = origin.finish().unwrap();
+        let make = |cached: bool| {
+            let mut path = PathBuilder::new();
+            for i in 0..20_000 {
+                let x = (i % 100) as f32 * 17.25;
+                let y = (i / 100) as f32 * 24.5;
+                if cached {
+                    let transformed = origin
+                        .clone()
+                        .transform(Transform::from_translate(x, y))
+                        .unwrap();
+                    path.push_path(&transformed);
+                } else {
+                    outline
+                        .draw(
+                            settings(),
+                            &mut GlyphPen {
+                                path: &mut path,
+                                x,
+                                baseline: y,
+                            },
+                        )
+                        .unwrap();
+                }
+            }
+            path.finish().unwrap()
+        };
+        let start = std::time::Instant::now();
+        let direct = make(false);
+        let direct_time = start.elapsed();
+        let start = std::time::Instant::now();
+        let cached = make(true);
+        let cached_time = start.elapsed();
+        let differences = direct
+            .points()
+            .iter()
+            .zip(cached.points())
+            .filter(|(a, b)| a != b)
+            .count();
+        assert_eq!(direct.verbs(), cached.verbs());
+        println!(
+            "20k repeated glyph outlines direct {:.3} ms; cached transform+append {:.3} ms; differing points {}",
+            direct_time.as_secs_f64() * 1000.,
+            cached_time.as_secs_f64() * 1000.,
+            differences
         );
     }
 }

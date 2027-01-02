@@ -101,7 +101,17 @@ fn decode_svg(bytes: &[u8]) -> Result<ImportedImage, String> {
     let mut options = resvg::usvg::Options::default();
     // Do not follow external file or network references embedded inside an SVG.
     options.image_href_resolver.resolve_string = Box::new(|_, _| None);
-    options.fontdb_mut().load_system_fonts();
+    // A self-contained SVG can share the same immutable font catalog. Keep
+    // the existing resolver restrictions and parsing policy for every import.
+    static FONT_DB: std::sync::OnceLock<std::sync::Arc<resvg::usvg::fontdb::Database>> =
+        std::sync::OnceLock::new();
+    options.fontdb = FONT_DB
+        .get_or_init(|| {
+            let mut fonts = resvg::usvg::fontdb::Database::new();
+            fonts.load_system_fonts();
+            std::sync::Arc::new(fonts)
+        })
+        .clone();
     let tree = resvg::usvg::Tree::from_data(bytes, &options)
         .map_err(|e| format!("Could not parse SVG: {e}"))?;
     // SVG accepts very large finite f32 dimensions. Widen before multiplying;

@@ -1,5 +1,7 @@
 //! Native LaTeX parsing and layout, independent of the desktop and document storage.
 pub mod completion;
+use std::sync::atomic::{AtomicU64, Ordering};
+static EQUATION_ID: AtomicU64 = AtomicU64::new(1);
 use ratex_layout::{LayoutOptions, layout, to_display_list, validate_layout};
 use ratex_types::{
     color::Color,
@@ -10,6 +12,8 @@ use ratex_types::{
 /// The sized equation owns a reusable vector display list, not a screenshot of the formula.
 #[derive(Debug, Clone)]
 pub struct Equation {
+    // Runtime identity of immutable layout; clones retain the same identity.
+    cache_id: u64,
     content: EquationContent,
     size: f32,
 }
@@ -34,6 +38,7 @@ impl Equation {
         // Recognize only the exact two chosen commands; ordinary math remains RaTeX's job.
         if let Some(checked) = checkbox_state(source) {
             return Some(Self {
+                cache_id: EQUATION_ID.fetch_add(1, Ordering::Relaxed),
                 content: EquationContent::Checkbox(checked),
                 size,
             });
@@ -60,10 +65,16 @@ impl Equation {
             return None;
         }
         Some(Self {
+            cache_id: EQUATION_ID.fetch_add(1, Ordering::Relaxed),
             content: EquationContent::Math(list),
             size,
         })
     }
+    /// Runtime cache key; never serialized or used as a document ID.
+    pub fn cache_id(&self) -> u64 {
+        self.cache_id
+    }
+
     /// Pixel metrics use ordinary text's font size as the em, including both ascent and descent.
     pub fn width(&self) -> f32 {
         match &self.content {

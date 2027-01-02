@@ -1398,3 +1398,75 @@ mod settled_render_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod phase_five_bench {
+    use super::*;
+    use std::{hint::black_box, time::Instant};
+    #[test]
+    #[ignore = "opt-in release text/math and SVG decoding benchmark"]
+    fn measure_text_math_and_svg_import() {
+        let paragraphs: Vec<_> = (1..=96)
+            .map(|i| format!(r"Example {i}: $\frac{{x^2}}{{{i}+1}}$ and $V=IR$"))
+            .collect();
+        for text in &paragraphs {
+            black_box(measure_styled_text(text, Some(240.), Default::default()));
+        }
+        let start = Instant::now();
+        for _ in 0..10 {
+            for text in &paragraphs {
+                black_box(measure_styled_text(text, Some(240.), Default::default()));
+            }
+        }
+        let layouts = start.elapsed();
+        let mut scene = Scene::default();
+        for (i, text) in paragraphs.iter().take(40).enumerate() {
+            let x = (i % 4) as f64 * 250.;
+            let y = (i / 4) as f64 * 65.;
+            scene
+                .add_text(text.clone(), Rect::new(x, y, x + 240., y + 60.))
+                .unwrap();
+        }
+        let table = scene
+            .add_table(
+                drawcraft_scene::table::Table::new(6, 5).unwrap(),
+                Rect::new(0., 660., 750., 925.),
+            )
+            .unwrap();
+        for row in 0..6 {
+            for col in 0..5 {
+                scene.set_cell(table.id, row, col, format!("Cell {row},{col}: Ω"));
+            }
+        }
+        let viewport = RenderViewport {
+            width: 1024,
+            height: 960,
+            pixels_per_point: 1.,
+            origin: Point::ZERO,
+        };
+        let color = [0, 0, 0, 255];
+        let expected = render_scene_view(&scene, None, None, viewport, color).unwrap();
+        let start = Instant::now();
+        for _ in 0..6 {
+            let actual = render_scene_view(&scene, None, None, viewport, color).unwrap();
+            assert_eq!(actual.data(), expected.data());
+            black_box(actual);
+        }
+        let render = start.elapsed();
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="320" height="100"><rect width="320" height="100" fill="white"/><text x="10" y="40" font-family="DejaVu Sans" font-size="20">DrawCraft Ω</text></svg>"#.as_bytes();
+        let expected = decode_image(svg, Some("svg")).unwrap().asset;
+        let start = Instant::now();
+        for _ in 0..12 {
+            let actual = decode_image(svg, Some("svg")).unwrap().asset;
+            assert_eq!(actual, expected);
+            black_box(actual);
+        }
+        let imports = start.elapsed();
+        println!(
+            "960 repeated mixed layouts {:.3} ms; 6 full mixed text+math+table frames {:.3} ms; 12 identical SVG decodes {:.3} ms",
+            layouts.as_secs_f64() * 1000.,
+            render.as_secs_f64() * 1000.,
+            imports.as_secs_f64() * 1000.
+        );
+    }
+}
