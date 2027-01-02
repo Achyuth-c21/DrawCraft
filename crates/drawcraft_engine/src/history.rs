@@ -1,16 +1,17 @@
 //! Bounded document history, independent of desktop input and render caches.
 use crate::{Engine, Scene};
+use drawcraft_scene::SceneDelta;
 use std::collections::VecDeque;
 
 /// Keep memory and undo depth bounded; immutable image and pen payloads are shared.
 const HISTORY_LIMIT: usize = 100;
 
-/// Scene snapshots preserve ordering, object identifiers and every associated payload.
+/// Completed edits retain only changed records, their exact ordering and ID allocation.
 /// Transient selection, tools, viewport and laser state are deliberately excluded.
 #[derive(Default, Debug)]
 pub(super) struct History {
-    undo: VecDeque<Scene>,
-    redo: Vec<Scene>,
+    undo: VecDeque<SceneDelta>,
+    redo: Vec<SceneDelta>,
     // Capture a gesture once, not once per movement or keystroke.
     pub(super) selection_start: Option<Scene>,
     pub(super) cell_start: Option<Scene>,
@@ -19,26 +20,25 @@ pub(super) struct History {
 impl History {
     /// Ignore no-op gestures, and discard the redo branch only after a genuine change.
     pub(super) fn record(&mut self, before: Scene, after: &Scene) {
-        if before != *after {
-            // Live cell keystrokes do not call record. An independent recorded
-            // mutation must end their pending transaction at its own before-state,
-            // otherwise the cell undo snapshot absorbs the unrelated edit.
+        if let Some(delta) = SceneDelta::between(&before, after) {
+            // Close the active cell transaction against the independent
+            // mutation's before-state, not against that mutation's result.
             if let Some(cell_before) = self.cell_start.take()
-                && cell_before != before
+                && let Some(cell_delta) = SceneDelta::between(&cell_before, &before)
             {
-                self.push_undo(cell_before);
+                self.push_undo(cell_delta);
             }
-            self.push_undo(before);
+            self.push_undo(delta);
             self.redo.clear();
         }
     }
 
-    /// Evict the oldest snapshot at the fixed limit.
-    fn push_undo(&mut self, scene: Scene) {
+    /// Evict the oldest completed edit at the fixed undo limit.
+    fn push_undo(&mut self, delta: SceneDelta) {
         if self.undo.len() == HISTORY_LIMIT {
             self.undo.pop_front();
         }
-        self.undo.push_back(scene);
+        self.undo.push_back(delta);
     }
 }
 
@@ -76,9 +76,11 @@ impl Engine {
         let Some(previous) = self.history.undo.pop_back() else {
             return false;
         };
-        self.history
-            .redo
-            .push(std::mem::replace(&mut self.scene, previous));
+        if !previous.apply_backward(&mut self.scene) {
+            self.history.undo.push_back(previous);
+            return false;
+        }
+        self.history.redo.push(previous);
         self.history_restored();
         true
     }
@@ -89,8 +91,11 @@ impl Engine {
         let Some(next) = self.history.redo.pop() else {
             return false;
         };
-        self.history
-            .push_undo(std::mem::replace(&mut self.scene, next));
+        if !next.apply_forward(&mut self.scene) {
+            self.history.redo.push(next);
+            return false;
+        }
+        self.history.push_undo(next);
         self.history_restored();
         true
     }
@@ -122,6 +127,62 @@ mod tests {
         engine.begin_shape(ShapeKind::Rectangle, Point::new(x, 20.));
         engine.update_shape(Point::new(x + 40., 60.));
         engine.finish_shape().unwrap()
+    }
+
+    /// Explicit same-fixture benchmark for retained undo memory and editing
+    /// overhead. Run in a fresh release test process for before/after comparisons.
+    #[test]
+    #[ignore = "explicit history performance measurement"]
+    fn measure_history_retention() {
+        use std::time::Instant;
+        fn rss_kib() -> Option<u64> {
+            std::fs::read_to_string("/proc/self/status")
+                .ok()?
+                .lines()
+                .find(|line| line.starts_with("VmRSS:"))?
+                .split_whitespace()
+                .nth(1)?
+                .parse()
+                .ok()
+        }
+        let mut scene = Scene::default();
+        for i in 0..2_000 {
+            let x = f64::from(i % 50) * 160.;
+            let y = f64::from(i / 50) * 40.;
+            scene
+                .add_text(
+                    format!("Editable engineering text {i}"),
+                    Rect::new(x, y, x + 150., y + 20.),
+                )
+                .unwrap();
+        }
+        let mut engine = Engine::default();
+        engine.open_scene(scene.clone()).unwrap();
+        let baseline = rss_kib();
+        let start = Instant::now();
+        for i in 0..100 {
+            rectangle(&mut engine, 10000. + f64::from(i) * 50.);
+        }
+        let edit_ms = start.elapsed().as_secs_f64() * 1000.;
+        let retained = rss_kib();
+        let final_scene = engine.scene().clone();
+        let start = Instant::now();
+        for _ in 0..100 {
+            assert!(engine.undo());
+        }
+        let undo_ms = start.elapsed().as_secs_f64() * 1000.;
+        assert_eq!(engine.scene(), &scene);
+        assert!(!engine.can_undo());
+        let start = Instant::now();
+        for _ in 0..100 {
+            assert!(engine.redo());
+        }
+        let redo_ms = start.elapsed().as_secs_f64() * 1000.;
+        assert_eq!(engine.scene(), &final_scene);
+        let growth = baseline.zip(retained).map(|(a, b)| b as i64 - a as i64);
+        println!(
+            "objects=2000 edits=100 RSS before={baseline:?} after={retained:?} growth_KiB={growth:?} edit_ms={edit_ms:.3} undo_ms={undo_ms:.3} redo_ms={redo_ms:.3}"
+        );
     }
 
     /// Completed selection drags produce one action; canceled and no-op edits preserve redo.

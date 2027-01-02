@@ -21,7 +21,9 @@ mod grouping;
 mod connectors;
 pub use connectors::Attachment;
 // Library copies retain all editable scene payloads and remap scene-local IDs.
+mod delta;
 mod library;
+pub use delta::SceneDelta;
 pub use image::ImageAsset;
 use pen::PenStroke;
 use segment::Segment;
