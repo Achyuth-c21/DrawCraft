@@ -129,19 +129,22 @@ pub(super) enum PropertyAction {
 }
 impl PropertiesPanel {
     /// Use the same pinned rectangle for input exclusion and actual painting.
-    /// Re-anchor when the pointer leaves, selection changes, or camera/viewport moves.
+    /// Re-anchor when the pointer leaves the panel and its popups, selection changes, or the view moves.
     pub(super) fn panel_bounds(
         &mut self,
         title: Rect,
         view: View,
         selected: Option<SelectedProperties>,
         pointer: Option<Pos2>,
+        popup_open: bool,
     ) -> Option<Rect> {
         if let Some((id, original, rect)) = self.font_step_anchor
             && selected.is_some_and(|p| p.id == id)
             && view.screen == original.screen
             && view.camera == original.camera
-            && pointer.is_some_and(|p| rect.contains(p))
+            // An owned popup can extend beyond the panel. Moving into it must not
+            // relocate its trigger or the picker while choosing a value.
+            && (popup_open || self.picker.is_some() || pointer.is_some_and(|p| rect.contains(p)))
         {
             return Some(rect);
         }
@@ -519,15 +522,7 @@ impl PropertiesPanel {
         }
         if selected.kind == ShapeKind::Text {
             label(ui, Pos2::new(left, y + 16.), "Font size", colors.text, 12.);
-            if let Some(n) = step(
-                ui,
-                rect,
-                y,
-                colors,
-                style.text.size.round() as usize,
-                "font size",
-                (8, 128),
-            ) {
+            if let Some(n) = step(ui, rect, y, colors, style.text.size, "font size", (8, 128)) {
                 style.text.size = n as f32;
             }
             y += 39.;
@@ -597,12 +592,12 @@ impl PropertiesPanel {
         }
         if let Some((rows, cols)) = selected.table {
             label(ui, Pos2::new(left, y + 16.), "Rows", colors.text, 12.);
-            if let Some(n) = step(ui, rect, y, colors, rows, "rows", (1, 50)) {
+            if let Some(n) = step(ui, rect, y, colors, rows as f32, "rows", (1, 50)) {
                 action = Some(PropertyAction::Dimensions(n, cols));
             }
             y += 39.;
             label(ui, Pos2::new(left, y + 16.), "Columns", colors.text, 12.);
-            if let Some(n) = step(ui, rect, y, colors, cols, "columns", (1, 50)) {
+            if let Some(n) = step(ui, rect, y, colors, cols as f32, "columns", (1, 50)) {
                 action = Some(PropertyAction::Dimensions(rows, n));
             }
             y += 39.;
@@ -928,6 +923,8 @@ fn font_family_selector(ui: &mut egui::Ui, rect: Rect, colors: Palette, family: 
     // Reuse the popup's native viewport placement and scroll its rows on a short
     // viewport. Its own memory ID keeps the existing canvas/shortcut gates intact.
     let max_height = (ui.ctx().content_rect().height() - 32.).clamp(32., 280.);
+    let mut picked = false;
+    let escape = ui.input(|i| i.key_pressed(egui::Key::Escape));
     egui::Popup::menu(&response)
         .id(popup_id)
         .width(rect.width())
@@ -967,11 +964,17 @@ fn font_family_selector(ui: &mut egui::Ui, rect: Rect, colors: Palette, family: 
                         .corner_radius(8.);
                         if ui.add_sized(Vec2::new(width, 28.), row).clicked() {
                             *family = candidate;
+                            picked = true;
                             ui.close();
                         }
                     }
                 });
         });
+    // Restore the trigger after choosing or cancelling with Escape, but
+    // do not steal focus from an unrelated control clicked outside the menu.
+    if (picked || (open && escape)) && !egui::Popup::is_id_open(ui.ctx(), popup_id) {
+        response.request_focus();
+    }
 }
 
 fn step(
@@ -979,23 +982,30 @@ fn step(
     rect: Rect,
     y: f32,
     colors: Palette,
-    value: usize,
+    value: f32,
     id: &str,
     limits: (usize, usize),
 ) -> Option<usize> {
     let (min, max) = limits;
     let mut next = None;
-    for (i, text) in ["−".to_owned(), value.to_string(), "+".to_owned()]
-        .into_iter()
-        .enumerate()
+    for (i, text) in [
+        "−".to_owned(),
+        (value.round() as usize).to_string(),
+        "+".to_owned(),
+    ]
+    .into_iter()
+    .enumerate()
     {
         let r = control_rect(rect, y, i, 3);
         if tile(ui, r, colors, false, (id, i), id) {
-            if i == 0 && value > min {
-                next = Some(value - 1);
+            // Corner scaling can produce fractional font sizes. Step toward the
+            // next integer using the real value rather than its rounded display.
+            // Integer table dimensions retain the same +/- one behavior.
+            if i == 0 && value > min as f32 {
+                next = Some((value.ceil() as usize - 1).max(min));
             }
-            if i == 2 && value < max {
-                next = Some(value + 1);
+            if i == 2 && value < max as f32 {
+                next = Some((value.floor() as usize + 1).min(max));
             }
         }
         ui.painter().text(
@@ -1142,6 +1152,24 @@ mod tests {
         style.text.size += 1.;
         let action = PropertyAction::Style(style);
         let pointer = Some(rect.center());
+        // Both native font menus and the custom picker extend outside
+        // the original panel. Preserve the pin until they are dismissed.
+        let outside = Some(Pos2::new(10., 700.));
+        panel.remember_font_step(selected, &action, view, rect, pointer);
+        assert_eq!(
+            panel.panel_bounds(title, view, Some(changed), outside, true),
+            Some(rect)
+        );
+        panel.picker = Some(ColorPicker::new(false, rect, [0, 0, 0, 255]));
+        assert_eq!(
+            panel.panel_bounds(title, view, Some(changed), outside, false),
+            Some(rect)
+        );
+        panel.close_picker();
+        assert_eq!(
+            panel.panel_bounds(title, view, Some(changed), outside, false),
+            Some(bounds(title, screen, changed))
+        );
         let mut moved_view = view;
         moved_view.camera.zoom = 2.;
         let mut resized_view = view;
@@ -1157,15 +1185,182 @@ mod tests {
         ] {
             panel.remember_font_step(selected, &action, view, rect, pointer);
             assert_eq!(
-                panel.panel_bounds(title, view, Some(changed), pointer),
+                panel.panel_bounds(title, view, Some(changed), pointer, false),
                 Some(rect)
             );
             assert_eq!(
-                panel.panel_bounds(title, next_view, next_selected, next_pointer),
+                panel.panel_bounds(title, next_view, next_selected, next_pointer, false),
                 next_selected.map(|s| bounds(title, next_view.screen, s))
             );
             assert!(panel.font_step_anchor.is_none());
         }
+    }
+
+    #[test]
+    fn stepper_reaches_fractional_font_limits_and_preserves_integer_steps() {
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800., 600.));
+        let rect = Rect::from_min_size(Pos2::new(100., 100.), Vec2::new(252., 200.));
+        for (value, limits, direction, expected) in [
+            (8.4, (8, 128), 0, Some(8)),
+            (127.6, (8, 128), 2, Some(128)),
+            (8., (8, 128), 0, None),
+            (128., (8, 128), 2, None),
+            (20.4, (8, 128), 0, Some(20)),
+            (20.6, (8, 128), 2, Some(21)),
+            (3., (1, 50), 0, Some(2)),
+            (3., (1, 50), 2, Some(4)),
+        ] {
+            let ctx = egui::Context::default();
+            let pos = control_rect(rect, rect.top(), direction, 3).center();
+            let run = |events| {
+                let mut result = None;
+                let mut output = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        focused: true,
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        result = step(
+                            ui,
+                            rect,
+                            rect.top(),
+                            Palette::new(false),
+                            value,
+                            "test step",
+                            limits,
+                        );
+                    },
+                );
+                output.textures_delta.clear();
+                result
+            };
+            let click = |pressed| {
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ]
+            };
+            run(vec![]);
+            assert_eq!(run(click(true)), None);
+            assert_eq!(run(click(false)), expected, "{value}, {direction}");
+        }
+    }
+
+    /// Exercise the actual desktop frame: opening an owned popup after a
+    /// step must not move the properties panel or dismiss Library.
+    #[test]
+    fn font_popup_keeps_step_anchor_and_library() {
+        use super::super::{DrawCraft, Icon};
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280., 800.));
+        let mut app = DrawCraft::default();
+        let mut scene = drawcraft_scene::Scene::default();
+        let text = "The quick brown fox jumps over the lazy dog";
+        let format = drawcraft_scene::style::TextFormat::default();
+        let (w, h) = drawcraft_render::measure_styled_text(text, None, format);
+        let object = scene
+            .add_text(
+                text.into(),
+                drawcraft_scene::Rect::new(100., 200., 100. + w, 200. + h),
+            )
+            .unwrap();
+        app.shape_canvas.open_document(scene).unwrap();
+        app.active = Icon::Select;
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut run = |app: &mut DrawCraft, events: Vec<egui::Event>| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    focused: true,
+                    events,
+                    ..Default::default()
+                },
+                |ui| eframe::App::ui(app, ui, &mut frame),
+            );
+            out.textures_delta.clear();
+            out.shapes
+        };
+        let click = |pos: Pos2, pressed| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+        let center = Pos2::new(100. + w as f32 / 2., 200. + h as f32 / 2.);
+        run(&mut app, vec![]);
+        run(&mut app, click(center, true));
+        run(&mut app, click(center, false));
+        let title = super::super::toolbar_layout(screen)[0];
+        let original = bounds(
+            title,
+            screen,
+            app.shape_canvas.selected_properties(screen).unwrap(),
+        );
+        let plus = control_rect(original, original.top() + 88., 2, 3).center();
+        for _ in 0..8 {
+            run(&mut app, click(plus, true));
+            run(&mut app, click(plus, false));
+        }
+        assert_eq!(
+            app.shape_canvas.document_scene().style(object.id).text.size,
+            format.size + 8.
+        );
+        assert_ne!(
+            bounds(
+                title,
+                screen,
+                app.shape_canvas.selected_properties(screen).unwrap()
+            ),
+            original
+        );
+        let selector = control_rect(original, original.top() + 127., 0, 1).center();
+        run(&mut app, click(selector, true));
+        run(&mut app, click(selector, false));
+        let shapes = run(&mut app, vec![]);
+        assert!(egui::Popup::is_any_open(&ctx));
+        let row = shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == "Playwrite ES" => {
+                    Some(t.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .expect("font row");
+        assert!(!original.contains(row), "test must leave the panel");
+        run(&mut app, vec![egui::Event::PointerMoved(row)]);
+        assert_eq!(
+            app.properties.font_step_anchor.map(|(_, _, r)| r),
+            Some(original),
+            "the open font popup must retain the original anchor"
+        );
+        // A click outside the popup must close just that popup, not Library.
+        app.library.set_open(true);
+        let blank = Pos2::new(20., 690.);
+        run(&mut app, click(blank, true));
+        assert!(
+            app.library.open,
+            "dismissing the font popup must not close Library"
+        );
+        run(&mut app, click(blank, false));
+        assert!(!egui::Popup::is_any_open(&ctx));
+        assert!(app.library.open);
+        assert_eq!(
+            app.shape_canvas.selected_properties(screen).unwrap().id,
+            object.id
+        );
     }
 
     #[test]
@@ -1175,8 +1370,8 @@ mod tests {
         let rect = Rect::from_min_size(Pos2::new(100., 100.), Vec2::new(132., 32.));
         let palette = Palette::new(false);
         let mut family = TextFamily::Inter;
-        let mut id = egui::Id::NULL;
-        let mut run = |family: &mut TextFamily, events: Vec<egui::Event>| {
+        let id = std::cell::Cell::new(egui::Id::NULL);
+        let run = |family: &mut TextFamily, events: Vec<egui::Event>| {
             let mut out = ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(screen),
@@ -1185,7 +1380,7 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| {
-                    id = ui.scope_id().with(("properties", "font-family"));
+                    id.set(ui.scope_id().with(("properties", "font-family")));
                     font_family_selector(ui, rect, palette, family);
                 },
             );
@@ -1225,6 +1420,11 @@ mod tests {
         run(&mut family, vec![]);
         assert_eq!(family, TextFamily::Chewy);
         assert!(!egui::Popup::is_any_open(&ctx));
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(id.get()),
+            "selection restores trigger focus"
+        );
         run(&mut family, click(rect.center(), true));
         run(&mut family, click(rect.center(), false));
         run(&mut family, vec![]);
@@ -1241,7 +1441,12 @@ mod tests {
         );
         assert!(!egui::Popup::is_any_open(&ctx));
         assert_eq!(family, TextFamily::Chewy);
-        assert_ne!(id, egui::Id::NULL);
+        assert_ne!(id.get(), egui::Id::NULL);
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(id.get()),
+            "Escape returns focus to the trigger"
+        );
     }
 
     /// The object-wide opacity rail must keep a held gesture render-only,

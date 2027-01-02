@@ -546,6 +546,7 @@ impl eframe::App for DrawCraft {
             self.shape_canvas.view(screen),
             props,
             ui.input(|i| i.pointer.hover_pos()),
+            egui::Popup::is_any_open(ui.ctx()),
         );
         // Share the exact Library/context-menu bounds with canvas gesture routing.
         let library_rect = self
@@ -593,9 +594,10 @@ impl eframe::App for DrawCraft {
             library_rect.unwrap_or(Rect::NOTHING),
             self.library.context_bounds().unwrap_or(Rect::NOTHING),
         ];
-        // A blank canvas click dismisses Library in the same frame as ordinary deselection.
+        // A blank canvas click dismisses Library only when no popup owns that click.
         if !self.file_menu_open
             && !self.properties.picker_open()
+            && !egui::Popup::is_any_open(ui.ctx())
             && !self.files.busy()
             && self.file_notice.is_none()
             && self.confirm_file_action.is_none()
@@ -783,9 +785,13 @@ impl eframe::App for DrawCraft {
         let selected = self.shape_canvas.selected_properties(screen);
         let view = self.shape_canvas.view(screen);
         let pointer = ui.input(|i| i.pointer.hover_pos());
-        let props_rect = self
-            .properties
-            .panel_bounds(title_rect, view, selected, pointer);
+        let props_rect = self.properties.panel_bounds(
+            title_rect,
+            view,
+            selected,
+            pointer,
+            egui::Popup::is_any_open(ui.ctx()),
+        );
         if let (Some(selected), Some(r)) = (selected, props_rect) {
             // A compositor-forced tiny viewport may have no feasible panel.
             if r.is_positive() {
