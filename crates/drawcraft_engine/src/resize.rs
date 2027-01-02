@@ -2,6 +2,7 @@
 
 use drawcraft_scene::{
     Point, Rect, Shape,
+    style::TextFormat,
     transform::{Edge, ResizeTarget},
 };
 
@@ -15,6 +16,8 @@ pub(super) struct ResizeDrag {
     pub(super) anchor: Point,
     // Standalone text restores its original wrapping policy if the drag is canceled.
     pub(super) original_text_wrap: Option<bool>,
+    // Corner scaling is always relative to the press-time font size.
+    pub(super) original_text_size: Option<f32>,
 }
 
 impl ResizeDrag {
@@ -40,7 +43,7 @@ impl ResizeDrag {
         local_bounds + (desired_center - local_bounds.center())
     }
 
-    /// Text resizing changes only paragraph width. Height follows the measured content.
+    /// Side handles resize only paragraph width; height follows measured content.
     /// Keep the opposite horizontal edge and original top edge fixed in rotated local space.
     pub(super) fn text_bounds(
         self,
@@ -48,17 +51,15 @@ impl ResizeDrag {
         text: &str,
         measure: impl Fn(&str, Option<f64>) -> (f64, f64),
     ) -> Option<Rect> {
-        use drawcraft_scene::transform::{Corner, rotate_point};
+        use drawcraft_scene::transform::rotate_point;
         let original = self.original.bounds;
         let center = original.center();
         let delta = rotate_point(point, center, -self.original.angle)
             - rotate_point(self.anchor, center, -self.original.angle);
         let left = match self.target {
-            ResizeTarget::Corner(Corner::TopLeft | Corner::BottomLeft)
-            | ResizeTarget::Edge(Edge::Left) => true,
-            ResizeTarget::Corner(Corner::TopRight | Corner::BottomRight)
-            | ResizeTarget::Edge(Edge::Right) => false,
-            ResizeTarget::Edge(Edge::Top | Edge::Bottom) => return None,
+            ResizeTarget::Edge(Edge::Left) => true,
+            ResizeTarget::Edge(Edge::Right) => false,
+            _ => return None,
         };
         // Vertical-only motion must preserve even legacy text narrower than the
         // minimum wrap width. Clamping first would create an unintended edit.
@@ -81,6 +82,82 @@ impl ResizeDrag {
         let local = Rect::from_origin_size(Point::new(x, original.y0), (width, height.max(2.)));
         let target_center = rotate_point(local.center(), center, self.original.angle);
         Some(local + (target_center - local.center()))
+    }
+
+    /// Scale the real font on a corner drag, retaining natural width or the
+    /// existing wrap policy. Side drags keep the press-time font size.
+    pub(super) fn text_resize(
+        self,
+        point: Point,
+        text: &str,
+        mut format: TextFormat,
+        measure: impl Fn(&str, Option<f64>, TextFormat) -> (f64, f64),
+    ) -> Option<(Rect, f32, bool)> {
+        use drawcraft_scene::transform::{Corner, rotate_point};
+        let original = self.original.bounds;
+        let original_size = self.original_text_size?;
+        let original_wrap = self.original_text_wrap.unwrap_or(false);
+        format.size = original_size;
+        let ResizeTarget::Corner(corner) = self.target else {
+            let bounds =
+                self.text_bounds(point, text, |text, width| measure(text, width, format))?;
+            let wrapped = original_wrap || (bounds.width() - original.width()).abs() >= 1e-6;
+            return Some((bounds, original_size, wrapped));
+        };
+
+        // Project anchor-relative pointer motion onto the object's local diagonal.
+        // This yields one uniform scale without flipping text if the pointer
+        // crosses the fixed corner. Use the existing supported font-size range.
+        let center = original.center();
+        let fixed = corner.opposite().point(original);
+        let diagonal = corner.point(original) - fixed;
+        let length = diagonal.x.hypot(diagonal.y);
+        if !length.is_finite() || length <= 0. {
+            return None;
+        }
+        let delta = rotate_point(point, center, -self.original.angle)
+            - rotate_point(self.anchor, center, -self.original.angle);
+        let scale = 1.
+            + (delta.x / length) * (diagonal.x / length)
+            + (delta.y / length) * (diagonal.y / length);
+        if !scale.is_finite() {
+            return None;
+        }
+        format.size = (f64::from(original_size) * scale).clamp(8., 128.) as f32;
+        // Returning to the press (or a clamped no-op) restores exact original
+        // geometry instead of creating a subtly remeasured history entry.
+        if format.size == original_size {
+            return Some((original, original_size, original_wrap));
+        }
+        let scale = f64::from(format.size) / f64::from(original_size);
+        let wrap = original_wrap.then_some(original.width() * scale);
+        if wrap.is_some_and(|w| !w.is_finite() || w <= 0.) {
+            return None;
+        }
+        let (width, height) = measure(text, wrap, format);
+        let width = wrap.map_or(width, |w| w.max(width));
+        if !width.is_finite() || !height.is_finite() || width <= 0. || height <= 0. {
+            return None;
+        }
+        let origin = Point::new(
+            if matches!(corner, Corner::TopLeft | Corner::BottomLeft) {
+                fixed.x - width
+            } else {
+                fixed.x
+            },
+            if matches!(corner, Corner::TopLeft | Corner::TopRight) {
+                fixed.y - height
+            } else {
+                fixed.y
+            },
+        );
+        let local = Rect::from_origin_size(origin, (width, height));
+        let target_center = rotate_point(local.center(), center, self.original.angle);
+        Some((
+            local + (target_center - local.center()),
+            format.size,
+            original_wrap,
+        ))
     }
 
     /// Existing edge and corner resize calculations operate in unrotated local axes.

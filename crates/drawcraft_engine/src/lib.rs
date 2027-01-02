@@ -583,6 +583,8 @@ impl Engine {
                     anchor: point,
                     original_text_wrap: (original.kind == ShapeKind::Text)
                         .then(|| self.scene.text_wraps(original.id)),
+                    original_text_size: (original.kind == ShapeKind::Text)
+                        .then(|| self.scene.style(original.id).text.size),
                 };
                 if original.kind == ShapeKind::Table && self.scene.table(original.id).is_some() {
                     self.table_drag = Some(TableDrag::new(
@@ -1124,7 +1126,14 @@ impl Engine {
                 self.transform_changed();
             }
         } else if self.is_text_resizing() {
-            self.update_formatted_text_resize(point, |text, width, _| measure(text, width));
+            // The legacy callback measures default-size text; normalize its
+            // width and metrics when a corner requests a different font size.
+            self.update_formatted_text_resize(point, |text, width, format| {
+                let scale = f64::from(format.size)
+                    / f64::from(drawcraft_scene::style::TextFormat::default().size);
+                let (w, h) = measure(text, width.map(|w| w / scale));
+                (w * scale, h * scale)
+            });
         } else {
             self.update_selection_drag(point);
         }
@@ -1143,29 +1152,32 @@ impl Engine {
             let Some(text) = self.scene.text(drag.original.id) else {
                 return;
             };
-            let format = self.scene.style(drag.original.id).text;
-            if let Some(bounds) =
-                drag.text_bounds(point, text, |text, width| measure(text, width, format))
+            let mut style = self.scene.style(drag.original.id);
+            if let Some((bounds, size, wrapped)) =
+                drag.text_resize(point, text, style.text, measure)
+                && bounds.is_finite()
+                && bounds.width().is_finite()
+                && bounds.height().is_finite()
+                && bounds.width() > 0.
+                && bounds.height() > 0.
+                && bounds.center().is_finite()
             {
-                let same_width = (bounds.width() - drag.original.bounds.width()).abs() < 1e-6;
-                let wrapped = if same_width {
-                    drag.original_text_wrap.unwrap_or(false)
-                } else {
-                    true
-                };
-                // No-op text resizes (including vertical-only motion) do not
-                // need a scene copy. Real reflow must capture geometry and mode.
+                // Capture only the first real change, including the original
+                // font style and wrap policy. Every sample uses press-time size.
                 if self.history.selection_start.is_none() {
                     if bounds == drag.original.bounds
+                        && size == drag.original_text_size.unwrap_or(style.text.size)
                         && wrapped == drag.original_text_wrap.unwrap_or(false)
                     {
                         return;
                     }
                     self.history.selection_start = Some(self.scene.clone());
                 }
+                style.text.size = size;
                 let changed = self.scene.set_shape_bounds(drag.original.id, bounds);
                 let mode = self.scene.set_text_wrap(drag.original.id, wrapped);
-                if changed || mode {
+                let format_changed = self.scene.set_style(drag.original.id, style);
+                if changed || mode || format_changed {
                     self.transform_changed();
                 }
             }
@@ -1292,6 +1304,13 @@ impl Engine {
             self.restore_transform_snapshot();
             return;
         }
+        // Text scaling changes style as well as geometry. The existing
+        // transform snapshot restores both, including related connectors.
+        if self.is_text_resizing() {
+            self.resizing = None;
+            self.restore_transform_snapshot();
+            return;
+        }
         // An endpoint may now reference a different object, or a target transform may have
         // changed other paths. Restore all affected data atomically from the existing snapshot.
         if self
@@ -1322,17 +1341,13 @@ impl Engine {
             // Canceling a live object transform also leaves the other layers unchanged.
             self.transform_changed();
         }
-        if let Some(drag) = self.resizing.take() {
-            let changed = self
+        // Text resize cancellation restored the complete snapshot above.
+        if let Some(drag) = self.resizing.take()
+            && self
                 .scene
-                .set_shape_bounds(drag.original.id, drag.original.bounds);
-            let policy = drag
-                .original_text_wrap
-                .is_some_and(|wrap| self.scene.set_text_wrap(drag.original.id, wrap));
-            // Escape restores both geometry and the original wrapping policy.
-            if changed || policy {
-                self.transform_changed();
-            }
+                .set_shape_bounds(drag.original.id, drag.original.bounds)
+        {
+            self.transform_changed();
         }
     }
 }
@@ -1844,7 +1859,8 @@ mod text_tests {
         engine.finish_selection_drag();
         let moved = engine.scene().shapes()[0];
         assert_eq!(moved.bounds, Rect::new(150., 150., 250., 190.));
-        let handle = transform::corner_handle(moved.bounds, transform::Corner::BottomRight);
+        let outline = transform::selection_bounds(moved.bounds);
+        let handle = Point::new(outline.x1, outline.center().y);
         engine.begin_selection(handle);
         engine.update_selection_with_table(
             Point::new(handle.x + 50., handle.y + 20.),
@@ -2206,20 +2222,117 @@ mod stability_text_resize_tests {
     use super::*;
 
     /// Narrow legacy text must not become a 16-point wrapped box on a purely
-    /// vertical corner motion; unsupported vertical edges must not advertise resize.
+    /// vertical side-handle motion. Corners now intentionally scale the font.
     #[test]
-    fn narrow_text_vertical_only_drag_is_noop() {
+    fn narrow_text_vertical_only_side_drag_is_noop() {
         let mut e = Engine::default();
         let text = e
             .add_text(".".into(), Rect::new(100., 100., 106., 124.))
             .unwrap();
-        let corner = transform::corner_handle(text.bounds, transform::Corner::BottomRight);
+        let outline = transform::selection_bounds(text.bounds);
+        let side = Point::new(outline.x1, outline.center().y);
         let measure = |_: &str, _: Option<f64>, _: drawcraft_scene::style::TextFormat| (16., 24.);
-        e.begin_selection(corner);
-        e.update_formatted_text_resize(corner + Point::new(0., 1.).to_vec2(), measure);
+        e.begin_selection(side);
+        e.update_formatted_text_resize(side + Point::new(0., 1.).to_vec2(), measure);
         e.finish_selection_drag();
         assert_eq!(e.scene().shapes()[0].bounds, text.bounds);
         assert!(!e.scene().text_wraps(text.id));
+    }
+
+    /// A corner changes actual font size rather than introducing paragraph wrapping.
+    #[test]
+    fn text_corner_scales_font_and_keeps_opposite_corner() {
+        use drawcraft_scene::transform::Corner;
+        let measure = |_: &str, wrap: Option<f64>, format: drawcraft_scene::style::TextFormat| {
+            let scale = f64::from(format.size) / 20.;
+            (wrap.unwrap_or(100. * scale), 40. * scale)
+        };
+        for corner in Corner::ALL {
+            let mut engine = Engine::default();
+            let original = engine
+                .add_text("Text $V=IR$".into(), Rect::new(100., 100., 200., 140.))
+                .unwrap();
+            let before = engine.scene().clone();
+            let anchor = transform::corner_handle(original.bounds, corner);
+            let fixed = corner.opposite().point(original.bounds);
+            let diagonal = corner.point(original.bounds) - fixed;
+            engine.begin_selection(anchor);
+            engine.update_formatted_text_resize(anchor + diagonal, measure);
+            assert_eq!(engine.scene().style(original.id).text.size, 40.);
+            let resized = engine.scene().shapes()[0];
+            assert_eq!(resized.bounds.width(), 200.);
+            assert_eq!(resized.bounds.height(), 80.);
+            assert_eq!(corner.opposite().point(resized.bounds), fixed);
+            assert!(!engine.scene().text_wraps(original.id));
+            engine.finish_selection_drag();
+            let after = engine.scene().clone();
+            assert!(engine.undo());
+            assert_eq!(engine.scene(), &before);
+            assert!(engine.redo());
+            assert_eq!(engine.scene(), &after);
+        }
+    }
+
+    /// Scaling a wrapped, rotated object retains its wrap and fixed world
+    /// corner; cancel and returning to the press restore every saved field.
+    #[test]
+    fn wrapped_rotated_text_corner_scaling_cancels_exactly_and_clamps_size() {
+        use drawcraft_scene::transform::{Corner, rotate_point};
+        let mut scene = Scene::default();
+        let original = scene
+            .add_text(
+                "Wrapped text $V=IR$".into(),
+                Rect::new(100., 100., 200., 140.),
+            )
+            .unwrap();
+        scene.set_text_wrap(original.id, true);
+        scene.set_shape_angle(original.id, std::f64::consts::FRAC_PI_4);
+        let mut style = scene.style(original.id);
+        style.text.size = 32.;
+        scene.set_style(original.id, style);
+        let before = scene.clone();
+        let mut engine = Engine::default();
+        engine.open_scene(scene).unwrap();
+        let original = engine.scene().shapes()[0];
+        engine.begin_selection(original.bounds.center());
+        engine.finish_selection_drag();
+        let world = |p| rotate_point(p, original.bounds.center(), original.angle);
+        let corner = Corner::BottomRight;
+        let handle = world(transform::corner_handle(original.bounds, corner));
+        let fixed = world(corner.opposite().point(original.bounds));
+        let diagonal = world(corner.point(original.bounds)) - fixed;
+        let measure = |_: &str, wrap: Option<f64>, format: drawcraft_scene::style::TextFormat| {
+            (wrap.unwrap_or(100.), 40. * f64::from(format.size) / 32.)
+        };
+
+        engine.begin_selection(handle);
+        engine.update_formatted_text_resize(handle + diagonal * 100., measure);
+        let scaled = engine.scene().shapes()[0];
+        assert_eq!(engine.scene().style(original.id).text.size, 128.);
+        assert!(engine.scene().text_wraps(original.id));
+        assert!((scaled.bounds.width() - 400.).abs() < 1e-6);
+        let actual_fixed = rotate_point(
+            corner.opposite().point(scaled.bounds),
+            scaled.bounds.center(),
+            scaled.angle,
+        );
+        assert!(actual_fixed.distance(fixed) < 1e-6);
+        engine.update_formatted_text_resize(handle - diagonal * 2., measure);
+        assert_eq!(engine.scene().style(original.id).text.size, 8.);
+        engine.cancel_selection_drag();
+        assert_eq!(engine.scene(), &before);
+        assert!(!engine.undo(), "canceled scaling must not add history");
+
+        engine.begin_selection(handle);
+        engine.update_formatted_text_resize(handle + diagonal, measure);
+        assert_eq!(engine.scene().style(original.id).text.size, 64.);
+        engine.update_formatted_text_resize(handle, measure);
+        engine.finish_selection_drag();
+        assert_eq!(engine.scene(), &before);
+        assert!(
+            !engine.undo(),
+            "returning to the press must not create history"
+        );
     }
 
     #[test]

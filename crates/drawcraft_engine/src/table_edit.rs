@@ -177,6 +177,7 @@ mod stability_outer_resize_tests {
                 target: ResizeTarget::Corner(Corner::BottomRight),
                 anchor,
                 original_text_wrap: None,
+                original_text_size: None,
             };
             let snapshot = scene.table(shape.id).unwrap().clone();
             let mut drag = TableDrag::new(original, anchor, TableDragKind::Outer(resize));

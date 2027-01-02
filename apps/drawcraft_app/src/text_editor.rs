@@ -967,6 +967,84 @@ mod tests {
         assert!(wider.bounds.height() < longer.bounds.height());
     }
 
+    /// Actual Parley/RaTeX metrics must scale plain text, standalone math and
+    /// mixed content through the same desktop corner-resize path.
+    #[test]
+    fn corner_resize_scales_text_and_equations_with_actual_layout() {
+        use super::super::{DrawCraft, Icon};
+        use drawcraft_scene::transform::Corner;
+        let screen = egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(1400., 900.));
+        for text in ["DrawCraft text", r"$\frac{a}{b}$", r"Voltage $V=IR$"] {
+            let ctx = egui::Context::default();
+            let mut app = DrawCraft::default();
+            let mut scene = drawcraft_scene::Scene::default();
+            let format = drawcraft_scene::style::TextFormat::default();
+            let (w, h) = drawcraft_render::measure_styled_text(text, None, format);
+            let original = scene
+                .add_text(
+                    text.into(),
+                    drawcraft_scene::Rect::new(100., 200., 100. + w, 200. + h),
+                )
+                .unwrap();
+            app.shape_canvas.open_document(scene.clone()).unwrap();
+            app.active = Icon::Select;
+            let mut frame = eframe::Frame::_new_kittest();
+            let mut run = |app: &mut DrawCraft, events: Vec<egui::Event>| {
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        focused: true,
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| eframe::App::ui(app, ui, &mut frame),
+                );
+                out.textures_delta.clear();
+            };
+            let click = |pos, pressed| {
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ]
+            };
+            let view = app.shape_canvas.view(screen);
+            let center = view.project(original.bounds.center());
+            run(&mut app, vec![]);
+            run(&mut app, click(center, true));
+            run(&mut app, click(center, false));
+            run(&mut app, vec![]);
+            let corner = Corner::BottomRight;
+            let handle = view.project(transform::corner_handle(original.bounds, corner));
+            let target = handle + egui::vec2(w as f32, h as f32);
+            run(&mut app, click(handle, true));
+            run(&mut app, vec![egui::Event::PointerMoved(target)]);
+            let current = app.shape_canvas.document_scene();
+            assert!(
+                (current.style(original.id).text.size - 40.).abs() < 0.01,
+                "{text}"
+            );
+            assert!(!current.text_wraps(original.id));
+            assert_eq!(current.text(original.id), Some(text));
+            let new_bounds = current.shapes()[0].bounds;
+            let (expected_w, expected_h) =
+                drawcraft_render::measure_styled_text(text, None, current.style(original.id).text);
+            assert!((new_bounds.width() - expected_w).abs() < 1e-5);
+            assert!((new_bounds.height() - expected_h).abs() < 1e-5);
+            assert_eq!(new_bounds.origin(), original.bounds.origin());
+            run(&mut app, click(target, false));
+            let after = app.shape_canvas.document_scene().clone();
+            app.shape_canvas.history_action(false);
+            assert_eq!(app.shape_canvas.document_scene(), &scene);
+            app.shape_canvas.history_action(true);
+            assert_eq!(app.shape_canvas.document_scene(), &after);
+        }
+    }
+
     /// Empty new drafts create nothing; completed text can be edited under the original ID.
     #[test]
     fn commit_and_edit_text() {
