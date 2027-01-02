@@ -169,7 +169,7 @@ impl Engine {
                 None
             }
             Style { id, style } => {
-                if !self.session.scene.shapes().iter().any(|s| s.id == id) {
+                if self.session.scene.shape(id).is_none() {
                     return Err(EngineError::UnknownObject);
                 }
                 require(
@@ -288,9 +288,7 @@ impl Engine {
         let target = self
             .session
             .scene
-            .shapes()
-            .iter()
-            .find(|s| s.id == id)
+            .shape(id)
             .ok_or(EngineError::UnknownObject)?;
         let members = self
             .session
@@ -307,14 +305,10 @@ impl Engine {
             .filter(|s| members.contains(&s.id))
             .map(|s| (s.id, s.bounds + delta))
             .collect();
-        if targets.iter().any(|(_, b)| {
-            !b.is_finite()
-                || !b.center().is_finite()
-                || !b.width().is_finite()
-                || !b.height().is_finite()
-                || b.width() <= 0.
-                || b.height() <= 0.
-        }) {
+        if targets
+            .iter()
+            .any(|(id, bounds)| !self.session.scene.bounds_valid_for(*id, *bounds))
+        {
             return Err(EngineError::InvalidInput("Invalid movement"));
         }
         let before = self.session.scene.clone();
@@ -337,9 +331,7 @@ impl Engine {
         let shape = self
             .session
             .scene
-            .shapes()
-            .iter()
-            .find(|s| s.id == id)
+            .shape(id)
             .ok_or(EngineError::UnknownObject)?;
         if !matches!(
             shape.kind,
@@ -416,11 +408,7 @@ impl Engine {
     /// the same scene cleanup, connector refresh and one history snapshot.
     fn delete_objects(&mut self, ids: &[u64]) -> bool {
         self.cancel_selection_drag();
-        if ids.is_empty()
-            || !ids
-                .iter()
-                .all(|id| self.session.scene.shapes().iter().any(|s| s.id == *id))
-        {
+        if ids.is_empty() || !ids.iter().all(|id| self.session.scene.shape(*id).is_some()) {
             return false;
         }
         let before = self.session.scene.clone();

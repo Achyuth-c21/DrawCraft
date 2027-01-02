@@ -23,9 +23,11 @@ pub use connectors::Attachment;
 // Library copies retain all editable scene payloads and remap scene-local IDs.
 mod delta;
 mod library;
+mod runtime;
 pub use delta::SceneDelta;
 pub use image::ImageAsset;
 use pen::PenStroke;
+pub use runtime::{DirtyObjects, ObjectId, ObjectRevision};
 use segment::Segment;
 use std::collections::{HashMap, HashSet};
 pub use style::ObjectStyle;
@@ -122,6 +124,9 @@ pub struct Scene {
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     connectors: HashMap<u64, [Option<Attachment>; 2]>,
     next_id: u64,
+    // Derived acceleration state never enters document bytes or equality.
+    #[serde(skip)]
+    runtime: runtime::SceneRuntime,
 }
 
 impl Shape {
@@ -157,6 +162,19 @@ impl Scene {
     /// Read the shapes in stacking order, without exposing mutable storage.
     pub fn shapes(&self) -> &[Shape] {
         &self.shapes
+    }
+
+    /// Resolve a stable ID without scanning drawing order. The index is lazily
+    /// built and never determines stacking, serialization or document equality.
+    pub fn shape(&self, id: u64) -> Option<&Shape> {
+        self.shape_index(id).map(|index| &self.shapes[index])
+    }
+
+    fn shape_index(&self, id: u64) -> Option<usize> {
+        self.runtime
+            .indices(&self.shapes)
+            .get(&ObjectId::from(id))
+            .copied()
     }
 
     /// Move selected objects by one stacking step without changing geometry,
@@ -199,6 +217,9 @@ impl Scene {
                 }
             }
         }
+        if changed {
+            self.runtime.invalidate_order();
+        }
         changed
     }
 
@@ -209,7 +230,7 @@ impl Scene {
 
     /// Store style by stable identifier; keep defaults sparse and reject invalid commands.
     pub fn set_style(&mut self, id: u64, style: ObjectStyle) -> bool {
-        if !style.valid() || !self.shapes.iter().any(|s| s.id == id) || self.style(id) == style {
+        if !style.valid() || self.shape(id).is_none() || self.style(id) == style {
             return false;
         }
         if style == ObjectStyle::default() {
@@ -217,6 +238,7 @@ impl Scene {
         } else {
             self.styles.insert(id, style);
         }
+        self.runtime.changed(id);
         true
     }
 
@@ -227,6 +249,8 @@ impl Scene {
         };
         // Remove the main record before releasing any associated geometry or payload.
         self.shapes.remove(index);
+        self.runtime.invalidate_index();
+        self.runtime.removed(id);
         self.bends.remove(&id);
         self.pen_strokes.remove(&id);
         self.texts.remove(&id);
@@ -323,24 +347,31 @@ impl Scene {
     /// This deliberately skips font measurement; interactive and CLI editing
     /// must use the measured Engine::edit_table_cell path to reflow tracks.
     pub fn set_cell(&mut self, id: u64, row: usize, col: usize, text: String) -> bool {
-        self.tables
+        let changed = self
+            .tables
             .get_mut(&id)
-            .is_some_and(|table| table.set_cell(row, col, text))
+            .is_some_and(|table| table.set_cell(row, col, text));
+        if changed {
+            self.runtime.changed(id);
+        }
+        changed
     }
 
     /// Apply a content or track change and keep the original rotated top-left corner fixed.
     pub fn update_table(&mut self, id: u64, change: impl FnOnce(&mut Table) -> bool) -> bool {
-        let Some(shape) = self
-            .shapes
-            .iter_mut()
-            .find(|s| s.id == id && s.kind == ShapeKind::Table)
+        let Some(index) = self
+            .shape_index(id)
+            .filter(|&i| self.shapes[i].kind == ShapeKind::Table)
         else {
             return false;
         };
+        let shape = &mut self.shapes[index];
         let Some(table) = self.tables.get_mut(&id) else {
             return false;
         };
-        if !change(table) {
+        let before = table.clone();
+        if !change(table) || !table.valid() {
+            *table = before;
             return false;
         }
         let b = shape.bounds;
@@ -348,18 +379,28 @@ impl Scene {
         let desired = Rect::from_origin_size(Point::new(b.x0, b.y0), (w, h));
         // Rotation makes the local top-left move when the center changes; compensate in world space.
         let center = transform::rotate_point(desired.center(), b.center(), shape.angle);
-        shape.bounds = desired + (center - desired.center());
+        let bounds = desired + (center - desired.center());
+        if !valid_bounds(bounds) {
+            *table = before;
+            return false;
+        }
+        shape.bounds = bounds;
+        self.runtime.changed(id);
         true
     }
 
     /// Restore a complete table gesture snapshot (including manual widths).
     pub fn restore_table(&mut self, original: Shape, table: Table) -> bool {
-        let Some(shape) = self.shapes.iter_mut().find(|s| s.id == original.id) else {
+        let Some(index) = self.shape_index(original.id) else {
             return false;
         };
+        let shape = &mut self.shapes[index];
         let changed = *shape != original || self.tables.get(&original.id) != Some(&table);
         *shape = original;
         self.tables.insert(original.id, table);
+        if changed {
+            self.runtime.changed(original.id);
+        }
         changed
     }
 
@@ -400,22 +441,26 @@ impl Scene {
         if !self.texts.contains_key(&id) {
             return false;
         }
-        if wrapped {
+        let changed = if wrapped {
             self.wrapped_text.insert(id)
         } else {
             self.wrapped_text.remove(&id)
+        };
+        if changed {
+            self.runtime.changed(id);
         }
+        changed
     }
 
     /// Update text and its measured bounds while preserving its identifier and angle.
     pub fn set_text(&mut self, id: u64, text: String, bounds: Rect) -> bool {
-        let Some(shape) = self
-            .shapes
-            .iter_mut()
-            .find(|s| s.id == id && s.kind == ShapeKind::Text)
+        let Some(index) = self
+            .shape_index(id)
+            .filter(|&i| self.shapes[i].kind == ShapeKind::Text)
         else {
             return false;
         };
+        let shape = &mut self.shapes[index];
         // An empty edit removes the whole object through the existing deletion
         // path, including its style, group membership and any other payloads.
         if text.trim().is_empty() {
@@ -437,6 +482,7 @@ impl Scene {
         // The existing position/angle and layer order remain intact; only text and measured size change.
         shape.bounds = bounds;
         self.texts.insert(id, text);
+        self.runtime.changed(id);
         true
     }
 
@@ -485,9 +531,8 @@ impl Scene {
             return false;
         }
         let Some(original) = self
-            .shapes
-            .iter()
-            .find(|shape| shape.id == id && shape.kind.is_segment())
+            .shape(id)
+            .filter(|shape| shape.kind.is_segment())
             .copied()
         else {
             return false;
@@ -522,13 +567,15 @@ impl Scene {
         if !valid_bounds(bounds) {
             return false;
         }
-        let Some(shape) = self.shapes.iter_mut().find(|shape| shape.id == id) else {
+        let Some(index) = self.shape_index(id) else {
             return false;
         };
+        let shape = &mut self.shapes[index];
         shape.bounds = bounds;
         shape.angle = 0.;
         self.bends
             .insert(id, points.iter().map(|point| *point - center).collect());
+        self.runtime.changed(id);
         true
     }
 
@@ -540,7 +587,11 @@ impl Scene {
         // Collapsed connector pairs retain explicit offsets even after
         // detachment; removing them here invents a new two-point arrow on cancel.
         if points.len() == 2 && points[0].distance(points[1]) >= 2. {
-            self.bends.remove(&original.id).is_some() || changed
+            let removed = self.bends.remove(&original.id).is_some();
+            if removed {
+                self.runtime.changed(original.id);
+            }
+            removed || changed
         } else {
             let center = original.bounds.center();
             let offsets: Vec<_> = points
@@ -549,8 +600,22 @@ impl Scene {
                 .collect();
             let path_changed = self.bends.get(&original.id) != Some(&offsets);
             self.bends.insert(original.id, offsets);
+            if path_changed {
+                self.runtime.changed(original.id);
+            }
             changed || path_changed
         }
+    }
+
+    /// Preflight an individual geometry update before a compound operation.
+    pub fn bounds_valid_for(&self, id: u64, bounds: Rect) -> bool {
+        valid_bounds(bounds)
+            && self.shape(id).is_some_and(|shape| {
+                validation::segment_geometry_valid(
+                    Shape { bounds, ..*shape },
+                    self.bends.get(&id).map(Vec::as_slice),
+                )
+            })
     }
 
     /// Update one object's bounds without changing its identifier or stacking order.
@@ -558,13 +623,23 @@ impl Scene {
         if !valid_bounds(bounds) {
             return false;
         }
-        let Some(rectangle) = self.shapes.iter_mut().find(|r| r.id == id) else {
+        let Some(index) = self.shape_index(id) else {
             return false;
         };
-        if rectangle.bounds == bounds {
+        let rectangle = &mut self.shapes[index];
+        if rectangle.bounds == bounds
+            || !validation::segment_geometry_valid(
+                Shape {
+                    bounds,
+                    ..*rectangle
+                },
+                self.bends.get(&id).map(Vec::as_slice),
+            )
+        {
             return false;
         }
         rectangle.bounds = bounds;
+        self.runtime.changed(id);
         true
     }
 
@@ -587,14 +662,29 @@ impl Scene {
             }
             let (bounds, angle) = transform(original);
             // Match the existing individual setters' independent validation and no-op behavior.
-            if valid_bounds(bounds) && shape.bounds != bounds {
+            let mut object_changed = false;
+            if valid_bounds(bounds)
+                && shape.bounds != bounds
+                && validation::segment_geometry_valid(
+                    Shape { bounds, ..*shape },
+                    self.bends.get(&shape.id).map(Vec::as_slice),
+                )
+            {
                 shape.bounds = bounds;
-                changed = true;
+                object_changed = true;
             }
             if let Some(angle) = angle.filter(|a| a.is_finite())
                 && shape.angle != angle
+                && validation::segment_geometry_valid(
+                    Shape { angle, ..*shape },
+                    self.bends.get(&shape.id).map(Vec::as_slice),
+                )
             {
                 shape.angle = angle;
+                object_changed = true;
+            }
+            if object_changed {
+                self.runtime.changed(shape.id);
                 changed = true;
             }
         }
@@ -606,13 +696,23 @@ impl Scene {
         if !angle.is_finite() {
             return false;
         }
-        let Some(rectangle) = self.shapes.iter_mut().find(|r| r.id == id) else {
+        let Some(index) = self.shape_index(id) else {
             return false;
         };
-        if rectangle.angle == angle {
+        let rectangle = &mut self.shapes[index];
+        if rectangle.angle == angle
+            || !validation::segment_geometry_valid(
+                Shape {
+                    angle,
+                    ..*rectangle
+                },
+                self.bends.get(&id).map(Vec::as_slice),
+            )
+        {
             return false;
         }
         rectangle.angle = angle;
+        self.runtime.changed(id);
         true
     }
 
@@ -648,13 +748,13 @@ impl Scene {
         if !valid_bounds(bounds) || !angle.is_finite() {
             return false;
         }
-        let Some(shape) = self
-            .shapes
-            .iter_mut()
-            .find(|shape| shape.id == id && shape.kind.is_segment())
+        let Some(index) = self
+            .shape_index(id)
+            .filter(|&i| self.shapes[i].kind.is_segment())
         else {
             return false;
         };
+        let shape = &mut self.shapes[index];
         // A two-point offset path must be cleared even if its old enclosure matches.
         if shape.bounds == bounds && shape.angle == angle && !self.bends.contains_key(&id) {
             return false;
@@ -663,6 +763,7 @@ impl Scene {
         shape.angle = angle;
         // A two-endpoint path has no stored intermediate vertices.
         self.bends.remove(&id);
+        self.runtime.changed(id);
         true
     }
 
@@ -681,6 +782,7 @@ impl Scene {
             bounds,
             angle,
         };
+        self.runtime.appended(id, self.shapes.len());
         self.shapes.push(rectangle);
         Some(rectangle)
     }
@@ -785,5 +887,111 @@ mod stability_bent_hit_tests {
         assert!(scene.set_polyline(shape.id, &points));
         assert!(scene.shape_at(Point::new(40., 50.)).is_none());
         assert_eq!(scene.shape_at(Point::new(60., 50.)).unwrap().id, shape.id);
+    }
+}
+
+#[cfg(test)]
+mod indexing_bench {
+    use super::*;
+    use std::{hint::black_box, time::Instant};
+
+    // Equivalent scene edits and connector refreshes on every revision. Timing
+    // excludes fixture construction and evaluates CPU scene work, not UI FPS.
+    #[test]
+    #[ignore = "opt-in release scene indexing benchmark"]
+    fn measure_scene_indexing() {
+        let mut scene = Scene::default();
+        for i in 0..5000 {
+            let x = f64::from(i) * 30.;
+            scene
+                .add_shape(ShapeKind::Rectangle, Rect::new(x, 0., x + 20., 20.))
+                .unwrap();
+        }
+        let last = scene.shapes().last().unwrap().id;
+        assert!(scene.set_shape_angle(last, 0.25));
+        let start = Instant::now();
+        for i in 0..50_000 {
+            assert!(scene.set_shape_angle(black_box(last), if i % 2 == 0 { 0.5 } else { 0.25 }));
+        }
+        let lookup = start.elapsed();
+        let mut pairs = Scene::default();
+        let mut targets = Vec::new();
+        for i in 0..500 {
+            let x = f64::from(i) * 100.;
+            let body = pairs
+                .add_shape(ShapeKind::Rectangle, Rect::new(x, 0., x + 30., 30.))
+                .unwrap();
+            let arrow = pairs
+                .add_segment(
+                    ShapeKind::Arrow,
+                    Segment {
+                        start: Point::new(x + 30., 15.),
+                        end: Point::new(x + 60., 15.),
+                    },
+                )
+                .unwrap();
+            assert!(pairs.set_attachments(
+                arrow.id,
+                [
+                    Some(Attachment {
+                        target: body.id,
+                        anchor: 1,
+                        offset: 0.5
+                    }),
+                    None
+                ]
+            ));
+            targets.push(body.id);
+        }
+        let target = *targets.last().unwrap();
+        let bounds = pairs.shapes()[998].bounds;
+        assert!(pairs.validate().is_ok());
+        let start = Instant::now();
+        for i in 0..500 {
+            assert!(pairs.set_shape_bounds(
+                target,
+                bounds + kurbo::Vec2::new(if i % 2 == 0 { 1. } else { 0. }, 0.)
+            ));
+            assert!(pairs.refresh_connectors_for(&[target]));
+        }
+        let connectors = start.elapsed();
+        assert!(pairs.validate().is_ok());
+        println!(
+            "last-of-5000 50000 angle updates: {:.3} ms; 500 moves of one of 500 connector targets: {:.3} ms",
+            lookup.as_secs_f64() * 1000.,
+            connectors.as_secs_f64() * 1000.
+        );
+    }
+    /// Measure the actual existing hit-test loop, including a worst-case miss
+    /// and a hit near the bottom of stacking, before adding a spatial index.
+    #[test]
+    #[ignore = "opt-in release hit-test benchmark"]
+    fn measure_spatial_query_cost() {
+        let mut scene = Scene::default();
+        for i in 0..5000 {
+            let x = f64::from(i) * 30.;
+            scene
+                .add_shape(ShapeKind::Rectangle, Rect::new(x, 0., x + 20., 20.))
+                .unwrap();
+        }
+        let start = Instant::now();
+        for _ in 0..2000 {
+            assert!(
+                black_box(&scene)
+                    .shape_at(black_box(Point::new(-100., -100.)))
+                    .is_none()
+            );
+            assert_eq!(
+                black_box(&scene)
+                    .shape_at(black_box(Point::new(10., 10.)))
+                    .unwrap()
+                    .id,
+                1
+            );
+        }
+        println!(
+            "4000 worst-case hits/misses: {:.3} ms",
+            start.elapsed().as_secs_f64() * 1000.
+        );
     }
 }

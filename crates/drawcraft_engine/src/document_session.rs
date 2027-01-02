@@ -72,9 +72,8 @@ impl DocumentSession {
         }
         let Some(shape) = self
             .scene
-            .shapes()
-            .iter()
-            .find(|s| s.id == id && s.kind == ShapeKind::Text)
+            .shape(id)
+            .filter(|s| s.kind == ShapeKind::Text)
             .copied()
         else {
             return false;

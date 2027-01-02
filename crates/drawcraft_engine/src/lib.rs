@@ -102,7 +102,12 @@ impl Engine {
         // A connected arrow belongs to a surrounding render layer, not just the selected object.
         // Invalidate that layer only when an attachment actually moved.
         // Drafts no longer call this committed-transform path.
-        if !self.session.scene.refresh_connectors() {
+        let moved_connector = if let Some(id) = self.tools.selected {
+            self.session.scene.refresh_connectors_for(&[id])
+        } else {
+            self.session.scene.refresh_connectors()
+        };
+        if !moved_connector {
             self.session.live_motion_revision = self.session.live_motion_revision.wrapping_add(1);
         }
     }
@@ -583,7 +588,8 @@ impl Engine {
                         self.transform_changed();
                     } else {
                         // Refresh only after every selected object has moved, independent of order.
-                        self.session.scene.refresh_connectors();
+                        let ids: Vec<_> = originals.iter().map(|shape| shape.id).collect();
+                        self.session.scene.refresh_connectors_for(&ids);
                         self.session.revision = self.session.revision.wrapping_add(1);
                     }
                 }

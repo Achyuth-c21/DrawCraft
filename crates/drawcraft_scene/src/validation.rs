@@ -1,6 +1,23 @@
 //! Validate an untrusted deserialized document before replacing the live scene.
-use super::{Scene, ShapeKind, segment::Segment, transform, valid_bounds};
+use super::{Scene, Shape, ShapeKind, segment::Segment, transform, valid_bounds};
 use std::collections::HashMap;
+
+/// The same affected-path validation is used for live transforms and full
+/// document validation. Ordinary area shapes need no segment work.
+pub(super) fn segment_geometry_valid(shape: Shape, offsets: Option<&[kurbo::Vec2]>) -> bool {
+    if !shape.kind.is_segment() {
+        return true;
+    }
+    if let Some(offsets) = offsets {
+        let center = shape.bounds.center();
+        offsets.iter().all(|offset| {
+            transform::rotate_point(center + *offset, center, shape.angle).is_finite()
+        })
+    } else {
+        let segment = Segment::from_shape(shape);
+        segment.start.is_finite() && segment.end.is_finite()
+    }
+}
 
 impl Scene {
     /// Reject malformed geometry, dangling payloads and duplicate identifiers.
@@ -24,16 +41,7 @@ impl Scene {
                 // All serialized offsets may be finite while their transformed
                 // canvas coordinates overflow. Validate without allocating a second path.
                 ShapeKind::Line | ShapeKind::Arrow => {
-                    if let Some(offsets) = self.bends.get(&shape.id) {
-                        let center = shape.bounds.center();
-                        offsets.iter().all(|offset| {
-                            transform::rotate_point(center + *offset, center, shape.angle)
-                                .is_finite()
-                        })
-                    } else {
-                        let segment = Segment::from_shape(*shape);
-                        segment.start.is_finite() && segment.end.is_finite()
-                    }
+                    segment_geometry_valid(*shape, self.bends.get(&shape.id).map(Vec::as_slice))
                 }
                 ShapeKind::Image => self.images.get(&shape.id).is_some_and(|i| i.valid()),
                 ShapeKind::Pen => self.pen_strokes.get(&shape.id).is_some_and(|p| p.valid()),
@@ -142,5 +150,26 @@ mod finite_geometry_tests {
                 .any(|p| !p.is_finite())
         );
         assert!(scene.validate().is_err());
+    }
+    #[test]
+    fn affected_table_rejects_invalid_metrics_without_touching_other_objects() {
+        let mut scene = Scene::default();
+        let table = scene
+            .add_table(
+                crate::table::Table::new(2, 2).unwrap(),
+                Rect::new(0., 0., 200., 100.),
+            )
+            .unwrap();
+        scene
+            .add_shape(ShapeKind::Rectangle, Rect::new(300., 0., 350., 50.))
+            .unwrap();
+        let before = scene.clone();
+        let version = scene.object_revision(table.id);
+        assert!(!scene.update_table(table.id, |t| {
+            t.edit(0, 0, "invalid".into(), |_, _| (f64::NAN, 10.))
+        }));
+        assert_eq!(scene, before);
+        assert_eq!(scene.object_revision(table.id), version);
+        assert!(scene.validate().is_ok());
     }
 }

@@ -163,10 +163,7 @@ impl Scene {
 
     /// Store a pair of bindings only when both refer to valid supported shape anchors.
     pub fn set_attachments(&mut self, id: u64, anchors: [Option<Attachment>; 2]) -> bool {
-        if !self
-            .shapes
-            .iter()
-            .any(|s| s.id == id && s.kind == ShapeKind::Arrow)
+        if !self.shape(id).is_some_and(|s| s.kind == ShapeKind::Arrow)
             || anchors
                 .iter()
                 .flatten()
@@ -181,52 +178,76 @@ impl Scene {
         } else {
             self.connectors.insert(id, anchors);
         }
+        self.runtime.adjacency.take();
+        self.runtime.changed(id);
         true
     }
 
     /// Resolve a reference without exposing mutable shape storage.
     fn anchor_position(&self, a: Attachment) -> Option<Point> {
-        self.shapes
-            .iter()
-            .find(|s| s.id == a.target)
-            .and_then(|s| a.position(*s))
+        self.shape(a.target).and_then(|s| a.position(*s))
     }
 
     /// Recompute attached endpoints after all edited bodies have their final geometry.
     /// Keep bends and free endpoints in place; only the attached vertices follow their targets.
     pub fn refresh_connectors(&mut self) -> bool {
-        if self.connectors.is_empty() {
+        let ids: Vec<_> = self.connectors.keys().copied().collect();
+        self.refresh_connector_ids(ids)
+    }
+
+    /// Recompute only attached paths that depend on changed objects or were
+    /// directly edited. Full refresh remains available at generic boundaries.
+    pub fn refresh_connectors_for(&mut self, changed: &[u64]) -> bool {
+        if self.connectors.is_empty() || changed.is_empty() {
             return false;
         }
-        // Index shapes once per refresh to avoid a full scene scan for every arrow and endpoint.
-        let shapes: std::collections::HashMap<_, _> =
-            self.shapes.iter().map(|s| (s.id, *s)).collect();
-        let mut changed = false;
-        // Collect only changed connected paths before mutating geometry.
-        let updates: Vec<_> = self
-            .connectors
-            .iter()
-            .filter_map(|(&id, &anchors)| {
-                let shape = *shapes.get(&id)?;
+        let adjacency = self.runtime.adjacency.get_or_init(|| {
+            let mut map: std::collections::HashMap<u64, Vec<u64>> =
+                std::collections::HashMap::new();
+            for (&arrow, anchors) in &self.connectors {
+                for anchor in anchors.iter().flatten() {
+                    map.entry(anchor.target).or_default().push(arrow);
+                }
+            }
+            map
+        });
+        let mut ids = std::collections::HashSet::new();
+        for id in changed {
+            if self.connectors.contains_key(id) {
+                ids.insert(*id);
+            }
+            if let Some(arrows) = adjacency.get(id) {
+                ids.extend(arrows.iter().copied());
+            }
+        }
+        self.refresh_connector_ids(ids)
+    }
+
+    fn refresh_connector_ids(&mut self, ids: impl IntoIterator<Item = u64>) -> bool {
+        // Compute every affected path against the final body geometry before
+        // mutating it. No target can be an arrow, so path order is immaterial.
+        let updates: Vec<_> = ids
+            .into_iter()
+            .filter_map(|id| {
+                let shape = *self.shape(id)?;
+                let anchors = self.attachments(id);
                 let mut points = self.segment_points(shape);
                 let last = points.len() - 1;
                 let mut moved = false;
                 for (index, anchor) in [0, last].into_iter().zip(anchors) {
-                    if let Some(p) =
-                        anchor.and_then(|a| shapes.get(&a.target).and_then(|s| a.position(*s)))
+                    if let Some(p) = anchor.and_then(|a| self.anchor_position(a))
+                        && points[index].distance(p) > 1e-9
                     {
-                        // Avoid rewriting equivalent straight-line geometry due to trigonometric rounding.
-                        if points[index].distance(p) > 1e-9 {
-                            points[index] = p;
-                            moved = true;
-                        }
+                        points[index] = p;
+                        moved = true;
                     }
                 }
                 moved.then_some((id, points))
             })
             .collect();
+        let mut changed = false;
         for (id, points) in updates {
-            // Allow coincident anchors while two shapes overlap, restoring automatically when separated.
+            // Coincident anchors remain exact and can separate automatically.
             changed |= self.write_polyline(id, &points, true);
         }
         changed
@@ -235,7 +256,7 @@ impl Scene {
     /// Translate a connected path from its press-time geometry, not its already updated endpoints.
     /// This prevents accumulating movement when the arrow and target are moved as one group.
     pub fn translate_connected(&mut self, original: &Self, id: u64, delta: kurbo::Vec2) -> bool {
-        let Some(shape) = original.shapes.iter().find(|s| s.id == id) else {
+        let Some(shape) = original.shape(id) else {
             return false;
         };
         let points: Vec<_> = original
@@ -255,7 +276,7 @@ impl Scene {
         center: Point,
         delta: f64,
     ) -> bool {
-        let Some(shape) = original.shapes.iter().find(|s| s.id == id) else {
+        let Some(shape) = original.shape(id) else {
             return false;
         };
         let points: Vec<_> = original
@@ -269,11 +290,16 @@ impl Scene {
     /// When an object disappears, freeze any attached endpoints instead of deleting surviving arrows.
     pub(crate) fn remove_connector_references(&mut self, id: u64) {
         self.connectors.remove(&id);
-        self.connectors.retain(|_, anchors| {
+        self.runtime.adjacency.take();
+        self.connectors.retain(|arrow, anchors| {
+            let before = *anchors;
             for anchor in anchors.iter_mut() {
                 if anchor.is_some_and(|a| a.target == id) {
                     *anchor = None;
                 }
+            }
+            if *anchors != before {
+                self.runtime.changed(*arrow);
             }
             *anchors != [None, None]
         });
@@ -282,11 +308,7 @@ impl Scene {
     /// Reject dangling or unsupported anchor references before opening an untrusted document.
     pub(crate) fn connectors_valid(&self) -> bool {
         self.connectors.iter().all(|(&id, anchors)| {
-            let Some(shape) = self
-                .shapes
-                .iter()
-                .find(|s| s.id == id && s.kind == ShapeKind::Arrow)
-            else {
+            let Some(shape) = self.shape(id).filter(|s| s.kind == ShapeKind::Arrow) else {
                 return false;
             };
             if *anchors == [None, None] {

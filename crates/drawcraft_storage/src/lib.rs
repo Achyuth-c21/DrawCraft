@@ -557,3 +557,24 @@ mod tests {
         assert!(load(&path).is_err());
     }
 }
+
+#[cfg(test)]
+mod runtime_index_tests {
+    use super::*;
+    use drawcraft_scene::{DirtyObjects, Rect, ShapeKind};
+    #[test]
+    fn runtime_index_and_dirty_state_are_not_serialized() {
+        let mut scene = Scene::default();
+        let a = scene
+            .add_shape(ShapeKind::Rectangle, Rect::new(0., 0., 20., 20.))
+            .unwrap();
+        let bytes = encode(&scene).unwrap();
+        assert_eq!(scene.shape(a.id), Some(&a));
+        assert_eq!(scene.take_dirty_objects(), DirtyObjects::All);
+        assert_eq!(encode(&scene).unwrap(), bytes);
+        let mut decoded = decode(&bytes).unwrap();
+        assert_eq!(decoded, scene);
+        assert_eq!(decoded.take_dirty_objects(), DirtyObjects::All);
+        assert_ne!(decoded.object_revision(a.id), scene.object_revision(a.id));
+    }
+}

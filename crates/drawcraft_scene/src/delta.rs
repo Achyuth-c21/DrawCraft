@@ -405,6 +405,8 @@ impl SceneDelta {
         }
         target.wrapped_text.extend(add_wrap.iter().copied());
         target.next_id = dest_id;
+        // Replay can replace records and order; discard all derived cache state.
+        target.runtime = Default::default();
         true
     }
 }

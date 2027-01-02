@@ -6,7 +6,7 @@ impl Scene {
     /// Capture a selection, retaining its stacking, geometry, styles and complete groups.
     pub fn fragment(&self, ids: &[u64]) -> Result<Self, String> {
         let ids: HashSet<_> = ids.iter().copied().collect();
-        if ids.is_empty() || !ids.iter().all(|id| self.shapes.iter().any(|s| s.id == *id)) {
+        if ids.is_empty() || !ids.iter().all(|id| self.shape(*id).is_some()) {
             return Err("Select at least one existing object".into());
         }
         let mut fragment = self.clone();
@@ -48,6 +48,7 @@ impl Scene {
             shape.bounds = shape.bounds + delta;
             remap.insert(original.id, id);
             ids.push(id);
+            result.runtime.appended(id, result.shapes.len());
             result.shapes.push(shape);
             // Every shape-owned payload is copied by its new ID; Arc-backed assets remain cheap to clone.
             macro_rules! copy_payload {
