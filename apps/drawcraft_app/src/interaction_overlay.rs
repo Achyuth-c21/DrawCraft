@@ -6,8 +6,8 @@ use drawcraft_scene::{
     ObjectStyle, Point, Rect as CanvasRect, Shape, ShapeKind,
     segment::Segment,
     style::{
-        FillPattern, LineStyle, Roughness, area_polygon, ellipse_sketch_paths, hatch_segments,
-        rough_path,
+        FillPattern, LineStyle, Roughness, area_outline_projected, area_polygon,
+        ellipse_sketch_paths, hatch_segments, rough_path,
     },
     table::Table,
     transform,
@@ -81,11 +81,13 @@ struct ArrowMask {
     limit: u32,
     bounds: CanvasRect,
     texture: egui::TextureHandle,
+    last_used: u64,
 }
 
 #[derive(Default)]
 struct ArrowMasks {
     entries: std::collections::HashMap<u64, ArrowMask>,
+    clock: u64,
 }
 
 impl ArrowMasks {
@@ -100,6 +102,7 @@ impl ArrowMasks {
         style: ObjectStyle,
         theme: Color32,
     ) -> bool {
+        self.clock = self.clock.wrapping_add(1);
         let ink = style.ink(theme.to_srgba_unmultiplied(), 1.);
         if ink[3] == 255 || ink[3] == 0 {
             self.entries.remove(&id);
@@ -177,10 +180,12 @@ impl ArrowMasks {
                     limit,
                     bounds,
                     texture,
+                    last_used: self.clock,
                 },
             );
         }
-        if let Some(mask) = self.entries.get(&id) {
+        if let Some(mask) = self.entries.get_mut(&id) {
+            mask.last_used = self.clock;
             let bounds = mask.bounds + (origin - Point::ZERO);
             let min = view.project(Point::new(bounds.x0, bounds.y0));
             let max = view.project(Point::new(bounds.x1, bounds.y1));
@@ -197,6 +202,33 @@ impl ArrowMasks {
             return true;
         }
         false
+    }
+
+    /// Bound retained coverage pixels across long navigation sessions.
+    fn trim_cache(&mut self) {
+        const MAX_BYTES: usize = 32 * 1024 * 1024;
+        let bytes = |mask: &ArrowMask| {
+            let [w, h] = mask.texture.resolution();
+            w.saturating_mul(h).saturating_mul(4)
+        };
+        let mut total = self.entries.values().map(bytes).sum::<usize>();
+        if total <= MAX_BYTES {
+            return;
+        }
+        let mut order: Vec<_> = self
+            .entries
+            .iter()
+            .map(|(&id, mask)| (mask.last_used, id))
+            .collect();
+        order.sort_unstable();
+        for (_, id) in order {
+            if total <= MAX_BYTES {
+                break;
+            }
+            if let Some(mask) = self.entries.remove(&id) {
+                total = total.saturating_sub(bytes(&mask));
+            }
+        }
     }
 
     /// Keep only masks for objects still in the current scene.
@@ -540,6 +572,43 @@ impl InteractionOverlay {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+struct NavigationContentKey {
+    revision: drawcraft_scene::ObjectRevision,
+    style: ObjectStyle,
+    size: (u64, u64),
+    color: Color32,
+    density: u32,
+    limit: u32,
+    collective: Option<u64>,
+}
+impl NavigationContentKey {
+    fn reusable(self, other: Self) -> bool {
+        // One rigid gesture changes world position/angle, not local pixels.
+        self.style == other.style
+            && self.size == other.size
+            && self.color == other.color
+            && self.density == other.density
+            && self.limit == other.limit
+            && (self.revision == other.revision
+                || (self.collective.is_some() && self.collective == other.collective))
+    }
+}
+
+struct NavigationTexture {
+    texture: egui::TextureHandle,
+    extent: (f64, f64),
+    faded: bool,
+    key: NavigationContentKey,
+    last_used: u64,
+}
+impl NavigationTexture {
+    fn bytes(&self) -> usize {
+        let [w, h] = self.texture.resolution();
+        w.saturating_mul(h).saturating_mul(4)
+    }
+}
+
 /// Camera-only rendering keeps ink as vectors, retaining per-object textures for
 /// content that already needs pixels. The scene's stacking order is unchanged.
 #[derive(Default)]
@@ -551,16 +620,56 @@ pub(super) struct NavigationOverlay {
     // Display DPI (unlike camera zoom) can change mid-gesture and must refresh local pixels.
     key: Option<(u64, Color32, bool, bool, u32, u32)>,
     // Text/table entries remember whether their local pixels contain erase fade.
-    textures: std::collections::HashMap<u64, (egui::TextureHandle, (f64, f64), bool)>,
+    textures: std::collections::HashMap<u64, NavigationTexture>,
+    // Freeze density during one gesture, just as the previous full cache did.
+    gesture_density: f32,
+    frame: u64,
     arrow_masks: ArrowMasks,
 }
 
 impl NavigationOverlay {
-    /// Release temporary content pixels after the gesture; regular editing uses its own cache.
+    pub(super) fn was_active(&self) -> bool {
+        self.key.is_some()
+    }
+
+    /// End a gesture without discarding bounded, still-valid local content.
+    pub(super) fn leave(&mut self) {
+        self.key = None;
+    }
+
+    /// Document replacement must discard every old texture and gesture key.
     pub(super) fn clear(&mut self) {
         self.textures.clear();
         self.arrow_masks.entries.clear();
         self.key = None;
+    }
+
+    /// Bound retained GPU content between gestures. Texture frees are emitted
+    /// after the current frame's draw data; least-recently used entries go first.
+    fn trim_cache(&mut self) {
+        const MAX_BYTES: usize = 64 * 1024 * 1024;
+        let mut bytes = self
+            .textures
+            .values()
+            .map(NavigationTexture::bytes)
+            .sum::<usize>();
+        if bytes <= MAX_BYTES {
+            return;
+        }
+        let mut order: Vec<_> = self
+            .textures
+            .iter()
+            .map(|(&id, entry)| (entry.last_used, id))
+            .collect();
+        order.sort_unstable();
+        for (_, id) in order {
+            if bytes <= MAX_BYTES {
+                break;
+            }
+            if let Some(entry) = self.textures.remove(&id) {
+                bytes = bytes.saturating_sub(entry.bytes());
+            }
+        }
     }
 
     /// Vector/image-only navigation is already final-quality, so do not fall back
@@ -595,12 +704,15 @@ impl NavigationOverlay {
             dpi.to_bits(),
         );
         if self.key != Some(key) {
-            self.textures.clear();
+            self.gesture_density = (view.density(dpi) * 1.5).max(1.);
+            // Scene replacement or deletion cannot leave a stale object entry.
+            self.textures.retain(|id, _| scene.shape(*id).is_some());
             // Unlike text layout, the arrow mask key uses relative geometry,
             // so a scene revision alone does not invalidate unchanged pixels.
             self.arrow_masks.retain_scene(scene);
             self.key = Some(key);
         }
+        self.frame = self.frame.wrapping_add(1);
         let painter = ui.painter().with_clip_rect(view.screen);
         let visible = view.world_rect();
         for shape in scene.shapes().iter().copied() {
@@ -645,8 +757,30 @@ impl NavigationOverlay {
                 ShapeKind::Image | ShapeKind::Text | ShapeKind::Table => {
                     // Images retain original pixels; text and table textures are bounded
                     // per object, never a full-canvas allocation per scroll event.
-                    let refresh = self.textures.get(&shape.id).is_none_or(|(_, _, faded)| {
-                        shape.kind != ShapeKind::Image && *faded != marked
+                    let Some(revision) = scene.object_revision(shape.id) else {
+                        continue;
+                    };
+                    let entry_key = NavigationContentKey {
+                        revision,
+                        style,
+                        // Local pixels depend on exact measured dimensions; tiny rigid
+                        // translation rounding is already tolerated by the old gesture.
+                        size: (
+                            (b.width() * 256.).round().to_bits(),
+                            (b.height() * 256.).round().to_bits(),
+                        ),
+                        color,
+                        density: if shape.kind == ShapeKind::Image {
+                            0
+                        } else {
+                            self.gesture_density.to_bits()
+                        },
+                        limit,
+                        collective,
+                    };
+                    let refresh = self.textures.get(&shape.id).is_none_or(|entry| {
+                        !entry.key.reusable(entry_key)
+                            || (shape.kind != ShapeKind::Image && entry.faded != marked)
                     });
                     if refresh {
                         let content = if shape.kind == ShapeKind::Image {
@@ -656,7 +790,7 @@ impl NavigationOverlay {
                                 .map(|image| (image, (b.width(), b.height())))
                         } else {
                             // Modest supersampling keeps nearby content readable during the gesture.
-                            let density = (view.density(dpi) * 1.5).max(1.);
+                            let density = self.gesture_density;
                             drawcraft_render::render_local_content_styled(
                                 scene,
                                 shape,
@@ -674,46 +808,53 @@ impl NavigationOverlay {
                             })
                         };
                         if let Some((image, extent)) = content {
-                            if let Some((texture, old_extent, faded)) =
-                                self.textures.get_mut(&shape.id)
-                            {
-                                // A newly marked text/table needs only its own
-                                // faded pixels, with the existing handle intact.
-                                texture.set(image, egui::TextureOptions::LINEAR);
-                                *old_extent = extent;
-                                *faded = marked;
+                            if let Some(entry) = self.textures.get_mut(&shape.id) {
+                                // Preserve the handle when only this object's pixels change.
+                                entry.texture.set(image, egui::TextureOptions::LINEAR);
+                                entry.extent = extent;
+                                entry.faded = marked;
+                                entry.key = entry_key;
+                                entry.last_used = self.frame;
                             } else {
                                 self.textures.insert(
                                     shape.id,
-                                    (
-                                        ui.ctx().load_texture(
+                                    NavigationTexture {
+                                        texture: ui.ctx().load_texture(
                                             "drawcraft.navigation-content",
                                             image,
                                             egui::TextureOptions::LINEAR,
                                         ),
                                         extent,
-                                        marked,
-                                    ),
+                                        faded: marked,
+                                        key: entry_key,
+                                        last_used: self.frame,
+                                    },
                                 );
                             }
+                        } else {
+                            // Never paint old content if regeneration failed.
+                            self.textures.remove(&shape.id);
                         }
                     }
-                    if let Some((texture, extent, _)) = self.textures.get(&shape.id) {
+                    if let Some(entry) = self.textures.get_mut(&shape.id) {
+                        entry.last_used = self.frame;
+                        entry.key = entry_key;
                         let padded = Shape {
-                            bounds: CanvasRect::from_center_size(b.center(), *extent),
+                            bounds: CanvasRect::from_center_size(b.center(), entry.extent),
                             ..shape
                         };
-                        // Local content already includes opacity; only original image pixels need tint.
                         let opacity = if shape.kind == ShapeKind::Image {
                             image_opacity
                         } else {
                             1.
                         };
-                        painter.add(tinted_image_mesh(padded, view, texture.id(), opacity));
+                        painter.add(tinted_image_mesh(padded, view, entry.texture.id(), opacity));
                     }
                 }
             }
         }
+        self.trim_cache();
+        self.arrow_masks.trim_cache();
         // Selection handles remain interactive and vector-sharp above all document layers.
         if let Some(shape) = scene
             .shapes()
@@ -805,28 +946,18 @@ fn paint_area_styled(
     {
         return;
     }
-    let points = match shape.kind {
-        ShapeKind::Rectangle | ShapeKind::Table => {
-            vec![p(b.x0, b.y0), p(b.x1, b.y0), p(b.x1, b.y1), p(b.x0, b.y1)]
+    let samples = ((b.width().max(b.height()) * 0.5 * f64::from(view.camera.zoom)).sqrt() * 8.)
+        .ceil()
+        .clamp(32., 256.) as usize;
+    let outline = if shape.kind == ShapeKind::Table {
+        Shape {
+            kind: ShapeKind::Rectangle,
+            ..shape
         }
-        ShapeKind::Triangle => vec![p(b.center().x, b.y0), p(b.x1, b.y1), p(b.x0, b.y1)],
-        ShapeKind::Circle => {
-            // An adaptive polygon retains smooth ellipses even during interactive rotation.
-            let n = ((b.width().max(b.height()) * 0.5 * f64::from(view.camera.zoom)).sqrt() * 8.)
-                .ceil()
-                .clamp(32., 256.) as usize;
-            (0..n)
-                .map(|i| {
-                    let a = std::f64::consts::TAU * i as f64 / n as f64;
-                    p(
-                        b.center().x + b.width() * 0.5 * a.cos(),
-                        b.center().y + b.height() * 0.5 * a.sin(),
-                    )
-                })
-                .collect()
-        }
-        _ => return,
+    } else {
+        shape
     };
+    let points = area_outline_projected(outline, samples, |point| screen_point(shape, view, point));
     let custom = style.rounded || style.roughness != Roughness::Architect;
     let polygon = if style.rounded
         || style.roughness != Roughness::Architect
@@ -1080,18 +1211,19 @@ fn styled_path(
         LineStyle::Solid => {
             painter.add(egui::Shape::line(points, stroke));
         }
-        LineStyle::Dashed => painter.extend(egui::Shape::dashed_line(
-            &points,
-            stroke,
-            stroke.width * 4.,
-            stroke.width * 3.,
-        )),
-        LineStyle::Dotted => painter.extend(egui::Shape::dotted_line(
-            &points,
-            stroke.color,
-            stroke.width * 3.,
-            stroke.width * 0.5,
-        )),
+        LineStyle::Dashed => {
+            let [dash, gap] = line.dash_lengths(stroke.width).unwrap_or_default();
+            painter.extend(egui::Shape::dashed_line(&points, stroke, dash, gap));
+        }
+        LineStyle::Dotted => {
+            let [_, gap] = line.dash_lengths(stroke.width).unwrap_or_default();
+            painter.extend(egui::Shape::dotted_line(
+                &points,
+                stroke.color,
+                gap,
+                stroke.width * 0.5,
+            ));
+        }
     }
 }
 
@@ -2035,7 +2167,7 @@ mod tests {
                 .textures
                 .get(&shape.id)
                 .unwrap()
-                .0
+                .texture
                 .resolution()
                 .iter()
                 .all(|n| *n <= 2048)
@@ -2081,7 +2213,7 @@ mod tests {
                 .textures
                 .get(&shape.id)
                 .unwrap()
-                .0
+                .texture
                 .resolution()
                 .iter()
                 .all(|n| *n <= 2048)
@@ -2136,8 +2268,8 @@ mod tests {
         };
         engine.begin_erase(Point::new(150., 150.));
         let mut out = paint(&engine, &mut overlay);
-        let image_id = overlay.textures[&image.id].0.id();
-        let text_id = overlay.textures[&text.id].0.id();
+        let image_id = overlay.textures[&image.id].texture.id();
+        let text_id = overlay.textures[&text.id].texture.id();
         let expected_opacity = Color32::WHITE.gamma_multiply(0.15);
         let actual_tint = out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Mesh(mesh) if mesh.texture_id == image_id && mesh.vertices.iter().all(|v| v.color == expected_opacity)));
         out.textures_delta.clear();
@@ -2186,7 +2318,7 @@ mod tests {
         assert!(engine.erase_preview_revision().is_none());
         assert!(!engine.can_undo());
         let mut out = paint(&engine, &mut overlay);
-        let image_id = overlay.textures[&image.id].0.id();
+        let image_id = overlay.textures[&image.id].texture.id();
         let restored_tint = out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Mesh(mesh) if mesh.texture_id == image_id && mesh.vertices.iter().all(|v| v.color == Color32::WHITE.gamma_multiply(0.5))));
         out.textures_delta.clear();
         assert!(restored_tint);
@@ -2217,7 +2349,7 @@ mod tests {
                 assert_eq!(ui.ctx().pixels_per_point(), dpi);
                 overlay.paint(ui, screen.into(), Color32::BLACK, &engine);
             });
-            let texture = &overlay.textures.get(&shape.id).unwrap().0;
+            let texture = &overlay.textures.get(&shape.id).unwrap().texture;
             let id = texture.id();
             let size = texture.resolution();
             let uploaded = out.textures_delta.set.iter().any(|(tex, _)| *tex == id);
@@ -2235,6 +2367,48 @@ mod tests {
         let stable = paint(2.);
         assert_eq!(stable.0, higher.0);
         assert!(!stable.2);
+    }
+
+    #[test]
+    fn navigation_retains_unrelated_textures_and_invalidates_content() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(800., 600.));
+        let mut engine = Engine::default();
+        let a = engine
+            .add_text("first".into(), CanvasRect::new(10., 10., 150., 50.))
+            .unwrap();
+        let b = engine
+            .add_text("second".into(), CanvasRect::new(200., 10., 350., 50.))
+            .unwrap();
+        let mut overlay = NavigationOverlay::default();
+        let paint = |overlay: &mut NavigationOverlay, engine: &Engine| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    overlay.paint(ui, screen.into(), Color32::BLACK, engine);
+                },
+            );
+            let uploads = out.textures_delta.set.keys().copied().collect::<Vec<_>>();
+            out.textures_delta.clear();
+            uploads
+        };
+        paint(&mut overlay, &engine);
+        let first = overlay.textures[&a.id].texture.id();
+        let second = overlay.textures[&b.id].texture.id();
+        overlay.leave();
+        assert!(engine.edit_text(a.id, "changed".into(), a.bounds));
+        let uploads = paint(&mut overlay, &engine);
+        assert!(uploads.contains(&first));
+        assert!(!uploads.contains(&second));
+        assert_eq!(overlay.textures[&b.id].texture.id(), second);
+        overlay.leave();
+        assert!(engine.delete_object(a.id));
+        let uploads = paint(&mut overlay, &engine);
+        assert!(!overlay.textures.contains_key(&a.id));
+        assert!(!uploads.contains(&second));
     }
 
     /// Mesh corner positions and original texture coordinates match the shared rotation geometry.

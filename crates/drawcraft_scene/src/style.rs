@@ -10,6 +10,18 @@ pub enum LineStyle {
     Dotted,
 }
 
+impl LineStyle {
+    /// Canonical dash and gap lengths in the supplied stroke-width units.
+    /// Dotted traces use a zero-length dash with a round cap.
+    pub fn dash_lengths(self, width: f32) -> Option<[f32; 2]> {
+        match self {
+            Self::Solid => None,
+            Self::Dashed => Some([width * 4., width * 3.]),
+            Self::Dotted => Some([0., width * 3.]),
+        }
+    }
+}
+
 /// Optional fill patterns, shared by headless and live GPU rendering.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FillPattern {
@@ -136,34 +148,18 @@ impl ObjectStyle {
 /// Approximate optional rounded corners in local world coordinates; preserve the
 /// existing precise analytic paths for ordinary unstyled CPU rendering.
 pub fn area_polygon(shape: crate::Shape, rounded: bool) -> Vec<crate::Point> {
-    use crate::{Point, ShapeKind};
-    let b = shape.bounds;
-    let points = match shape.kind {
-        ShapeKind::Rectangle => vec![
-            Point::new(b.x0, b.y0),
-            Point::new(b.x1, b.y0),
-            Point::new(b.x1, b.y1),
-            Point::new(b.x0, b.y1),
-        ],
-        ShapeKind::Triangle => vec![
-            Point::new(b.center().x, b.y0),
-            Point::new(b.x1, b.y1),
-            Point::new(b.x0, b.y1),
-        ],
-        ShapeKind::Circle => {
-            return (0..128)
-                .map(|i| {
-                    let a = std::f64::consts::TAU * i as f64 / 128.;
-                    Point::new(
-                        b.center().x + b.width() * 0.5 * a.cos(),
-                        b.center().y + b.height() * 0.5 * a.sin(),
-                    )
-                })
-                .collect();
-        }
-        _ => return vec![],
-    };
-    if !rounded {
+    area_polygon_sampled(shape, rounded, 128)
+}
+
+/// One local outline definition; the interactive ellipse may request more or
+/// fewer samples to suit zoom, while patterned fills preserve their fixed 128.
+pub fn area_polygon_sampled(
+    shape: crate::Shape,
+    rounded: bool,
+    ellipse_samples: usize,
+) -> Vec<crate::Point> {
+    let points = area_outline_projected(shape, ellipse_samples, |point| point);
+    if !rounded || shape.kind == crate::ShapeKind::Circle {
         return points;
     }
     let mut out = Vec::new();
@@ -186,6 +182,52 @@ pub fn area_polygon(shape: crate::Shape, rounded: bool) -> Vec<crate::Point> {
         }
     }
     out
+}
+
+/// Canonical triangle vertices used by the native raster path and live path.
+pub fn triangle_points(b: crate::Rect) -> [crate::Point; 3] {
+    use crate::Point;
+    [
+        Point::new(b.center().x, b.y0),
+        Point::new(b.x1, b.y1),
+        Point::new(b.x0, b.y1),
+    ]
+}
+
+/// Project while building the unrounded outline so interactive drawing does
+/// not allocate a second geometry vector just to convert coordinates.
+pub fn area_outline_projected<T>(
+    shape: crate::Shape,
+    ellipse_samples: usize,
+    mut project: impl FnMut(crate::Point) -> T,
+) -> Vec<T> {
+    use crate::{Point, ShapeKind};
+    let b = shape.bounds;
+    match shape.kind {
+        ShapeKind::Rectangle => [
+            Point::new(b.x0, b.y0),
+            Point::new(b.x1, b.y0),
+            Point::new(b.x1, b.y1),
+            Point::new(b.x0, b.y1),
+        ]
+        .into_iter()
+        .map(project)
+        .collect(),
+        ShapeKind::Triangle => triangle_points(b).into_iter().map(project).collect(),
+        ShapeKind::Circle => {
+            let n = ellipse_samples.max(3);
+            (0..n)
+                .map(|i| {
+                    let a = std::f64::consts::TAU * i as f64 / n as f64;
+                    project(Point::new(
+                        b.center().x + b.width() * 0.5 * a.cos(),
+                        b.center().y + b.height() * 0.5 * a.sin(),
+                    ))
+                })
+                .collect()
+        }
+        _ => Vec::new(),
+    }
 }
 
 /// Produce smooth, hand-traced ellipse outlines in local world coordinates.

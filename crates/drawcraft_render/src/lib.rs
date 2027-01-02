@@ -129,6 +129,22 @@ pub fn render_scene_view(
     viewport: RenderViewport,
     color: [u8; 4],
 ) -> Option<Pixmap> {
+    render_scene_view_cancellable(scene, preview, selected, viewport, color, || false)
+}
+
+/// Render the identical settled image, but allow an obsolete background
+/// request to stop between objects rather than consume an entire frame.
+pub fn render_scene_view_cancellable(
+    scene: &Scene,
+    preview: Option<Preview<'_>>,
+    selected: Option<u64>,
+    viewport: RenderViewport,
+    color: [u8; 4],
+    cancelled: impl Fn() -> bool,
+) -> Option<Pixmap> {
+    if cancelled() {
+        return None;
+    }
     let RenderViewport {
         width,
         height,
@@ -188,6 +204,9 @@ pub fn render_scene_view(
             | Preview::InteractionLayer { .. } => None,
         }))
     {
+        if cancelled() {
+            return None;
+        }
         // Shift only the transient draw geometry; payload lookups retain the original ID.
         let shape = Shape {
             bounds: shape.bounds + offset,
@@ -345,7 +364,7 @@ pub fn render_scene_view(
             );
         }
     }
-    Some(pixmap)
+    (!cancelled()).then_some(pixmap)
 }
 
 /// Construct the single shared segment path. Patterned shafts and solid
@@ -718,13 +737,11 @@ fn styled_stroke(style: ObjectStyle) -> Stroke {
         } else {
             tiny_skia::LineJoin::Miter
         },
-        dash: match style.line {
-            LineStyle::Solid => None,
-            LineStyle::Dashed => StrokeDash::new(vec![width * 4., width * 3.], 0.),
-            // A round cap on a zero-length dash is a true dot. The previous
-            // width-long dash made capsules while live egui drew circles.
-            LineStyle::Dotted => StrokeDash::new(vec![0., width * 3.], 0.),
-        },
+        // Shared with SVG and the live vector renderer.
+        dash: style
+            .line
+            .dash_lengths(width)
+            .and_then(|lengths| StrokeDash::new(lengths.to_vec(), 0.)),
         ..Stroke::default()
     }
 }
@@ -757,12 +774,19 @@ fn shape_path(kind: ShapeKind, rect: tiny_skia::Rect) -> Option<tiny_skia::Path>
         | ShapeKind::Image
         | ShapeKind::Table => None,
         ShapeKind::Triangle => {
-            let mut path = PathBuilder::new();
-            path.move_to((rect.left() + rect.right()) / 2., rect.top());
-            path.line_to(rect.right(), rect.bottom());
-            path.line_to(rect.left(), rect.bottom());
-            path.close();
-            path.finish()
+            // Use the same local triangle outline as the live path and SVG.
+            let shape = Shape {
+                kind,
+                id: 0,
+                bounds: Rect::new(
+                    rect.left().into(),
+                    rect.top().into(),
+                    rect.right().into(),
+                    rect.bottom().into(),
+                ),
+                angle: 0.,
+            };
+            polygon_path(&drawcraft_scene::style::triangle_points(shape.bounds), true)
         }
     }
 }
@@ -1259,5 +1283,118 @@ mod stability_handle_ink_tests {
                 (expected, expected, expected)
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod settled_render_tests {
+    use super::*;
+    use std::cell::Cell;
+    #[test]
+    fn cancellable_renderer_stops_between_objects_and_matches_normal_render() {
+        let mut scene = Scene::default();
+        for i in 0..20 {
+            let x = f64::from(i) * 15.;
+            scene
+                .add_shape(ShapeKind::Rectangle, Rect::new(x, 0., x + 12., 50.))
+                .unwrap();
+        }
+        let viewport = RenderViewport {
+            width: 320,
+            height: 200,
+            pixels_per_point: 1.,
+            origin: Point::ZERO,
+        };
+        let color = [8, 9, 10, 255];
+        let expected = render_scene_view(&scene, None, None, viewport, color).unwrap();
+        let same =
+            render_scene_view_cancellable(&scene, None, None, viewport, color, || false).unwrap();
+        assert_eq!(expected.data(), same.data());
+        let checks = Cell::new(0);
+        assert!(
+            render_scene_view_cancellable(&scene, None, None, viewport, color, || {
+                checks.set(checks.get() + 1);
+                checks.get() > 5
+            })
+            .is_none()
+        );
+        assert_eq!(checks.get(), 6);
+    }
+
+    /// Evaluate a tiled full render against the existing visible-region raster.
+    /// Synthetic mixed geometry spans tile boundaries; no renderer swap.
+    #[test]
+    #[ignore = "opt-in release tile evaluation"]
+    fn measure_tile_evaluation() {
+        let mut scene = Scene::default();
+        for i in 0..500 {
+            let x = f64::from(i % 20) * 25.;
+            let y = f64::from(i / 20) * 20.;
+            scene
+                .add_shape(ShapeKind::Rectangle, Rect::new(x, y, x + 30., y + 30.))
+                .unwrap();
+        }
+        scene
+            .add_text(
+                "Text $x^2$ crossing tile".into(),
+                Rect::new(190., 245., 420., 285.),
+            )
+            .unwrap();
+        let viewport = RenderViewport {
+            width: 512,
+            height: 512,
+            pixels_per_point: 1.,
+            origin: Point::ZERO,
+        };
+        let color = [0, 0, 0, 255];
+        let _ = render_scene_view(&scene, None, None, viewport, color);
+        let start = std::time::Instant::now();
+        let full = render_scene_view(&scene, None, None, viewport, color).unwrap();
+        let full_time = start.elapsed();
+        let start = std::time::Instant::now();
+        let mut pixels = vec![0u8; 512 * 512 * 4];
+        let mut first_tile = std::time::Duration::ZERO;
+        for ty in 0..2 {
+            for tx in 0..2 {
+                let tile_start = std::time::Instant::now();
+                let tile = render_scene_view(
+                    &scene,
+                    None,
+                    None,
+                    RenderViewport {
+                        width: 256,
+                        height: 256,
+                        pixels_per_point: 1.,
+                        origin: Point::new(f64::from(tx) * 256., f64::from(ty) * 256.),
+                    },
+                    color,
+                )
+                .unwrap();
+                if tx == 0 && ty == 0 {
+                    first_tile = tile_start.elapsed();
+                }
+                for y in 0..256 {
+                    let dest = ((ty as usize * 256 + y) * 512 + tx as usize * 256) * 4;
+                    pixels[dest..dest + 1024]
+                        .copy_from_slice(&tile.data()[y * 1024..(y + 1) * 1024]);
+                }
+            }
+        }
+        let tile_time = start.elapsed();
+        let differences = full
+            .data()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(pixels.as_chunks::<4>().0.iter())
+            .filter(|(a, b)| a != b)
+            .count();
+        println!(
+            "full {:.3} ms; four tiles {:.3} ms; one tile {:.3} ms; differing pixels {}",
+            full_time.as_secs_f64() * 1000.,
+            tile_time.as_secs_f64() * 1000.,
+            first_tile.as_secs_f64() * 1000.,
+            differences
+        );
     }
 }

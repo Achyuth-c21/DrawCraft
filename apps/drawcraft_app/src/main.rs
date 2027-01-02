@@ -20,6 +20,7 @@ use document_files::{DocumentFiles, FileAction, FileResult};
 // Keep selected-image and path live rendering independent of the existing shape raster cache.
 mod interaction_overlay;
 // Renamed the rectangle-only adapter to reflect its shared shape behavior.
+mod raster_worker;
 mod shape_canvas;
 // Shared view transform keeps all document tools in world coordinates.
 mod canvas_view;
@@ -1605,6 +1606,7 @@ fn main() -> eframe::Result<()> {
             let mut app = DrawCraft::default();
             // No args means a truly blank startup. Explicit opened files are queued for the UI.
             app.desktop_open = open_requests;
+            app.shape_canvas.enable_background_render();
             Ok(Box::new(app))
         }),
     )

@@ -14,7 +14,7 @@ use eframe::egui::{self, Color32, Pos2, Rect, Vec2};
 
 /// The raster cache is reused until drawing, size, scale, or theme changes.
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct RasterKey {
+pub(super) struct RasterKey {
     revision: u64,
     size: [u32; 2],
     origin: [u64; 2],
@@ -230,6 +230,8 @@ pub(super) struct ShapeCanvas {
     native_pinch: Option<f32>,
     texture: Option<egui::TextureHandle>,
     key: Option<RasterKey>,
+    raster_worker: Option<super::raster_worker::RasterWorker>,
+    background_render_enabled: bool,
     // Selected objects share cached surrounding scene layers.
     interaction_overlay: InteractionOverlay,
     // Camera navigation paints all vector objects directly in their stacking order.
@@ -248,6 +250,33 @@ pub(super) struct ShapeCanvas {
 }
 
 impl ShapeCanvas {
+    /// Native presentation can keep processing input during settled raster work.
+    /// Headless callers can opt in explicitly for deterministic worker tests.
+    pub(super) fn enable_background_render(&mut self) {
+        self.background_render_enabled = true;
+    }
+
+    fn cancel_background_render(&mut self) {
+        if let Some(worker) = &mut self.raster_worker {
+            worker.cancel();
+        }
+    }
+
+    fn install_raster(&mut self, ui: &egui::Ui, key: RasterKey, image: Option<egui::ColorImage>) {
+        self.texture = image.map(|image| match self.texture.take() {
+            Some(mut texture) => {
+                texture.set(image, egui::TextureOptions::LINEAR);
+                texture
+            }
+            None => ui.ctx().load_texture(
+                "drawcraft.canvas.shapes",
+                image,
+                egui::TextureOptions::LINEAR,
+            ),
+        });
+        self.key = Some(key);
+    }
+
     /// Use the same world-space hit testing as selection to distinguish blank canvas.
     pub(super) fn empty_at(&self, screen: Rect, pos: Pos2) -> bool {
         let point = self.view(screen).unproject(pos);
@@ -686,6 +715,7 @@ impl ShapeCanvas {
         self.zoom_until = 0.;
         self.text_editor = None;
         self.table_editor = None;
+        self.cancel_background_render();
         self.texture = None;
         self.key = None;
         self.interaction_overlay = InteractionOverlay::default();
@@ -1631,6 +1661,7 @@ impl ShapeCanvas {
             && self.text_editor.is_none()
             && self.table_editor.is_none()
         {
+            self.cancel_background_render();
             self.interaction_overlay.clear();
             self.navigation_overlay.preview_style = preview;
             self.navigation_overlay.paint(ui, view, color, &self.engine);
@@ -1638,7 +1669,9 @@ impl ShapeCanvas {
             self.paint_draft(ui, view, color);
             return;
         }
-        self.navigation_overlay.clear();
+        // Keep the existing navigation density while a background settle is
+        // pending: a second local texture upload would defeat the fast frame.
+        let settling_navigation = self.navigation_overlay.was_active();
         // Selected objects use live rendering; neighboring layers retain their stacking
         // order without re-rasterizing the whole canvas on each transform.
         if let Some(shape) = self
@@ -1652,6 +1685,8 @@ impl ShapeCanvas {
             && self.table_editor.is_none()
             && self.engine.erase_marks().is_empty()
         {
+            self.cancel_background_render();
+            self.navigation_overlay.leave();
             self.interaction_overlay.preview_style = preview.map(|(_, style)| style);
             self.interaction_overlay
                 .paint(ui, view, color, &self.engine, shape);
@@ -1685,13 +1720,53 @@ impl ShapeCanvas {
         // Re-render only if the scene revision (including selection), viewport size,
         // display density, or theme color changed; otherwise reuse the previous texture.
         if self.key != Some(key) {
-            // Render the scene through the existing cached drawing layer.
-            // Cache only committed ink; the vector overlays below
-            // avoids clearing, rasterizing and uploading the whole canvas per pointer sample.
-            self.texture =
-                drawcraft_render::render_scene_view(
+            let viewport = drawcraft_render::RenderViewport {
+                width: size[0],
+                height: size[1],
+                pixels_per_point: density,
+                origin: region.origin,
+            };
+            // Only settled, committed ink goes to the background. Native input
+            // (hidden text/cell), active selection and erasing stay synchronous.
+            // During settlement the ordered live painter keeps current geometry
+            // visible; never show a raster for the wrong scene or camera.
+            let waiting = self
+                .raster_worker
+                .as_ref()
+                .is_some_and(|worker| worker.is_pending());
+            let async_settle = self.background_render_enabled
+                && (settling_navigation || waiting)
+                && key.hidden_text.is_none()
+                && key.hidden_cell.is_none()
+                && self.text_editor.is_none()
+                && self.table_editor.is_none()
+                && self.engine.erase_marks().is_empty();
+            if async_settle {
+                if self.raster_worker.is_none() {
+                    self.raster_worker = super::raster_worker::RasterWorker::new();
+                }
+                if let Some(worker) = &mut self.raster_worker {
+                    worker.request(
+                        key,
+                        self.engine.scene(),
+                        viewport,
+                        color.to_array(),
+                        ui.ctx(),
+                    );
+                    if let Some(image) = worker.take(key) {
+                        self.install_raster(ui, key, image);
+                    } else {
+                        self.navigation_overlay.preview_style = None;
+                        self.navigation_overlay.paint(ui, view, color, &self.engine);
+                        self.paint_draft(ui, view, color);
+                        return;
+                    }
+                }
+            }
+            if self.key != Some(key) {
+                self.cancel_background_render();
+                let image = drawcraft_render::render_scene_view(
                     self.engine.scene(),
-                    // Hide only the text currently being edited; all other cached objects stay visible.
                     key.hidden_text
                         .map(drawcraft_render::Preview::HideText)
                         .or_else(|| {
@@ -1704,37 +1779,22 @@ impl ShapeCanvas {
                                 drawcraft_render::Preview::Erase(self.engine.erase_marks()),
                             )
                         }),
-                    // Selection chrome is drawn at fixed screen size above this cached ink.
                     None,
-                    drawcraft_render::RenderViewport {
-                        width: size[0],
-                        height: size[1],
-                        pixels_per_point: density,
-                        origin: region.origin,
-                    },
+                    viewport,
                     color.to_array(),
                 )
                 .map(|pixmap| {
-                    // tiny-skia returns premultiplied RGBA; preserve alpha when composing in egui.
-                    let image = egui::ColorImage::from_rgba_premultiplied(
+                    egui::ColorImage::from_rgba_premultiplied(
                         [size[0] as usize, size[1] as usize],
                         pixmap.data(),
-                    );
-                    match self.texture.take() {
-                        Some(mut texture) => {
-                            texture.set(image, egui::TextureOptions::LINEAR);
-                            texture
-                        }
-                        None => ui.ctx().load_texture(
-                            // The same texture now contains every shape, not only rectangles.
-                            "drawcraft.canvas.shapes",
-                            image,
-                            egui::TextureOptions::LINEAR,
-                        ),
-                    }
+                    )
                 });
-            self.key = Some(key);
+                self.install_raster(ui, key, image);
+            }
+        } else {
+            self.cancel_background_render();
         }
+        self.navigation_overlay.leave();
         if let Some(texture) = &self.texture {
             ui.painter().with_clip_rect(screen).image(
                 texture.id(),
@@ -2038,6 +2098,10 @@ mod tests {
         );
         let count = scene.shapes().len();
         let mut canvas = ShapeCanvas::default();
+        let background = std::env::var_os("DRAWCRAFT_BENCH_ASYNC_SETTLE").is_some();
+        if background {
+            canvas.enable_background_render();
+        }
         let copy = scene.clone();
         let started = std::time::Instant::now();
         canvas.open_document(copy).unwrap();
@@ -2102,7 +2166,30 @@ mod tests {
                 .collect::<Vec<_>>(),
         );
         canvas.live_zoom = false;
-        report("settle", &[frame(&mut canvas)]);
+        let settle_start = std::time::Instant::now();
+        report("settle first frame", &[frame(&mut canvas)]);
+        if background {
+            let mut followups = Vec::new();
+            while canvas
+                .raster_worker
+                .as_ref()
+                .is_some_and(|w| w.is_pending())
+            {
+                assert!(
+                    settle_start.elapsed().as_secs() < 20,
+                    "settled raster did not arrive"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                followups.push(frame(&mut canvas));
+            }
+            if !followups.is_empty() {
+                report("settle waiting frames", &followups);
+            }
+        }
+        println!(
+            "settle total {:.2} ms",
+            settle_start.elapsed().as_secs_f64() * 1000.
+        );
         canvas.engine.select_all();
         report(
             "selected",
@@ -5338,5 +5425,126 @@ mod stability_cell_close_frame_tests {
         assert!(canvas.table_editor.is_none());
         assert_eq!(canvas.engine.scene(), &scene);
         assert_eq!(canvas.key.unwrap().hidden_cell, None);
+    }
+}
+
+#[cfg(test)]
+mod background_raster_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn latest_worker_result_matches_synchronous_pixels_and_cancel_discards() {
+        let mut scene = drawcraft_scene::Scene::default();
+        scene
+            .add_text(
+                "Mixed $x^2$".into(),
+                drawcraft_scene::Rect::new(10., 10., 180., 40.),
+            )
+            .unwrap();
+        scene
+            .add_shape(
+                ShapeKind::Circle,
+                drawcraft_scene::Rect::new(25., 25., 100., 100.),
+            )
+            .unwrap();
+        let mut worker = super::super::raster_worker::RasterWorker::new().unwrap();
+        let context = egui::Context::default();
+        let viewport = drawcraft_render::RenderViewport {
+            width: 256,
+            height: 256,
+            pixels_per_point: 1.,
+            origin: Point::ZERO,
+        };
+        let a = RasterKey {
+            revision: 1,
+            size: [256, 256],
+            origin: [0, 0],
+            density: 1f32.to_bits(),
+            color: Color32::BLACK,
+            hidden_text: None,
+            hidden_cell: None,
+        };
+        let b = RasterKey {
+            revision: 2,
+            color: Color32::RED,
+            ..a
+        };
+        worker.request(a, &scene, viewport, a.color.to_array(), &context);
+        worker.request(b, &scene, viewport, b.color.to_array(), &context);
+        assert!(worker.take(a).is_none());
+        let expected =
+            drawcraft_render::render_scene_view(&scene, None, None, viewport, b.color.to_array())
+                .unwrap();
+        let expected = egui::ColorImage::from_rgba_premultiplied([256, 256], expected.data());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let actual = loop {
+            if let Some(result) = worker.take(b) {
+                break result.unwrap();
+            }
+            assert!(
+                Instant::now() < deadline,
+                "background render never completed"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        assert_eq!(actual, expected);
+        worker.request(a, &scene, viewport, a.color.to_array(), &context);
+        worker.cancel();
+        assert!(!worker.is_pending());
+        assert!(worker.take(a).is_none());
+    }
+
+    #[test]
+    fn real_canvas_settles_on_worker_and_never_installs_wrong_document() {
+        let context = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800., 600.));
+        let mut canvas = ShapeCanvas::default();
+        canvas.enable_background_render();
+        let mut scene = drawcraft_scene::Scene::default();
+        scene
+            .add_text(
+                "Equation $x^2$".into(),
+                drawcraft_scene::Rect::new(10., 10., 200., 50.),
+            )
+            .unwrap();
+        canvas.open_document(scene).unwrap();
+        canvas.live_zoom = true;
+        canvas.zoom_until = 10.;
+        let frame = |canvas: &mut ShapeCanvas, time| {
+            let mut out = context.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |ui| canvas.paint(ui, screen, Color32::BLACK),
+            );
+            out.textures_delta.clear();
+        };
+        frame(&mut canvas, 1.);
+        assert!(canvas.navigation_overlay.was_active());
+        frame(&mut canvas, 11.);
+        // Scheduling is not a timing assertion: a tiny fixture may finish
+        // before the first frame polls the worker.
+        assert!(canvas.raster_worker.is_some());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while canvas.key.is_none() {
+            assert!(Instant::now() < deadline, "canvas never settled");
+            std::thread::sleep(Duration::from_millis(2));
+            frame(&mut canvas, 11.1);
+        }
+        assert_eq!(canvas.key.unwrap().revision, canvas.engine.revision());
+        canvas
+            .open_document(drawcraft_scene::Scene::default())
+            .unwrap();
+        assert!(canvas.key.is_none());
+        assert!(canvas.texture.is_none());
+        assert!(
+            !canvas
+                .raster_worker
+                .as_ref()
+                .is_some_and(|w| w.is_pending())
+        );
     }
 }

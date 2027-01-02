@@ -107,12 +107,11 @@ fn emit_path(
             LineJoin::Bevel => "bevel",
             _ => "miter",
         };
-        let dash = match line {
-            LineStyle::Solid => String::new(),
-            LineStyle::Dashed => format!(" stroke-dasharray=\"{} {}\"", s.width * 4., s.width * 3.),
-            // Match raster/live round dots instead of exporting rounded capsules.
-            LineStyle::Dotted => format!(" stroke-dasharray=\"0 {}\"", s.width * 3.),
-        };
+        let dash = line
+            .dash_lengths(s.width)
+            .map_or_else(String::new, |[dash, gap]| {
+                format!(" stroke-dasharray=\"{dash} {gap}\"")
+            });
         let _ = write!(
             out,
             "<path d=\"{d}\" transform=\"{}\" fill=\"none\" stroke=\"{color_rgb}\" stroke-opacity=\"{alpha}\" stroke-width=\"{}\" stroke-linecap=\"{cap}\" stroke-linejoin=\"{join}\"{dash}/>",
