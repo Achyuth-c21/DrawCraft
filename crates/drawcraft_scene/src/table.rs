@@ -3,9 +3,6 @@
 use crate::{Point, Rect, Shape, transform};
 
 /// Text measurement is supplied by the shared layout renderer, keeping the scene UI-independent.
-/// Width is None for natural measurement, or the permitted content width for wrapping.
-pub type MeasureText = fn(&str, Option<f64>) -> (f64, f64);
-
 /// Grid edges resize one track. Leading borders adjust the first track with its far edge fixed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Divider {
@@ -131,7 +128,12 @@ impl Table {
         self.columns.len()
     }
     /// Resize the grid by appending/removing trailing tracks while preserving retained cell data.
-    pub fn set_dimensions(&mut self, rows: usize, columns: usize, measure: MeasureText) -> bool {
+    pub fn set_dimensions(
+        &mut self,
+        rows: usize,
+        columns: usize,
+        measure: impl Fn(&str, Option<f64>) -> (f64, f64) + Copy,
+    ) -> bool {
         if !(1..=Self::MAX_DIMENSION).contains(&rows)
             || !(1..=Self::MAX_DIMENSION).contains(&columns)
             || (rows == self.rows() && columns == self.columns())
@@ -200,7 +202,13 @@ impl Table {
     }
 
     /// Text edits remeasure the affected column and recompute affected row heights.
-    pub fn edit(&mut self, row: usize, col: usize, text: String, measure: MeasureText) -> bool {
+    pub fn edit(
+        &mut self,
+        row: usize,
+        col: usize,
+        text: String,
+        measure: impl Fn(&str, Option<f64>) -> (f64, f64) + Copy,
+    ) -> bool {
         let Some(index) = self.index(row, col) else {
             return false;
         };
@@ -232,7 +240,12 @@ impl Table {
     }
 
     /// Resize one column explicitly; its content wraps to this width.
-    pub fn resize_column(&mut self, col: usize, width: f64, measure: MeasureText) -> bool {
+    pub fn resize_column(
+        &mut self,
+        col: usize,
+        width: f64,
+        measure: impl Fn(&str, Option<f64>) -> (f64, f64) + Copy,
+    ) -> bool {
         let Some(track) = self.columns.get_mut(col) else {
             return false;
         };
@@ -267,7 +280,11 @@ impl Table {
     }
 
     /// Recompute width only from this column's cells; never let a short edit erase another cell's required width.
-    fn reflow_column(&mut self, col: usize, measure: MeasureText) {
+    fn reflow_column(
+        &mut self,
+        col: usize,
+        measure: impl Fn(&str, Option<f64>) -> (f64, f64) + Copy,
+    ) {
         let stride = self.columns();
         let padding = Self::PADDING * 2.;
         let mut natural_width = self.columns[col].base;
@@ -317,7 +334,13 @@ impl Table {
 
     /// Set a new outer extent using the original track sizes captured at drag start.
     /// Width changes explicitly constrain columns; height changes set the minimum row sizes.
-    pub fn fit_extent(&mut self, original: &Self, width: f64, height: f64, measure: MeasureText) {
+    pub fn fit_extent(
+        &mut self,
+        original: &Self,
+        width: f64,
+        height: f64,
+        measure: impl Fn(&str, Option<f64>) -> (f64, f64) + Copy,
+    ) {
         let (ow, oh) = original.dimensions();
         if (width - ow).abs() > 0.001 {
             for col in 0..self.columns() {

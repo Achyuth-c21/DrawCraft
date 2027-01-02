@@ -180,8 +180,7 @@ impl TableEditor {
                         column: self.col,
                         text: self.text.clone(),
                     },
-                    drawcraft_render::measure_text,
-                    drawcraft_render::measure_styled_text,
+                    &drawcraft_render::RenderTextMeasurer,
                 )
                 .is_ok()
         {

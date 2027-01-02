@@ -12,25 +12,43 @@ const HISTORY_LIMIT: usize = 100;
 pub(super) struct History {
     undo: VecDeque<SceneDelta>,
     redo: Vec<SceneDelta>,
-    // Capture a gesture once, not once per movement or keystroke.
-    pub(super) selection_start: Option<Scene>,
-    pub(super) cell_start: Option<Scene>,
 }
-
 impl History {
-    /// Ignore no-op gestures, and discard the redo branch only after a genuine change.
-    pub(super) fn record(&mut self, before: Scene, after: &Scene) {
-        if let Some(delta) = SceneDelta::between(&before, after) {
-            // Close the active cell transaction against the independent
-            // mutation's before-state, not against that mutation's result.
-            if let Some(cell_before) = self.cell_start.take()
-                && let Some(cell_delta) = SceneDelta::between(&cell_before, &before)
-            {
-                self.push_undo(cell_delta);
-            }
-            self.push_undo(delta);
-            self.redo.clear();
+    /// Push one committed delta and discard the previous redo branch.
+    pub(super) fn record_delta(&mut self, delta: SceneDelta) {
+        self.push_undo(delta);
+        self.redo.clear();
+    }
+
+    pub(super) fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+    pub(super) fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+
+    pub(super) fn undo_scene(&mut self, scene: &mut Scene) -> bool {
+        let Some(previous) = self.undo.pop_back() else {
+            return false;
+        };
+        if !previous.apply_backward(scene) {
+            self.undo.push_back(previous);
+            return false;
         }
+        self.redo.push(previous);
+        true
+    }
+
+    pub(super) fn redo_scene(&mut self, scene: &mut Scene) -> bool {
+        let Some(next) = self.redo.pop() else {
+            return false;
+        };
+        if !next.apply_forward(scene) {
+            self.redo.push(next);
+            return false;
+        }
+        self.push_undo(next);
+        true
     }
 
     /// Evict the oldest completed edit at the fixed undo limit.
@@ -45,12 +63,12 @@ impl History {
 impl Engine {
     /// Whether a completed document change can be undone.
     pub fn can_undo(&self) -> bool {
-        !self.history.undo.is_empty()
+        self.session.history.can_undo()
     }
 
     /// Whether a previously undone change can be reapplied.
     pub fn can_redo(&self) -> bool {
-        !self.history.redo.is_empty()
+        self.session.history.can_redo()
     }
 
     /// Begin a cell session so live layout changes become one undo entry.
@@ -60,27 +78,22 @@ impl Engine {
         self.clear_multi_selection();
         // A second session must not silently overwrite the first session snapshot.
         self.finish_table_edit();
-        self.history.cell_start = Some(self.scene.clone());
+        self.session.cell_start = Some(self.session.scene.clone());
     }
 
     /// Commit the entire cell edit as one document action.
     pub fn finish_table_edit(&mut self) {
-        if let Some(before) = self.history.cell_start.take() {
-            self.history.record(before, &self.scene);
+        if let Some(before) = self.session.cell_start.take() {
+            self.session.record(before);
         }
     }
 
     /// Revert a completed action, preserving the current scene for redo.
     pub fn undo(&mut self) -> bool {
         self.prepare_history();
-        let Some(previous) = self.history.undo.pop_back() else {
-            return false;
-        };
-        if !previous.apply_backward(&mut self.scene) {
-            self.history.undo.push_back(previous);
+        if !self.session.undo() {
             return false;
         }
-        self.history.redo.push(previous);
         self.history_restored();
         true
     }
@@ -88,14 +101,9 @@ impl Engine {
     /// Reapply an undone action without creating a new redo branch.
     pub fn redo(&mut self) -> bool {
         self.prepare_history();
-        let Some(next) = self.history.redo.pop() else {
-            return false;
-        };
-        if !next.apply_forward(&mut self.scene) {
-            self.history.redo.push(next);
+        if !self.session.redo() {
             return false;
         }
-        self.history.push_undo(next);
         self.history_restored();
         true
     }
@@ -112,8 +120,7 @@ impl Engine {
     fn history_restored(&mut self) {
         // Selection IDs are not part of history and cannot outlive restored geometry.
         self.clear_multi_selection();
-        self.selected = None;
-        self.revision = self.revision.wrapping_add(1);
+        self.tools.selected = None;
     }
 }
 
@@ -196,10 +203,10 @@ mod tests {
         e.update_selection_drag(Point::new(p.x + 10., p.y + 10.));
         e.update_selection_drag(Point::new(p.x + 20., p.y + 30.));
         e.finish_selection_drag();
-        let moved = e.scene.shapes()[0];
+        let moved = e.session.scene.shapes()[0];
         assert_ne!(original, moved);
         assert!(e.undo());
-        assert_eq!(e.scene.shapes(), &[original]);
+        assert_eq!(e.session.scene.shapes(), &[original]);
         assert!(e.can_redo());
         e.begin_selection(p);
         e.finish_selection_drag();
@@ -208,10 +215,10 @@ mod tests {
         e.cancel_selection_drag();
         assert!(e.can_redo());
         assert!(e.redo());
-        assert_eq!(e.scene.shapes(), &[moved]);
+        assert_eq!(e.session.scene.shapes(), &[moved]);
         assert!(e.undo());
         assert!(e.undo());
-        assert!(e.scene.shapes().is_empty());
+        assert!(e.session.scene.shapes().is_empty());
         assert!(!e.can_undo());
         rectangle(&mut e, 200.);
         assert!(!e.can_redo());
@@ -231,22 +238,25 @@ mod tests {
             )
             .unwrap();
         let c = e.add_table(2, 2, Rect::new(140., 20., 300., 100.)).unwrap();
-        let before = e.scene.clone();
+        let before = e.session.scene.clone();
         // Canceled fades do not alter the document.
         e.begin_erase(a.bounds.center());
         e.cancel_erase();
-        assert_eq!(e.scene, before);
+        assert_eq!(e.session.scene, before);
         e.begin_erase(a.bounds.center());
         e.erase_to(Point::new(290., 40.));
         e.finish_erase();
-        assert!(e.scene.shapes().is_empty());
+        assert!(e.session.scene.shapes().is_empty());
         assert!(e.undo());
-        assert_eq!(e.scene, before);
-        assert_eq!(e.scene.text(a.id), Some("hello"));
-        assert_eq!(e.scene.image(b.id).unwrap().pixels(), &[1, 2, 3, 255]);
-        assert!(e.scene.table(c.id).is_some());
+        assert_eq!(e.session.scene, before);
+        assert_eq!(e.session.scene.text(a.id), Some("hello"));
+        assert_eq!(
+            e.session.scene.image(b.id).unwrap().pixels(),
+            &[1, 2, 3, 255]
+        );
+        assert!(e.session.scene.table(c.id).is_some());
         assert!(e.redo());
-        assert!(e.scene.shapes().is_empty());
+        assert!(e.session.scene.shapes().is_empty());
     }
 
     /// Live cell input coalesces into one action and restores the measured layout.
@@ -254,7 +264,7 @@ mod tests {
     fn cell_session_undo_and_cancel() {
         let mut e = Engine::default();
         let t = e.add_table(2, 2, Rect::new(20., 20., 180., 90.)).unwrap();
-        let initial = e.scene.clone();
+        let initial = e.session.scene.clone();
         let measure = |text: &str, _: Option<f64>| (text.len() as f64 * 12., 20.);
         e.begin_table_edit();
         assert!(e.edit_table_cell(t.id, 0, 0, "hello".into(), measure));
@@ -266,20 +276,20 @@ mod tests {
             measure
         ));
         e.finish_table_edit();
-        let edited = e.scene.clone();
+        let edited = e.session.scene.clone();
         assert_ne!(initial, edited);
         assert!(e.undo());
-        assert_eq!(e.scene, initial);
+        assert_eq!(e.session.scene, initial);
         assert!(e.redo());
-        assert_eq!(e.scene, edited);
+        assert_eq!(e.session.scene, edited);
         assert!(e.undo());
         e.begin_table_edit();
         assert!(e.edit_table_cell(t.id, 0, 0, "cancel me".into(), measure));
         e.restore_table_edit(t, initial.table(t.id).unwrap().clone());
-        assert_eq!(e.scene, initial);
+        assert_eq!(e.session.scene, initial);
         assert!(e.can_redo());
         assert!(e.redo());
-        assert_eq!(e.scene, edited);
+        assert_eq!(e.session.scene, edited);
     }
 
     /// Opening a saved document resets undo/redo and selection, never importing old history.
@@ -294,7 +304,7 @@ mod tests {
         let old_revision = e.revision();
         assert!(e.can_undo());
         e.open_scene(saved.clone()).unwrap();
-        assert_eq!(e.scene, saved);
+        assert_eq!(e.session.scene, saved);
         assert_ne!(e.revision(), old_revision);
         assert!(!e.can_undo() && !e.can_redo());
         assert!(e.selected().is_none());
@@ -311,11 +321,11 @@ mod tests {
             assert!(e.undo());
         }
         assert!(!e.undo());
-        assert_eq!(e.scene.shapes().len(), 2);
+        assert_eq!(e.session.scene.shapes().len(), 2);
         for _ in 0..HISTORY_LIMIT {
             assert!(e.redo());
         }
-        assert_eq!(e.scene.shapes().len(), HISTORY_LIMIT + 2);
+        assert_eq!(e.session.scene.shapes().len(), HISTORY_LIMIT + 2);
     }
 }
 
@@ -339,12 +349,21 @@ mod stability_transaction_tests {
         assert!(e.edit_table_cell(table.id, 0, 0, "Step2".into(), measure));
         e.finish_table_edit();
         assert!(e.undo());
-        assert_eq!(e.scene.table(table.id).unwrap().cell(0, 0), Some("Step1"));
-        assert_eq!(e.scene.text(note.id), Some("Note"));
+        assert_eq!(
+            e.session.scene.table(table.id).unwrap().cell(0, 0),
+            Some("Step1")
+        );
+        assert_eq!(e.session.scene.text(note.id), Some("Note"));
         assert!(e.undo());
-        assert!(e.scene.text(note.id).is_none());
-        assert_eq!(e.scene.table(table.id).unwrap().cell(0, 0), Some("Step1"));
+        assert!(e.session.scene.text(note.id).is_none());
+        assert_eq!(
+            e.session.scene.table(table.id).unwrap().cell(0, 0),
+            Some("Step1")
+        );
         assert!(e.undo());
-        assert_eq!(e.scene.table(table.id).unwrap().cell(0, 0), Some(""));
+        assert_eq!(
+            e.session.scene.table(table.id).unwrap().cell(0, 0),
+            Some("")
+        );
     }
 }

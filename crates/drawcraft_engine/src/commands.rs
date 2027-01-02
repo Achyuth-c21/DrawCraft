@@ -1,8 +1,6 @@
 //! Direct object-ID editing for headless callers. Scene geometry and history remain shared.
-use super::{Engine, ShapeDrag};
-use drawcraft_scene::{
-    ImageAsset, ObjectStyle, Point, Rect, Shape, ShapeKind, style::TextFormat, table::MeasureText,
-};
+use super::{DocumentSession, Engine, EngineError, ShapeDrag};
+use drawcraft_scene::{ImageAsset, ObjectStyle, Point, Rect, Shape, ShapeKind, TextMeasurer};
 
 /// Explicit document operations. No screen positions, widget state, file paths
 /// or fake pointer events. Layout measurements are supplied by the frontend;
@@ -15,6 +13,11 @@ pub enum DocumentCommand {
     },
     Pen(Vec<Point>),
     Text {
+        text: String,
+        bounds: Rect,
+    },
+    EditText {
+        id: u64,
         text: String,
         bounds: Rect,
     },
@@ -68,21 +71,16 @@ impl Engine {
     pub fn execute_command(
         &mut self,
         command: DocumentCommand,
-        measure: MeasureText,
-        measure_styled: fn(&str, Option<f64>, TextFormat) -> (f64, f64),
-    ) -> Result<Option<Shape>, String> {
+        measurer: &impl TextMeasurer,
+    ) -> Result<Option<Shape>, EngineError> {
         use DocumentCommand::*;
-        let require = |changed: bool, message: &str| {
-            if changed {
-                Ok(())
-            } else {
-                Err(message.to_owned())
-            }
+        let require = |changed: bool, error: EngineError| {
+            if changed { Ok(()) } else { Err(error) }
         };
         let created = match command {
             Draw { kind, start, end } => {
                 if !start.is_finite() || !end.is_finite() {
-                    return Err("Invalid drawing coordinates".into());
+                    return Err(EngineError::InvalidInput("Invalid drawing coordinates"));
                 }
                 if !matches!(
                     kind,
@@ -92,31 +90,44 @@ impl Engine {
                         | ShapeKind::Line
                         | ShapeKind::Arrow
                 ) {
-                    return Err("Invalid shape geometry".into());
+                    return Err(EngineError::InvalidInput("Invalid shape geometry"));
                 }
                 self.cancel_selection_drag();
                 self.cancel_shape();
                 self.clear_selection();
                 Some(
                     self.commit_shape(ShapeDrag { kind, start, end })
-                        .ok_or("Invalid shape geometry")?,
+                        .ok_or(EngineError::InvalidInput("Invalid shape geometry"))?,
                 )
             }
             Pen(mut points) => {
                 if points.is_empty() || points.iter().any(|p| !p.is_finite()) {
-                    return Err("Invalid pen path".into());
+                    return Err(EngineError::InvalidInput("Invalid pen path"));
                 }
                 // Identical consecutive samples are ignored by the GUI pen draft too.
                 points.dedup();
                 self.cancel_selection_drag();
                 self.cancel_shape();
                 self.clear_selection();
-                Some(self.commit_pen(points).ok_or("Invalid pen path")?)
+                Some(
+                    self.commit_pen(points)
+                        .ok_or(EngineError::InvalidInput("Invalid pen path"))?,
+                )
             }
-            Text { text, bounds } => Some(self.add_text(text, bounds).ok_or("Invalid text")?),
+            Text { text, bounds } => Some(
+                self.add_text(text, bounds)
+                    .ok_or(EngineError::InvalidInput("Invalid text"))?,
+            ),
+            EditText { id, text, bounds } => {
+                require(
+                    self.edit_text(id, text, bounds),
+                    EngineError::Rejected("Invalid text edit or unchanged text"),
+                )?;
+                None
+            }
             Image { asset, bounds } => Some(
                 self.add_image(asset, bounds)
-                    .ok_or("Invalid image geometry")?,
+                    .ok_or(EngineError::InvalidInput("Invalid image geometry"))?,
             ),
             Table {
                 rows,
@@ -124,7 +135,7 @@ impl Engine {
                 bounds,
             } => Some(
                 self.add_table(rows, columns, bounds)
-                    .ok_or("Invalid table dimensions")?,
+                    .ok_or(EngineError::InvalidInput("Invalid table dimensions"))?,
             ),
             Cell {
                 id,
@@ -133,15 +144,19 @@ impl Engine {
                 text,
             } => {
                 require(
-                    self.edit_table_cell(id, row, column, text, measure),
-                    "Invalid table cell or unchanged text",
+                    self.edit_table_cell(id, row, column, text, |text, wrap| {
+                        measurer.measure_text(text, wrap)
+                    }),
+                    EngineError::Rejected("Invalid table cell or unchanged text"),
                 )?;
                 None
             }
             TableDimensions { id, rows, columns } => {
                 require(
-                    self.set_table_dimensions(id, rows, columns, measure),
-                    "Invalid table dimensions or unchanged table",
+                    self.set_table_dimensions(id, rows, columns, |text, wrap| {
+                        measurer.measure_text(text, wrap)
+                    }),
+                    EngineError::Rejected("Invalid table dimensions or unchanged table"),
                 )?;
                 None
             }
@@ -154,56 +169,138 @@ impl Engine {
                 None
             }
             Style { id, style } => {
-                if !self.scene.shapes().iter().any(|s| s.id == id) {
-                    return Err("Unknown object ID".into());
+                if !self.session.scene.shapes().iter().any(|s| s.id == id) {
+                    return Err(EngineError::UnknownObject);
                 }
-                require(style.valid(), "Invalid object style")?;
-                let previous = self.scene.style(id);
+                require(
+                    style.valid(),
+                    EngineError::InvalidInput("Invalid object style"),
+                )?;
+                let previous = self.session.scene.style(id);
                 if style != previous {
                     let changed = if style.text != previous.text {
-                        self.set_text_format(id, style, measure_styled)
+                        self.set_text_format(id, style, |text, wrap, format| {
+                            measurer.measure_styled_text(text, wrap, format)
+                        })
                     } else {
                         self.set_object_style(id, style)
                     };
-                    require(changed, "Could not apply style")?;
+                    require(changed, EngineError::Rejected("Could not apply style"))?;
                 }
                 None
             }
             Delete { id } => {
-                require(self.delete_object(id), "Unknown object ID")?;
+                require(self.delete_object(id), EngineError::UnknownObject)?;
                 None
             }
             Group(ids) => {
                 require(
                     self.group_objects(&ids),
-                    "Choose distinct existing objects and complete groups",
+                    EngineError::Conflict("Choose distinct existing objects and complete groups"),
                 )?;
                 None
             }
             Ungroup { id } => {
-                require(self.ungroup_object(id), "Object is not grouped")?;
+                require(
+                    self.ungroup_object(id),
+                    EngineError::Rejected("Object is not grouped"),
+                )?;
                 None
             }
         };
         Ok(created)
     }
 
+    /// Atomic batch support, including callers that resolve later edit
+    /// arguments from earlier results. Staging never mutates live history or
+    /// selection and is validated once before publishing the resulting scene.
+    /// No intermediate undo records are retained in the temporary session.
+    pub fn transaction<T, E: From<EngineError>>(
+        &mut self,
+        apply: impl FnOnce(&mut Engine) -> Result<T, E>,
+    ) -> Result<T, E> {
+        if self.transaction_busy() || self.session.staging {
+            return Err(EngineError::Busy.into());
+        }
+        let mut staged = Engine {
+            session: DocumentSession {
+                scene: self.session.scene.clone(),
+                staging: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        // Direct edits preserve the selection unless their normal rules clear it.
+        staged.tools.selected = self.tools.selected;
+        staged.tools.multi_selected = self.tools.multi_selected.clone();
+        let result = apply(&mut staged)?;
+        if staged.transaction_busy() {
+            return Err(EngineError::Busy.into());
+        }
+        staged
+            .session
+            .scene
+            .validate()
+            .map_err(|message| E::from(EngineError::InvalidDocument(message)))?;
+        if self.session.scene != staged.session.scene {
+            let before = std::mem::replace(&mut self.session.scene, staged.session.scene);
+            self.session.record(before);
+            self.session.revision = self.session.revision.wrapping_add(1);
+            self.tools.selected = staged.tools.selected;
+            self.tools.multi_selected = staged.tools.multi_selected;
+        }
+        Ok(result)
+    }
+
+    /// Declarative operations with a single undo boundary. Dependent CLI
+    /// argument parsing can instead use transaction with the same dispatcher.
+    pub fn execute_batch(
+        &mut self,
+        commands: Vec<DocumentCommand>,
+        measurer: &impl TextMeasurer,
+    ) -> Result<Vec<Option<Shape>>, EngineError> {
+        self.transaction(|staged| {
+            commands
+                .into_iter()
+                .map(|command| staged.execute_command(command, measurer))
+                .collect()
+        })
+    }
+
+    fn transaction_busy(&self) -> bool {
+        self.tools.drag.is_some()
+            || self.tools.pen.is_some()
+            || self.tools.movement.is_some()
+            || self.tools.resizing.is_some()
+            || self.tools.rotating.is_some()
+            || self.tools.vertex.is_some()
+            || self.tools.table_drag.is_some()
+            || self.tools.erase_start_revision.is_some()
+            || self.tools.erase_anchor.is_some()
+            || !self.tools.erase_marks.is_empty()
+            || self.session.selection_start.is_some()
+            || self.session.cell_start.is_some()
+    }
+
     /// Move an object (or its complete persistent group) by a world-coordinate delta.
-    pub fn move_object(&mut self, id: u64, dx: f64, dy: f64) -> Result<(), String> {
+    pub fn move_object(&mut self, id: u64, dx: f64, dy: f64) -> Result<(), EngineError> {
         self.cancel_selection_drag();
         let target = self
+            .session
             .scene
             .shapes()
             .iter()
             .find(|s| s.id == id)
-            .ok_or("Unknown object ID")?;
+            .ok_or(EngineError::UnknownObject)?;
         let members = self
+            .session
             .scene
             .group_of(id)
             .map_or_else(|| vec![target.id], |g| g.to_vec());
         let delta = Point::new(dx, dy) - Point::ORIGIN;
         // Validate the entire move before applying it, so overflow cannot move only part of a group.
         let targets: Vec<_> = self
+            .session
             .scene
             .shapes()
             .iter()
@@ -218,15 +315,15 @@ impl Engine {
                 || b.width() <= 0.
                 || b.height() <= 0.
         }) {
-            return Err("Invalid movement".into());
+            return Err(EngineError::InvalidInput("Invalid movement"));
         }
-        let before = self.scene.clone();
+        let before = self.session.scene.clone();
         for (id, bounds) in targets {
             // Translate bound paths from the original scene, just as the pointer gesture does.
-            if self.scene.attachments(id) != [None, None] {
-                self.scene.translate_connected(&before, id, delta);
+            if self.session.scene.attachments(id) != [None, None] {
+                self.session.scene.translate_connected(&before, id, delta);
             } else {
-                self.scene.set_shape_bounds(id, bounds);
+                self.session.scene.set_shape_bounds(id, bounds);
             }
         }
         self.finish_direct_edit(before);
@@ -235,14 +332,15 @@ impl Engine {
 
     /// Set area-object dimensions through the scene's shared bounds operation.
     /// Directed paths, tables and text retain their specialized geometry rules.
-    pub fn resize_object(&mut self, id: u64, width: f64, height: f64) -> Result<(), String> {
+    pub fn resize_object(&mut self, id: u64, width: f64, height: f64) -> Result<(), EngineError> {
         self.cancel_selection_drag();
         let shape = self
+            .session
             .scene
             .shapes()
             .iter()
             .find(|s| s.id == id)
-            .ok_or("Unknown object ID")?;
+            .ok_or(EngineError::UnknownObject)?;
         if !matches!(
             shape.kind,
             ShapeKind::Rectangle
@@ -251,10 +349,14 @@ impl Engine {
                 | ShapeKind::Image
                 | ShapeKind::Pen
         ) {
-            return Err("Resize supports area shapes, images and pen strokes".into());
+            return Err(EngineError::InvalidInput(
+                "Resize supports area shapes, images and pen strokes",
+            ));
         }
-        if self.scene.group_of(id).is_some() {
-            return Err("Ungroup before resizing an individual object".into());
+        if self.session.scene.group_of(id).is_some() {
+            return Err(EngineError::Conflict(
+                "Ungroup before resizing an individual object",
+            ));
         }
         let bounds = Rect::from_origin_size(shape.bounds.origin(), (width, height));
         if !bounds.is_finite()
@@ -264,10 +366,10 @@ impl Engine {
             || !bounds.width().is_finite()
             || !bounds.height().is_finite()
         {
-            return Err("Invalid object dimensions".into());
+            return Err(EngineError::InvalidInput("Invalid object dimensions"));
         }
-        let before = self.scene.clone();
-        self.scene.set_shape_bounds(id, bounds);
+        let before = self.session.scene.clone();
+        self.session.scene.set_shape_bounds(id, bounds);
         self.finish_direct_edit(before);
         Ok(())
     }
@@ -279,10 +381,10 @@ impl Engine {
 
     /// Delete the complete selected set as a single undoable document edit.
     pub fn delete_selection(&mut self) -> bool {
-        let ids = if self.multi_selected.is_empty() {
-            self.selected.iter().copied().collect::<Vec<_>>()
+        let ids = if self.tools.multi_selected.is_empty() {
+            self.tools.selected.iter().copied().collect::<Vec<_>>()
         } else {
-            self.multi_selected.clone()
+            self.tools.multi_selected.clone()
         };
         self.delete_objects(&ids)
     }
@@ -291,22 +393,22 @@ impl Engine {
     /// actual order changes and retaining the selection for repeated actions.
     pub fn step_selection_stacking(&mut self, forward: bool) -> bool {
         self.cancel_selection_drag();
-        let ids = if self.multi_selected.is_empty() {
-            self.selected.iter().copied().collect::<Vec<_>>()
+        let ids = if self.tools.multi_selected.is_empty() {
+            self.tools.selected.iter().copied().collect::<Vec<_>>()
         } else {
-            self.multi_selected.clone()
+            self.tools.multi_selected.clone()
         };
         if ids.is_empty() {
             return false;
         }
-        let before = self.scene.clone();
-        if !self.scene.step_stacking(&ids, forward) {
+        let before = self.session.scene.clone();
+        if !self.session.scene.step_stacking(&ids, forward) {
             return false;
         }
         // Order affects the committed canvas and hit testing even when geometry
         // is unchanged; invalidate rendering and record exactly one undo step.
-        self.history.record(before, &self.scene);
-        self.revision = self.revision.wrapping_add(1);
+        self.session.record(before);
+        self.session.revision = self.session.revision.wrapping_add(1);
         true
     }
 
@@ -317,13 +419,13 @@ impl Engine {
         if ids.is_empty()
             || !ids
                 .iter()
-                .all(|id| self.scene.shapes().iter().any(|s| s.id == *id))
+                .all(|id| self.session.scene.shapes().iter().any(|s| s.id == *id))
         {
             return false;
         }
-        let before = self.scene.clone();
+        let before = self.session.scene.clone();
         for &id in ids {
-            self.scene.remove_shape(id);
+            self.session.scene.remove_shape(id);
         }
         self.clear_selection();
         self.finish_direct_edit(before);
@@ -333,34 +435,34 @@ impl Engine {
     /// The same persistent group rules apply to explicit IDs and toolbar selections.
     pub fn group_objects(&mut self, ids: &[u64]) -> bool {
         self.cancel_selection_drag();
-        let before = self.scene.clone();
-        if !self.scene.group_shapes(ids) {
+        let before = self.session.scene.clone();
+        if !self.session.scene.group_shapes(ids) {
             return false;
         }
         // Group metadata is undoable but leaves every rendered shape unchanged.
-        self.history.record(before, &self.scene);
+        self.session.record(before);
         true
     }
 
     /// Dissolve the group containing the supplied member, preserving every object.
     pub fn ungroup_object(&mut self, id: u64) -> bool {
         self.cancel_selection_drag();
-        let before = self.scene.clone();
-        if !self.scene.ungroup(id) {
+        let before = self.session.scene.clone();
+        if !self.session.scene.ungroup(id) {
             return false;
         }
         // Group metadata is undoable but leaves every rendered shape unchanged.
-        self.history.record(before, &self.scene);
+        self.session.record(before);
         true
     }
 
     /// Direct commands use the normal history and revision tracking.
     fn finish_direct_edit(&mut self, before: drawcraft_scene::Scene) {
         // Resolve every bound endpoint after all direct edits, before history and saving.
-        self.scene.refresh_connectors();
-        if before != self.scene {
-            self.history.record(before, &self.scene);
-            self.revision = self.revision.wrapping_add(1);
+        self.session.scene.refresh_connectors();
+        if before != self.session.scene {
+            self.session.record(before);
+            self.session.revision = self.session.revision.wrapping_add(1);
         }
     }
 }
@@ -377,6 +479,7 @@ mod stacking_tests {
         let ids: Vec<_> = (0..5)
             .map(|_| {
                 engine
+                    .session
                     .scene
                     .add_shape(ShapeKind::Rectangle, Rect::new(10., 10., 90., 90.))
                     .unwrap()
@@ -386,17 +489,18 @@ mod stacking_tests {
         let [a, b, c, d, e] = ids[..] else {
             panic!("five objects")
         };
-        assert!(engine.scene.group_shapes(&[b, c]));
-        let original = engine.scene.clone();
+        assert!(engine.session.scene.group_shapes(&[b, c]));
+        let original = engine.session.scene.clone();
         let order = |engine: &Engine| {
             engine
+                .session
                 .scene
                 .shapes()
                 .iter()
                 .map(|s| s.id)
                 .collect::<Vec<_>>()
         };
-        engine.multi_selected = vec![b, c];
+        engine.tools.multi_selected = vec![b, c];
         assert!(engine.step_selection_stacking(true));
         assert_eq!(order(&engine), [a, d, b, c, e]);
         assert_eq!(engine.multi_selected(), &[b, c]);
@@ -404,23 +508,46 @@ mod stacking_tests {
         assert!(engine.step_selection_stacking(true));
         assert_eq!(order(&engine), [a, d, e, b, c]);
         assert!(!engine.step_selection_stacking(true));
-        assert_eq!(engine.scene.shape_at(Point::new(50., 50.)).unwrap().id, c);
+        assert_eq!(
+            engine
+                .session
+                .scene
+                .shape_at(Point::new(50., 50.))
+                .unwrap()
+                .id,
+            c
+        );
         assert!(engine.undo());
         assert_eq!(order(&engine), [a, d, b, c, e]);
         assert!(engine.undo());
-        assert_eq!(engine.scene, original);
+        assert_eq!(engine.session.scene, original);
         assert!(engine.redo());
         assert_eq!(order(&engine), [a, d, b, c, e]);
-        engine.multi_selected = vec![b, c];
+        engine.tools.multi_selected = vec![b, c];
         assert!(engine.step_selection_stacking(false));
-        assert_eq!(engine.scene, original);
-        assert!(engine.scene.validate().is_ok());
+        assert_eq!(engine.session.scene, original);
+        assert!(engine.session.scene.validate().is_ok());
     }
 }
 
 #[cfg(test)]
 mod frontend_command_tests {
     use super::*;
+    use drawcraft_scene::style::TextFormat;
+    struct TestMeasurer;
+    impl TextMeasurer for TestMeasurer {
+        fn measure_text(&self, text: &str, wrap: Option<f64>) -> (f64, f64) {
+            measure(text, wrap)
+        }
+        fn measure_styled_text(
+            &self,
+            text: &str,
+            wrap: Option<f64>,
+            style: TextFormat,
+        ) -> (f64, f64) {
+            measure_styled(text, wrap, style)
+        }
+    }
     fn measure(text: &str, _wrap: Option<f64>) -> (f64, f64) {
         (text.len().max(1) as f64 * 10., 20.)
     }
@@ -469,11 +596,7 @@ mod frontend_command_tests {
             desktop.update_shape(end);
             let gui_shape = desktop.finish_shape().unwrap();
             let cli_shape = direct
-                .execute_command(
-                    DocumentCommand::Draw { kind, start, end },
-                    measure,
-                    measure_styled,
-                )
+                .execute_command(DocumentCommand::Draw { kind, start, end }, &TestMeasurer)
                 .unwrap()
                 .unwrap();
             assert_eq!(gui_shape, cli_shape);
@@ -490,7 +613,7 @@ mod frontend_command_tests {
         }
         desktop.finish_shape().unwrap();
         direct
-            .execute_command(DocumentCommand::Pen(points), measure, measure_styled)
+            .execute_command(DocumentCommand::Pen(points), &TestMeasurer)
             .unwrap();
         assert_eq!(desktop.scene(), direct.scene());
         assert!(direct.scene().validate().is_ok());
@@ -515,8 +638,7 @@ mod frontend_command_tests {
                         start: Point::new(f64::NAN, 0.),
                         end: Point::new(10., 10.)
                     },
-                    measure,
-                    measure_styled
+                    &TestMeasurer,
                 )
                 .is_err()
         );
@@ -532,8 +654,7 @@ mod frontend_command_tests {
                     text: "test".into(),
                     bounds: Rect::new(10., 20., 90., 40.),
                 },
-                measure,
-                measure_styled,
+                &TestMeasurer,
             )
             .unwrap()
             .unwrap();
@@ -546,8 +667,7 @@ mod frontend_command_tests {
                     id: shape.id,
                     style,
                 },
-                measure,
-                measure_styled,
+                &TestMeasurer,
             )
             .unwrap();
         assert_eq!(
@@ -568,8 +688,7 @@ mod frontend_command_tests {
                     id: shape.id,
                     style,
                 },
-                measure,
-                measure_styled,
+                &TestMeasurer,
             )
             .unwrap();
         let mut invalid = style;
@@ -581,8 +700,7 @@ mod frontend_command_tests {
                         id: shape.id,
                         style: invalid
                     },
-                    measure,
-                    measure_styled
+                    &TestMeasurer,
                 )
                 .is_err()
         );
@@ -595,5 +713,107 @@ mod frontend_command_tests {
         );
         assert!(engine.redo());
         assert_eq!(engine.scene(), &formatted);
+    }
+    #[test]
+    fn batch_failure_preserves_scene_selection_redo_and_allocator() {
+        let mut engine = Engine::default();
+        let bounds = Rect::new(10., 20., 90., 40.);
+        let original = engine.add_text("original".into(), bounds).unwrap();
+        let second = engine.add_text("second".into(), bounds).unwrap();
+        let redo_scene = engine.scene().clone();
+        assert!(engine.undo());
+        let before = engine.scene().clone();
+        let revision = engine.revision();
+        let selection = engine.selected();
+        assert_eq!(
+            engine.execute_batch(
+                vec![
+                    DocumentCommand::Text {
+                        text: "temporary".into(),
+                        bounds
+                    },
+                    DocumentCommand::Move {
+                        id: u64::MAX,
+                        dx: 1.,
+                        dy: 1.
+                    },
+                ],
+                &TestMeasurer
+            ),
+            Err(EngineError::UnknownObject)
+        );
+        assert_eq!(engine.scene(), &before);
+        assert_eq!(engine.revision(), revision);
+        assert_eq!(engine.selected(), selection);
+        assert!(engine.redo());
+        assert_eq!(engine.scene(), &redo_scene);
+        assert!(engine.undo());
+        let applied = engine
+            .execute_batch(
+                vec![
+                    DocumentCommand::Text {
+                        text: "new".into(),
+                        bounds,
+                    },
+                    DocumentCommand::Move {
+                        id: original.id,
+                        dx: 50.,
+                        dy: 10.,
+                    },
+                ],
+                &TestMeasurer,
+            )
+            .unwrap();
+        assert_eq!(applied[0].unwrap().id, second.id);
+        let after = engine.scene().clone();
+        assert!(engine.undo());
+        assert_eq!(engine.scene(), &before);
+        assert!(engine.redo());
+        assert_eq!(engine.scene(), &after);
+        assert!(!engine.redo());
+    }
+
+    #[test]
+    fn batch_rejects_live_gesture_and_preserves_noop_history() {
+        let mut engine = Engine::default();
+        let bounds = Rect::new(10., 20., 90., 40.);
+        let shape = engine.add_text("original".into(), bounds).unwrap();
+        engine.add_text("second".into(), bounds).unwrap();
+        assert!(engine.undo());
+        let before = engine.scene().clone();
+        engine.begin_shape(ShapeKind::Rectangle, Point::new(1., 1.));
+        assert_eq!(
+            engine.execute_batch(vec![], &TestMeasurer),
+            Err(EngineError::Busy)
+        );
+        assert!(engine.is_shape_drawing());
+        engine.cancel_shape();
+        engine
+            .execute_batch(
+                vec![DocumentCommand::Move {
+                    id: shape.id,
+                    dx: 0.,
+                    dy: 0.,
+                }],
+                &TestMeasurer,
+            )
+            .unwrap();
+        assert_eq!(engine.scene(), &before);
+        assert!(engine.redo());
+    }
+
+    #[test]
+    fn invalid_text_measurement_preserves_style_and_geometry() {
+        let mut engine = Engine::default();
+        let shape = engine
+            .add_text("example".into(), Rect::new(10., 20., 90., 40.))
+            .unwrap();
+        let before = engine.scene().clone();
+        let mut style = engine.scene().style(shape.id);
+        style.text.size = 40.;
+        assert!(!engine.set_text_format(shape.id, style, |_, _, _| (f64::NAN, 20.)));
+        assert_eq!(engine.scene(), &before);
+        assert!(engine.undo());
+        assert!(engine.scene().shapes().is_empty());
     }
 }

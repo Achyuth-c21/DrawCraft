@@ -29,7 +29,7 @@ pub use commands::DocumentCommand;
 // Test connected arrows through the same gestures as the desktop.
 #[cfg(test)]
 mod connector_tests;
-use drawcraft_scene::table::{Divider, MeasureText};
+use drawcraft_scene::table::Divider;
 use multi_selection::SelectionDrag;
 use table_edit::{TableDrag, TableDragKind};
 // Keep rotation calculation separate from the existing move and resize code.
@@ -37,88 +37,37 @@ mod rotate;
 use resize::ResizeDrag;
 use rotate::RotationDrag;
 
-/// An in-progress drag, independent of committed scene objects.
-#[derive(Clone, Copy, Debug)]
-struct ShapeDrag {
-    // Store the chosen geometry once so preview and commit always agree.
-    kind: ShapeKind,
-    start: Point,
-    end: Point,
-}
+mod document_session;
+mod error;
+pub use error::EngineError;
+mod tool_controller;
+use document_session::DocumentSession;
+use tool_controller::{ShapeDrag, ToolController};
 
-impl ShapeDrag {
-    /// Normalize the bounds so drawing works in every drag direction.
-    fn bounds(self) -> Rect {
-        let bounds = Rect::from_points(self.start, self.end);
-        if self.kind != ShapeKind::Table {
-            return bounds;
-        }
-        use drawcraft_scene::table::Table;
-        // A tap keeps its approved default grid. A straight drag still needs
-        // positive track extents; use the scene's existing per-track minima
-        // for both the preview and commit rather than rejecting the zero axis.
-        if self.start.distance(self.end) < 4. {
-            Rect::from_origin_size(self.start, (240., 105.))
-        } else {
-            Rect::from_origin_size(
-                bounds.origin(),
-                (
-                    bounds
-                        .width()
-                        .max(Table::MIN_COLUMN * Table::DEFAULT_COLUMNS as f64),
-                    bounds
-                        .height()
-                        .max(Table::MIN_ROW * Table::DEFAULT_ROWS as f64),
-                ),
-            )
-        }
-    }
-}
-
-/// Owns the scene, selection and transient drawing/editing gestures.
+/// Facade coordinating a document session and transient desktop tools.
 #[derive(Default, Debug)]
 pub struct Engine {
-    scene: Scene,
-    // Undo and redo retain only completed edits.
-    history: history::History,
-    drag: Option<ShapeDrag>,
-    // One live pen stroke accumulates points until release.
-    pen: Option<PenDraft>,
-    revision: u64,
-    // Count live-preview geometry updates separately so static layers can stay cached.
-    live_motion_revision: u64,
-    selected: Option<u64>,
-    // Multi-selection is transient; a single member uses the existing selected ID.
-    multi_selected: Vec<u64>,
-    // View-dependent handle metrics affect pointer hit testing only, never scene/history data.
-    selection_metrics: transform::SelectionMetrics,
-    // Exactly one Select gesture can be active: a multi/single move or marquee.
-    movement: Option<SelectionDrag>,
-    // Resize is a separate gesture so it never competes with dragging the whole object.
-    resizing: Option<ResizeDrag>,
-    // An independent rotation gesture cannot compete with movement or resize.
-    rotating: Option<RotationDrag>,
-    // Open paths edit a single real vertex at a time, separate from area resizing.
-    vertex: Option<VertexDrag>,
-    // Snapshot a table at the beginning of a divider or extent resize.
-    table_drag: Option<TableDrag>,
-    // Last pressed eraser sample bridges gaps between fast pointer events.
-    erase_anchor: Option<Point>,
-    // The scene remains unchanged during a reversible erase stroke. Retain
-    // its starting revision for reusable local preview textures.
-    erase_start_revision: Option<u64>,
-    erase_marks: std::collections::HashSet<u64>,
+    session: DocumentSession,
+    tools: ToolController,
 }
+
+/// A key for saved-state comparisons within a single document engine.
+/// Includes rendered scene mutations and nonvisual committed metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DocumentStamp(u64, u64);
 
 impl Engine {
     /// Install a completely validated document and reset transient state and history.
     pub fn open_scene(&mut self, scene: Scene) -> Result<(), String> {
         scene.validate()?;
         // Preserve a fresh render key even if this session has the same revision as the old one.
-        let revision = self.revision.wrapping_add(1);
+        let revision = self.session.revision.wrapping_add(1);
         *self = Self {
-            scene,
-            revision,
+            session: DocumentSession {
+                scene,
+                revision,
+                ..Default::default()
+            },
             ..Self::default()
         };
         Ok(())
@@ -126,39 +75,46 @@ impl Engine {
 
     /// Committed scene data used by rendering and future CLI operations.
     pub fn scene(&self) -> &Scene {
-        &self.scene
+        &self.session.scene
     }
 
     /// Changes when the cached raster layer changes; live pen samples use a separate overlay.
     pub fn revision(&self) -> u64 {
-        self.revision
+        self.session.revision
+    }
+
+    /// Changes on live scene edits and metadata-only group operations.
+    pub fn document_stamp(&self) -> DocumentStamp {
+        DocumentStamp(self.session.revision, self.session.committed_revision)
     }
 
     /// Revision for stationary layers around a live selected object or draft.
     /// Geometry changes of the live object do not invalidate surrounding layers.
     pub fn interaction_layer_revision(&self) -> u64 {
-        self.revision.wrapping_sub(self.live_motion_revision)
+        self.session
+            .revision
+            .wrapping_sub(self.session.live_motion_revision)
     }
 
     /// Advance the full-scene revision, preserving stationary layers when they are unchanged.
     fn transform_changed(&mut self) {
-        self.revision = self.revision.wrapping_add(1);
+        self.session.revision = self.session.revision.wrapping_add(1);
         // A connected arrow belongs to a surrounding render layer, not just the selected object.
         // Invalidate that layer only when an attachment actually moved.
         // Drafts no longer call this committed-transform path.
-        if !self.scene.refresh_connectors() {
-            self.live_motion_revision = self.live_motion_revision.wrapping_add(1);
+        if !self.session.scene.refresh_connectors() {
+            self.session.live_motion_revision = self.session.live_motion_revision.wrapping_add(1);
         }
     }
 
     /// Report a segment draft before it has enough length for a drawable preview.
     pub fn is_segment_drawing(&self) -> bool {
-        self.drag.is_some_and(|drag| drag.kind.is_segment())
+        self.tools.drag.is_some_and(|drag| drag.kind.is_segment())
     }
 
     /// Every pointer-drawn shape can be painted over the stationary canvas cache.
     pub fn is_shape_drawing(&self) -> bool {
-        self.drag.is_some()
+        self.tools.drag.is_some()
     }
 
     /// Snap arrow endpoints to the same shape anchors for preview and commit.
@@ -172,9 +128,9 @@ impl Engine {
             return (raw, [None, None]);
         }
         // Use logical screen points so zoom doesn't make anchors too hard or easy to reach.
-        let radius = self.selection_metrics.world_size(12.);
-        let (start, from) = self.scene.snap_anchor(raw.start, radius);
-        let (end, to) = self.scene.snap_anchor(raw.end, radius);
+        let radius = self.tools.selection_metrics.world_size(12.);
+        let (start, from) = self.session.scene.snap_anchor(raw.start, radius);
+        let (end, to) = self.session.scene.snap_anchor(raw.end, radius);
         let snapped = Segment { start, end };
         // A drag to the identical anchor must not create an invisible arrow.
         if snapped.geometry().is_some() && raw.geometry().is_some() {
@@ -186,7 +142,7 @@ impl Engine {
 
     /// The preview includes the directed angle so open shapes face the drag direction.
     pub fn preview(&self) -> Option<(ShapeKind, Rect, f64)> {
-        let drag = self.drag?;
+        let drag = self.tools.drag?;
         if drag.kind.is_segment() {
             // Use the snapped endpoints so what appears during drawing matches the saved arrow.
             let (bounds, angle) = self.draft_segment(drag).0.geometry()?;
@@ -200,26 +156,18 @@ impl Engine {
     /// Place a decoded image through the shared scene and select it for immediate transforms.
     pub fn add_image(&mut self, asset: ImageAsset, bounds: Rect) -> Option<Shape> {
         self.cancel_selection_drag();
-        let before = self.scene.clone();
-        let shape = self.scene.add_image(asset, bounds)?;
-        self.history.record(before, &self.scene);
-        // Creating a new object replaces the previous selection.
+        let shape = self.session.edit(|scene| scene.add_image(asset, bounds))?;
         self.clear_multi_selection();
-        self.selected = Some(shape.id);
-        self.revision = self.revision.wrapping_add(1);
+        self.tools.selected = Some(shape.id);
         Some(shape)
     }
 
     /// Apply a completed appearance edit through the same undo/redo path as geometry.
     pub fn set_object_style(&mut self, id: u64, style: drawcraft_scene::ObjectStyle) -> bool {
         self.cancel_selection_drag();
-        let before = self.scene.clone();
-        if !self.scene.set_style(id, style) {
-            return false;
-        }
-        self.history.record(before, &self.scene);
-        self.revision = self.revision.wrapping_add(1);
-        true
+        self.session
+            .edit(|scene| scene.set_style(id, style).then_some(()))
+            .is_some()
     }
 
     /// Reflow styled standalone text through the caller's shared layout measurement.
@@ -227,58 +175,23 @@ impl Engine {
         &mut self,
         id: u64,
         style: drawcraft_scene::ObjectStyle,
-        measure: fn(&str, Option<f64>, drawcraft_scene::style::TextFormat) -> (f64, f64),
+        measure: impl Fn(&str, Option<f64>, drawcraft_scene::style::TextFormat) -> (f64, f64),
     ) -> bool {
         if !style.valid() {
             return false;
         }
         self.cancel_selection_drag();
-        let Some(shape) = self
-            .scene
-            .shapes()
-            .iter()
-            .find(|s| s.id == id && s.kind == ShapeKind::Text)
-            .copied()
-        else {
-            return false;
-        };
-        let Some(text) = self.scene.text(id) else {
-            return false;
-        };
-        let wrap = self.scene.text_wraps(id).then_some(shape.bounds.width());
-        let (w, h) = measure(text, wrap, style.text);
-        let before = self.scene.clone();
-        if !self.scene.set_style(id, style) {
-            return false;
-        }
-        let bounds = Rect::from_origin_size(
-            shape.bounds.origin(),
-            (wrap.map_or(w, |width| width.max(w)), h),
-        );
-        // Changing dimensions moves the rotation center. Match the existing
-        // table reflow policy by translating the new center so the visible
-        // rotated top-left stays fixed, rather than shifting the paragraph.
-        self.scene.set_shape_bounds(
-            id,
-            transform::reflow_bounds(shape.bounds, bounds, shape.angle),
-        );
-        self.history.record(before, &self.scene);
-        self.revision = self.revision.wrapping_add(1);
-        true
+        self.session.set_text_format(id, style, measure)
     }
 
     /// Insert a table via the same scene used by desktop and headless editing.
     pub fn add_table(&mut self, rows: usize, columns: usize, bounds: Rect) -> Option<Shape> {
         self.cancel_selection_drag();
-        let before = self.scene.clone();
-        let shape = self
-            .scene
-            .add_table(drawcraft_scene::table::Table::new(rows, columns)?, bounds)?;
-        self.history.record(before, &self.scene);
-        // Creating a new object replaces the previous selection.
+        let shape = self.session.edit(|scene| {
+            scene.add_table(drawcraft_scene::table::Table::new(rows, columns)?, bounds)
+        })?;
         self.clear_multi_selection();
-        self.selected = Some(shape.id);
-        self.revision = self.revision.wrapping_add(1);
+        self.tools.selected = Some(shape.id);
         Some(shape)
     }
 
@@ -288,19 +201,16 @@ impl Engine {
         id: u64,
         rows: usize,
         cols: usize,
-        measure: MeasureText,
+        measure: impl Fn(&str, Option<f64>) -> (f64, f64) + Copy,
     ) -> bool {
         self.cancel_selection_drag();
-        let before = self.scene.clone();
-        if !self
-            .scene
-            .update_table(id, |t| t.set_dimensions(rows, cols, measure))
-        {
-            return false;
-        }
-        self.history.record(before, &self.scene);
-        self.revision = self.revision.wrapping_add(1);
-        true
+        self.session
+            .edit(|scene| {
+                scene
+                    .update_table(id, |t| t.set_dimensions(rows, cols, measure))
+                    .then_some(())
+            })
+            .is_some()
     }
 
     /// Edit one cell and reflow its column and affected row heights without changing adjacent content.
@@ -310,202 +220,132 @@ impl Engine {
         row: usize,
         col: usize,
         text: String,
-        measure: MeasureText,
+        measure: impl Fn(&str, Option<f64>) -> (f64, f64) + Copy,
     ) -> bool {
-        // Native cell sessions already own a snapshot; direct engine commands record individually.
-        let before = self
-            .history
-            .cell_start
-            .is_none()
-            .then(|| self.scene.clone());
-        if !self
-            .scene
-            .update_table(id, |table| table.edit(row, col, text, measure))
-        {
-            return false;
-        }
-        if let Some(before) = before {
-            self.history.record(before, &self.scene);
-        }
-        self.revision = self.revision.wrapping_add(1);
-        true
+        self.session.edit_table_cell(id, row, col, text, measure)
     }
 
     /// Cancel a live table edit by restoring its full press-time geometry and sizing policy.
     pub fn restore_table_edit(&mut self, shape: Shape, table: drawcraft_scene::table::Table) {
-        // Escape cancels only a still-active session. An unrelated recorded mutation
-        // may have already closed it; restoring an obsolete cell snapshot would then
-        // undo completed work outside the transaction.
-        if self.history.cell_start.take().is_none() {
-            return;
-        }
-        if self.scene.restore_table(shape, table) {
-            self.revision = self.revision.wrapping_add(1);
-        }
+        self.session.restore_table_edit(shape, table);
     }
 
     /// Create text through the shared scene, using measured bounds from the text layout engine.
     pub fn add_text(&mut self, text: String, bounds: Rect) -> Option<Shape> {
         self.cancel_selection_drag();
-        let before = self.scene.clone();
-        let shape = self.scene.add_text(text, bounds)?;
-        self.history.record(before, &self.scene);
-        // Creating a new object replaces the previous selection.
+        let shape = self.session.edit(|scene| scene.add_text(text, bounds))?;
         self.clear_multi_selection();
-        self.selected = Some(shape.id);
-        self.revision = self.revision.wrapping_add(1);
+        self.tools.selected = Some(shape.id);
         Some(shape)
     }
 
     /// Edit text in place, retaining its scene ID and existing transform.
     pub fn edit_text(&mut self, id: u64, text: String, bounds: Rect) -> bool {
         self.cancel_selection_drag();
-        let before = self.scene.clone();
-        if !self.scene.set_text(id, text, bounds) {
-            // An unchanged edit is still a completed selection gesture; restore
-            // the existing object's handles without recording a fake mutation.
-            if self.scene.text(id).is_some() {
-                self.clear_multi_selection();
-                self.selected = Some(id);
-            }
-            return false;
+        let changed = self
+            .session
+            .edit(|scene| scene.set_text(id, text, bounds).then_some(()))
+            .is_some();
+        if changed || self.session.scene.text(id).is_some() {
+            // Even a no-op edit restores the object's handles without a history entry.
+            self.clear_multi_selection();
+            self.tools.selected = self.session.scene.text(id).map(|_| id);
         }
-        self.history.record(before, &self.scene);
-        // A text edit selects the edited object, not the previous set.
-        self.clear_multi_selection();
-        self.selected = self.scene.text(id).map(|_| id);
-        self.revision = self.revision.wrapping_add(1);
-        true
+        changed
     }
 
     /// Borrow the live freehand stroke for preview without cloning the samples.
     pub fn pen_preview(&self) -> Option<&[Point]> {
-        self.pen.as_ref().map(PenDraft::points)
+        self.tools.pen.as_ref().map(PenDraft::points)
     }
 
     /// A mouse press starts a transient gesture in canvas coordinates.
     pub fn begin_shape(&mut self, kind: ShapeKind, point: Point) {
         if point.is_finite() {
-            // Cancel either kind of selection drag before starting a new shape.
             self.cancel_selection_drag();
-            // Selection chrome and the transient draft are separate from committed ink.
-            self.selected = None;
+            self.tools.selected = None;
             self.clear_multi_selection();
-            // Pen accumulates an entire path; other tools retain their existing single drag.
-            self.cancel_shape();
-            if kind == ShapeKind::Pen {
-                self.pen = Some(PenDraft::new(point));
-                // Freehand, like other drafts, is painted directly above the committed scene.
-                return;
-            }
-            self.drag = Some(ShapeDrag {
-                // Capture the selected geometry at press time; changing tools cannot change this draft.
-                kind,
-                start: point,
-                end: point,
-            });
+            self.tools.begin_shape(kind, point);
         }
     }
 
     /// Pointer movement updates only the draft, never the saved scene.
     pub fn update_shape(&mut self, point: Point) {
-        // Capture every changed sample, but never rebuild the full scene texture while writing.
-        if let Some(pen) = &mut self.pen {
-            pen.sample(point);
-            return;
-        }
-        if let Some(drag) = &mut self.drag
-            && point.is_finite()
-            && drag.end != point
-        {
-            drag.end = point;
-            // The preview reads this draft directly; no scene pixels or connectors change.
-        }
+        self.tools.update_shape(point);
     }
 
     /// A release commits exactly one shape; a click without area does not.
     pub fn finish_shape(&mut self) -> Option<Shape> {
-        if let Some(pen) = self.pen.take() {
+        if let Some(pen) = self.tools.pen.take() {
             return self.commit_pen(pen.finish());
         }
-        let drag = self.drag.take()?;
+        let drag = self.tools.drag.take()?;
         self.commit_shape(drag)
     }
 
     /// Commit final geometry independently of a GUI pointer session. Both a
     /// completed tool gesture and a headless creation command use this path.
     fn commit_shape(&mut self, drag: ShapeDrag) -> Option<Shape> {
-        // Reject incomplete gestures before copying the committed scene for undo.
-        // The scene constructors remain authoritative for insertion and ID allocation.
-        let (rectangle, before) = if drag.kind.is_segment() {
-            // Preserve endpoint order (including horizontal, vertical and reverse drags).
+        // Only final geometry enters the session. Preview computation and
+        // snapping belong to the tool-facing facade, not the history store.
+        let shape = if drag.kind.is_segment() {
             let (segment, attachments) = self.draft_segment(drag);
             segment.geometry()?;
-            let before = self.scene.clone();
-            let shape = self.scene.add_segment(drag.kind, segment)?;
-            // Attach both ends in the same undoable edit, never as a separate history entry.
-            self.scene.set_attachments(shape.id, attachments);
-            (shape, before)
+            self.session.edit(|scene| {
+                let shape = scene.add_segment(drag.kind, segment)?;
+                scene.set_attachments(shape.id, attachments);
+                Some(shape)
+            })?
         } else {
-            // Shared draft bounds already encode the table default and minimum extents.
             let bounds = drag.bounds();
             if !bounds.is_finite() || bounds.width() <= 0. || bounds.height() <= 0. {
                 return None;
             }
-            let before = self.scene.clone();
-            let shape = if drag.kind == ShapeKind::Table {
-                use drawcraft_scene::table::Table;
-                self.scene.add_table(
-                    Table::new(Table::DEFAULT_ROWS, Table::DEFAULT_COLUMNS)?,
-                    bounds,
-                )?
-            } else {
-                self.scene.add_shape(drag.kind, bounds)?
-            };
-            (shape, before)
+            self.session.edit(|scene| {
+                if drag.kind == ShapeKind::Table {
+                    use drawcraft_scene::table::Table;
+                    scene.add_table(
+                        Table::new(Table::DEFAULT_ROWS, Table::DEFAULT_COLUMNS)?,
+                        bounds,
+                    )
+                } else {
+                    scene.add_shape(drag.kind, bounds)
+                }
+            })?
         };
-        // A rejected tap never reaches here, so only actual new ink invalidates
-        // the stationary texture. The new object is immediately selected.
-        self.revision = self.revision.wrapping_add(1);
-        self.history.record(before, &self.scene);
-        self.selected = Some(rectangle.id);
-        Some(rectangle)
+        self.tools.selected = Some(shape.id);
+        Some(shape)
     }
 
     /// Preserve uninterrupted pen writing: one stroke, one history entry,
     /// without selecting the new stroke. Direct pen commands use this too.
     fn commit_pen(&mut self, points: Vec<Point>) -> Option<Shape> {
-        let before = self.scene.clone();
-        let shape = self.scene.add_pen(points)?;
-        self.revision = self.revision.wrapping_add(1);
-        self.history.record(before, &self.scene);
-        Some(shape)
+        self.session.edit(|scene| scene.add_pen(points))
     }
 
     /// Escape, a tool change, or loss of focus discards only the draft gesture.
     pub fn cancel_shape(&mut self) {
-        // Both drafts are transient overlays; discarding them leaves committed ink unchanged.
-        self.pen = None;
-        self.drag = None;
+        self.tools.cancel_shape();
     }
 }
 
 impl Engine {
     /// The selected object ID, used only for the visible selection overlay.
     pub fn selected(&self) -> Option<u64> {
-        self.selected
+        self.tools.selected
     }
 
     /// Update the pointer grab geometry to match fixed screen-space handles at the current zoom.
     /// Headless callers retain the default 100% behavior without setting any viewport state.
     pub fn set_selection_zoom(&mut self, zoom: f64) {
-        self.selection_metrics = transform::SelectionMetrics::for_zoom(zoom);
+        self.tools.selection_metrics = transform::SelectionMetrics::for_zoom(zoom);
     }
 
     /// Resolve the topmost body at the current selection zoom; headless defaults to 100%.
     pub fn shape_at(&self, point: Point) -> Option<Shape> {
-        self.scene
-            .shape_at_with_metrics(point, self.selection_metrics)
+        self.session
+            .scene
+            .shape_at_with_metrics(point, self.tools.selection_metrics)
     }
 
     /// Select the topmost object under the pointer and begin a potential move.
@@ -539,10 +379,11 @@ impl Engine {
         // selected IDs must not invalidate a texture containing unchanged geometry.
         self.clear_multi_selection();
         if let Some(original) = self
+            .session
             .scene
             .shapes()
             .iter()
-            .find(|r| Some(r.id) == self.selected)
+            .find(|r| Some(r.id) == self.tools.selected)
             .copied()
         {
             // Hit-test the fixed-size screen handles in local world axes, even after rotation.
@@ -550,14 +391,16 @@ impl Engine {
             // An interior table divider consumes the gesture before whole-object movement.
             if original.kind == ShapeKind::Table
                 && self
+                    .tools
                     .selection_metrics
-                    .with_ink(original.kind, self.scene.style(original.id))
+                    .with_ink(original.kind, self.session.scene.style(original.id))
                     .hit_resize_handle(original.bounds, local)
                     .is_none()
-                && let Some(table) = self.scene.table(original.id)
-                && let Some(divider) = table.divider_at(original, point, self.selection_metrics)
+                && let Some(table) = self.session.scene.table(original.id)
+                && let Some(divider) =
+                    table.divider_at(original, point, self.tools.selection_metrics)
             {
-                self.table_drag = Some(TableDrag::new(
+                self.tools.table_drag = Some(TableDrag::new(
                     original,
                     point,
                     TableDragKind::Divider(divider),
@@ -566,16 +409,17 @@ impl Engine {
             }
             // Both vertices and midpoints can be grabbed; moving a midpoint inserts a new vertex.
             if original.kind.is_segment() {
-                let points = self.scene.segment_points(original);
+                let points = self.session.scene.segment_points(original);
                 if let Some(handle) = hit_handle_at_radius(
                     &points,
                     point,
-                    self.selection_metrics
+                    self.tools
+                        .selection_metrics
                         .world_size(transform::HANDLE_HIT_RADIUS),
                 ) {
                     // Capture the original path before either kind of drag. A real vertex
                     // responds immediately; a midpoint waits for movement before inserting.
-                    self.vertex = Some(VertexDrag {
+                    self.tools.vertex = Some(VertexDrag {
                         original,
                         points,
                         target: handle,
@@ -583,7 +427,7 @@ impl Engine {
                         anchor: point,
                         // Match the native egui default maximum click distance
                         // in logical screen points, not an arbitrary world distance.
-                        click_slop: self.selection_metrics.world_size(6.),
+                        click_slop: self.tools.selection_metrics.world_size(6.),
                     });
                     return;
                 }
@@ -593,18 +437,20 @@ impl Engine {
                     target,
                     anchor: point,
                     original_text_wrap: (original.kind == ShapeKind::Text)
-                        .then(|| self.scene.text_wraps(original.id)),
+                        .then(|| self.session.scene.text_wraps(original.id)),
                     original_text_size: (original.kind == ShapeKind::Text)
-                        .then(|| self.scene.style(original.id).text.size),
+                        .then(|| self.session.scene.style(original.id).text.size),
                 };
-                if original.kind == ShapeKind::Table && self.scene.table(original.id).is_some() {
-                    self.table_drag = Some(TableDrag::new(
+                if original.kind == ShapeKind::Table
+                    && self.session.scene.table(original.id).is_some()
+                {
+                    self.tools.table_drag = Some(TableDrag::new(
                         original,
                         point,
                         TableDragKind::Outer(resize),
                     ));
                 } else {
-                    self.resizing = Some(resize);
+                    self.tools.resizing = Some(resize);
                 }
                 return;
             }
@@ -612,15 +458,17 @@ impl Engine {
             // The rotation circle remains only for closed area shapes.
             if !original.kind.is_segment()
                 && self
+                    .tools
                     .selection_metrics
-                    .with_ink(original.kind, self.scene.style(original.id))
+                    .with_ink(original.kind, self.session.scene.style(original.id))
                     .rotation_handle(original.bounds)
                     .distance(local)
                     <= self
+                        .tools
                         .selection_metrics
                         .world_size(transform::HANDLE_HIT_RADIUS)
             {
-                self.rotating = Some(RotationDrag::new(original, point));
+                self.tools.rotating = Some(RotationDrag::new(original, point));
                 return;
             }
         }
@@ -628,21 +476,21 @@ impl Engine {
         // Reuse the collective gesture instead of introducing a separate movement model.
         if let Some(group) = self
             .shape_at(point)
-            .and_then(|shape| self.scene.group_of(shape.id))
+            .and_then(|shape| self.session.scene.group_of(shape.id))
         {
-            self.multi_selected = group.to_vec();
-            self.selected = None;
+            self.tools.multi_selected = group.to_vec();
+            self.tools.selected = None;
             // Persistent group selection affects only overlay chrome.
             self.start_collective_move(point);
             return;
         }
         // A border just outside an unselected table can be grabbed directly as well.
         if let Some((original, divider)) = self.table_divider_hit(point)
-            && self.scene.table(original.id).is_some()
+            && self.session.scene.table(original.id).is_some()
         {
             // The interaction-layer key already identifies the selected object.
-            self.selected = Some(original.id);
-            self.table_drag = Some(TableDrag::new(
+            self.tools.selected = Some(original.id);
+            self.tools.table_drag = Some(TableDrag::new(
                 original,
                 point,
                 TableDragKind::Divider(divider),
@@ -652,14 +500,14 @@ impl Engine {
         // Use the scene's shape-aware hit test; stacking order is still last drawn wins.
         let hit = self.shape_at(point);
         let selected = hit.map(|rectangle| rectangle.id);
-        self.selected = selected;
+        self.tools.selected = selected;
         // A normal object hit uses the same move variant as a multi-selection;
         // a press on empty canvas starts a marquee without creating scene content.
-        self.movement = Some(match hit {
+        self.tools.movement = Some(match hit {
             Some(original) => SelectionDrag::Move {
                 anchor: point,
                 originals: vec![original],
-                start_revision: self.revision,
+                start_revision: self.session.revision,
             },
             None => SelectionDrag::Marquee {
                 anchor: point,
@@ -673,7 +521,7 @@ impl Engine {
         if !point.is_finite() {
             return;
         }
-        match &mut self.movement {
+        match &mut self.tools.movement {
             Some(SelectionDrag::Marquee { pointer, .. }) => {
                 // Only the transient outline changes; the drawing stays untouched.
                 *pointer = point;
@@ -685,35 +533,45 @@ impl Engine {
                 // A click or equal-coordinate sample cannot modify geometry.
                 // Delaying the snapshot until real movement avoids a full
                 // document clone on selection while retaining press-time data.
-                if self.history.selection_start.is_none() {
+                if self.session.selection_start.is_none() {
                     if delta.x == 0. && delta.y == 0. {
                         return;
                     }
-                    self.history.selection_start = Some(self.scene.clone());
+                    self.session.selection_start = Some(self.session.scene.clone());
                 }
                 // A large group previously performed one linear scene search for every member.
                 // Update ordinary geometry in one pass; attached paths retain their original vertices.
                 let changed = if originals.len() == 1 {
                     let shape = originals[0];
-                    if self.scene.attachments(shape.id) != [None, None]
-                        && let Some(before) = &self.history.selection_start
+                    if self.session.scene.attachments(shape.id) != [None, None]
+                        && let Some(before) = &self.session.selection_start
                     {
-                        self.scene.translate_connected(before, shape.id, delta)
+                        self.session
+                            .scene
+                            .translate_connected(before, shape.id, delta)
                     } else {
-                        self.scene.set_shape_bounds(shape.id, shape.bounds + delta)
+                        self.session
+                            .scene
+                            .set_shape_bounds(shape.id, shape.bounds + delta)
                     }
                 } else {
-                    let mut changed = self.scene.transform_unconnected_shapes(originals, |shape| {
-                        (shape.bounds + delta, None)
-                    });
-                    if self.scene.has_connectors()
-                        && let Some(before) = &self.history.selection_start
+                    let mut changed = self
+                        .session
+                        .scene
+                        .transform_unconnected_shapes(originals, |shape| {
+                            (shape.bounds + delta, None)
+                        });
+                    if self.session.scene.has_connectors()
+                        && let Some(before) = &self.session.selection_start
                     {
                         for shape in originals
                             .iter()
                             .filter(|s| before.attachments(s.id) != [None, None])
                         {
-                            changed |= self.scene.translate_connected(before, shape.id, delta);
+                            changed |= self
+                                .session
+                                .scene
+                                .translate_connected(before, shape.id, delta);
                         }
                     }
                     changed
@@ -725,8 +583,8 @@ impl Engine {
                         self.transform_changed();
                     } else {
                         // Refresh only after every selected object has moved, independent of order.
-                        self.scene.refresh_connectors();
-                        self.revision = self.revision.wrapping_add(1);
+                        self.session.scene.refresh_connectors();
+                        self.session.revision = self.session.revision.wrapping_add(1);
                     }
                 }
             }
@@ -738,7 +596,7 @@ impl Engine {
                 ..
             }) => {
                 let offset = point - *center;
-                if offset.hypot() < self.selection_metrics.world_size(1.) {
+                if offset.hypot() < self.tools.selection_metrics.world_size(1.) {
                     return;
                 }
                 // Derive each frame from the initial bearing, not the last rounded angle.
@@ -748,9 +606,9 @@ impl Engine {
                 }
                 if next == 0. {
                     // Returning to the press bearing is an exact no-op, including connectors.
-                    if let Some(before) = self.history.selection_start.take() {
-                        self.scene = before;
-                        self.revision = self.revision.wrapping_add(1);
+                    if let Some(before) = self.session.selection_start.take() {
+                        self.session.scene = before;
+                        self.session.revision = self.session.revision.wrapping_add(1);
                     }
                     *delta = 0.;
                     return;
@@ -773,28 +631,34 @@ impl Engine {
                     return;
                 }
                 let before = self
-                    .history
+                    .session
                     .selection_start
-                    .get_or_insert_with(|| self.scene.clone());
+                    .get_or_insert_with(|| self.session.scene.clone());
                 // Rotation uses the same linear-time batch path as collective movement.
-                let mut changed = self.scene.transform_unconnected_shapes(originals, |shape| {
-                    (
-                        moved_bounds(&shape),
-                        Some((shape.angle + next).rem_euclid(std::f64::consts::TAU)),
-                    )
-                });
+                let mut changed =
+                    self.session
+                        .scene
+                        .transform_unconnected_shapes(originals, |shape| {
+                            (
+                                moved_bounds(&shape),
+                                Some((shape.angle + next).rem_euclid(std::f64::consts::TAU)),
+                            )
+                        });
                 if before.has_connectors() {
                     for shape in originals
                         .iter()
                         .filter(|s| before.attachments(s.id) != [None, None])
                     {
-                        changed |= self.scene.rotate_connected(before, shape.id, *center, next);
+                        changed |= self
+                            .session
+                            .scene
+                            .rotate_connected(before, shape.id, *center, next);
                     }
                 }
                 // Refresh attached arrows only after all target shapes have rotated.
                 if changed {
-                    self.scene.refresh_connectors();
-                    self.revision = self.revision.wrapping_add(1);
+                    self.session.scene.refresh_connectors();
+                    self.session.revision = self.session.revision.wrapping_add(1);
                 }
                 *delta = next;
             }
@@ -804,24 +668,24 @@ impl Engine {
 
     /// Release resolves a marquee or commits a complete move through the existing undo snapshot.
     pub fn finish_move(&mut self) {
-        if let Some(SelectionDrag::Marquee { anchor, pointer }) = self.movement.take() {
+        if let Some(SelectionDrag::Marquee { anchor, pointer }) = self.tools.movement.take() {
             self.complete_marquee(Rect::from_points(anchor, pointer));
         }
-        if let Some(before) = self.history.selection_start.take() {
-            self.history.record(before, &self.scene);
+        if let Some(before) = self.session.selection_start.take() {
+            self.session.record(before);
         }
     }
 
     /// Cancel a marquee or restore the original bounds of every moved object.
     pub fn cancel_move(&mut self) {
         // Restore all rotated members and affected connectors atomically.
-        if matches!(self.movement, Some(SelectionDrag::Rotate { .. })) {
-            self.movement = None;
-            if let Some(before) = self.history.selection_start.take()
-                && self.scene != before
+        if matches!(self.tools.movement, Some(SelectionDrag::Rotate { .. })) {
+            self.tools.movement = None;
+            if let Some(before) = self.session.selection_start.take()
+                && self.session.scene != before
             {
-                self.scene = before;
-                self.revision = self.revision.wrapping_add(1);
+                self.session.scene = before;
+                self.session.revision = self.session.revision.wrapping_add(1);
             }
             return;
         }
@@ -829,22 +693,24 @@ impl Engine {
         // Restore the already-captured scene snapshot instead of reconstructing affected paths.
         // Verify ownership before consuming the snapshot; a direct cancel_move
         // during resize must leave that gesture's undo state intact.
-        if matches!(self.movement, Some(SelectionDrag::Move { .. }))
-            && let Some(before) = self.history.selection_start.take()
-            && (before.has_connectors() || self.scene.has_connectors())
+        if matches!(self.tools.movement, Some(SelectionDrag::Move { .. }))
+            && let Some(before) = self.session.selection_start.take()
+            && (before.has_connectors() || self.session.scene.has_connectors())
         {
-            self.movement = None;
-            self.scene = before;
-            self.revision = self.revision.wrapping_add(1);
+            self.tools.movement = None;
+            self.session.scene = before;
+            self.session.revision = self.session.revision.wrapping_add(1);
             return;
         }
-        if let Some(SelectionDrag::Move { originals, .. }) = self.movement.take() {
+        if let Some(SelectionDrag::Move { originals, .. }) = self.tools.movement.take() {
             // Cancel restores press-time bounds using the same linear batch path.
             let changed = if originals.len() == 1 {
-                self.scene
+                self.session
+                    .scene
                     .set_shape_bounds(originals[0].id, originals[0].bounds)
             } else {
-                self.scene
+                self.session
+                    .scene
                     .transform_unconnected_shapes(&originals, |shape| (shape.bounds, None))
             };
             if changed {
@@ -852,7 +718,7 @@ impl Engine {
                 if originals.len() == 1 {
                     self.transform_changed();
                 } else {
-                    self.revision = self.revision.wrapping_add(1);
+                    self.session.revision = self.session.revision.wrapping_add(1);
                 }
             }
         }
@@ -862,9 +728,9 @@ impl Engine {
     /// move owns it even before its first mutation and therefore its snapshot;
     /// marquee selection does not take over panel hover cursors.
     pub fn selection_transform_active(&self) -> bool {
-        self.history.selection_start.is_some()
+        self.session.selection_start.is_some()
             || matches!(
-                self.movement,
+                self.tools.movement,
                 Some(SelectionDrag::Move { .. } | SelectionDrag::Rotate { .. })
             )
     }
@@ -887,7 +753,7 @@ impl Engine {
         self.cancel_selection_drag();
         // Clearing chrome cannot change the committed ink. Cancellation above
         // still invalidates real geometry changes if a drag was active.
-        self.selected = None;
+        self.tools.selected = None;
         self.clear_multi_selection();
     }
 }
@@ -895,11 +761,12 @@ impl Engine {
 impl Engine {
     /// Return the active resize target or hovered target, for directional desktop cursors.
     pub fn resize_target_at(&self, point: Point) -> Option<transform::ResizeTarget> {
-        self.resizing.map(|drag| drag.target).or_else(|| {
-            self.scene
+        self.tools.resizing.map(|drag| drag.target).or_else(|| {
+            self.session
+                .scene
                 .shapes()
                 .iter()
-                .find(|r| Some(r.id) == self.selected)
+                .find(|r| Some(r.id) == self.tools.selected)
                 .and_then(|r| {
                     // The cursor must follow the rotated handles, not the old unrotated bounds.
                     // Segment endpoints have their own cursor; no invisible rectangular targets.
@@ -917,8 +784,9 @@ impl Engine {
     /// Use identical resize targets for the cursor and press: text reflows
     /// horizontally, so its unsupported vertical edges must not start a drag.
     fn shape_resize_target(&self, shape: Shape, local: Point) -> Option<transform::ResizeTarget> {
-        self.selection_metrics
-            .with_ink(shape.kind, self.scene.style(shape.id))
+        self.tools
+            .selection_metrics
+            .with_ink(shape.kind, self.session.scene.style(shape.id))
             .hit_resize_target(shape.bounds, local)
             .filter(|target| {
                 shape.kind != ShapeKind::Text
@@ -933,18 +801,20 @@ impl Engine {
 
     /// Report whether an open path handle is hovered or a vertex is being dragged.
     pub fn endpoint_handle_at(&self, point: Point) -> bool {
-        self.vertex.is_some()
+        self.tools.vertex.is_some()
             || self
+                .session
                 .scene
                 .shapes()
                 .iter()
-                .find(|r| Some(r.id) == self.selected)
+                .find(|r| Some(r.id) == self.tools.selected)
                 .is_some_and(|r| {
                     r.kind.is_segment()
                         && hit_handle_at_radius(
-                            &self.scene.segment_points(*r),
+                            &self.session.scene.segment_points(*r),
                             point,
-                            self.selection_metrics
+                            self.tools
+                                .selection_metrics
                                 .world_size(transform::HANDLE_HIT_RADIUS),
                         )
                         .is_some()
@@ -954,7 +824,7 @@ impl Engine {
     /// Identify a completed press on a still-unmoved midpoint before releasing
     /// the selection gesture. The desktop uses this to match the two clicks.
     pub fn pending_midpoint_click(&self) -> Option<(u64, usize)> {
-        let drag = self.vertex.as_ref()?;
+        let drag = self.tools.vertex.as_ref()?;
         if drag.started {
             return None;
         }
@@ -967,28 +837,30 @@ impl Engine {
     /// Double-clicking a midpoint creates a real vertex without moving either existing endpoint.
     pub fn insert_path_vertex_at(&mut self, point: Point) -> bool {
         let Some(shape) = self
+            .session
             .scene
             .shapes()
             .iter()
-            .find(|r| Some(r.id) == self.selected && r.kind.is_segment())
+            .find(|r| Some(r.id) == self.tools.selected && r.kind.is_segment())
             .copied()
         else {
             return false;
         };
-        let mut points = self.scene.segment_points(shape);
+        let mut points = self.session.scene.segment_points(shape);
         let Some(PathHandle::Midpoint(index)) = hit_handle_at_radius(
             &points,
             point,
-            self.selection_metrics
+            self.tools
+                .selection_metrics
                 .world_size(transform::HANDLE_HIT_RADIUS),
         ) else {
             return false;
         };
         let midpoint = points[index].midpoint(points[index + 1]);
         points.insert(index + 1, midpoint);
-        let before = self.scene.clone();
-        if self.scene.set_polyline(shape.id, &points) {
-            self.history.record(before, &self.scene);
+        let before = self.session.scene.clone();
+        if self.session.scene.set_polyline(shape.id, &points) {
+            self.session.record(before);
             // Inserting a midpoint changes only the selected path, not its surrounding layers.
             self.transform_changed();
             true
@@ -999,30 +871,34 @@ impl Engine {
 
     /// Whether the rotation handle is hovered or currently being dragged.
     pub fn rotation_handle_at(&self, point: Point) -> bool {
-        self.rotating.is_some()
-            || matches!(self.movement, Some(SelectionDrag::Rotate { .. }))
+        self.tools.rotating.is_some()
+            || matches!(self.tools.movement, Some(SelectionDrag::Rotate { .. }))
             || self.collective_rotation_handle().is_some_and(|handle| {
                 handle.distance(point)
                     <= self
+                        .tools
                         .selection_metrics
                         .world_size(transform::HANDLE_HIT_RADIUS)
             })
             || self
+                .session
                 .scene
                 .shapes()
                 .iter()
-                .find(|r| Some(r.id) == self.selected)
+                .find(|r| Some(r.id) == self.tools.selected)
                 .is_some_and(|r| {
                     // Open shapes have no separate rotation handle.
                     if r.kind.is_segment() {
                         return false;
                     }
                     let local = transform::rotate_point(point, r.bounds.center(), -r.angle);
-                    self.selection_metrics
-                        .with_ink(r.kind, self.scene.style(r.id))
+                    self.tools
+                        .selection_metrics
+                        .with_ink(r.kind, self.session.scene.style(r.id))
                         .rotation_handle(r.bounds)
                         .distance(local)
                         <= self
+                            .tools
                             .selection_metrics
                             .world_size(transform::HANDLE_HIT_RADIUS)
                 })
@@ -1030,19 +906,21 @@ impl Engine {
 
     /// The selected angle lets the app orient the resize cursor with the shape.
     pub fn selected_angle(&self) -> f64 {
-        self.scene
+        self.session
+            .scene
             .shapes()
             .iter()
-            .find(|r| Some(r.id) == self.selected)
+            .find(|r| Some(r.id) == self.tools.selected)
             .map_or(0., |r| r.angle)
     }
 
     /// Resolve the active divider or the hovered topmost table using the same hit test as pointer-down.
     fn table_divider_hit(&self, point: Point) -> Option<(Shape, Divider)> {
-        if let Some(drag) = &self.table_drag
+        if let Some(drag) = &self.tools.table_drag
             && let TableDragKind::Divider(divider) = drag.kind
         {
             let shape = *self
+                .session
                 .scene
                 .shapes()
                 .iter()
@@ -1050,49 +928,55 @@ impl Engine {
             return Some((shape, divider));
         }
         let selected = self
+            .session
             .scene
             .shapes()
             .iter()
-            .find(|s| Some(s.id) == self.selected && s.kind == ShapeKind::Table)
+            .find(|s| Some(s.id) == self.tools.selected && s.kind == ShapeKind::Table)
             .copied();
         if let Some(shape) = selected {
             let local = transform::rotate_point(point, shape.bounds.center(), -shape.angle);
             if self
+                .tools
                 .selection_metrics
                 .hit_resize_handle(shape.bounds, local)
                 .is_some()
             {
                 return None;
             }
-            if let Some(divider) =
-                self.scene
-                    .table(shape.id)?
-                    .divider_at(shape, point, self.selection_metrics)
-            {
+            if let Some(divider) = self.session.scene.table(shape.id)?.divider_at(
+                shape,
+                point,
+                self.tools.selection_metrics,
+            ) {
                 return Some((shape, divider));
             }
         }
         if let Some(shape) = self.shape_at(point) {
-            if shape.kind != ShapeKind::Table || self.scene.group_of(shape.id).is_some() {
+            if shape.kind != ShapeKind::Table || self.session.scene.group_of(shape.id).is_some() {
                 return None;
             }
             return Some((
                 shape,
-                self.scene
-                    .table(shape.id)?
-                    .divider_at(shape, point, self.selection_metrics)?,
+                self.session.scene.table(shape.id)?.divider_at(
+                    shape,
+                    point,
+                    self.tools.selection_metrics,
+                )?,
             ));
         }
         // If no object covers the point, allow the border's small outside grab area.
-        self.scene
+        self.session
+            .scene
             .shapes()
             .iter()
             .rev()
-            .filter(|s| s.kind == ShapeKind::Table && self.scene.group_of(s.id).is_none())
+            .filter(|s| s.kind == ShapeKind::Table && self.session.scene.group_of(s.id).is_none())
             .find_map(|shape| {
-                self.scene
+                self.session
+                    .scene
                     .table(shape.id)?
-                    .divider_at(*shape, point, self.selection_metrics)
+                    .divider_at(*shape, point, self.tools.selection_metrics)
                     .map(|d| (*shape, d))
             })
     }
@@ -1106,6 +990,7 @@ impl Engine {
     pub fn table_divider_guide(&self, point: Point) -> Option<(Divider, [Point; 2], f64)> {
         let (shape, divider) = self.table_divider_hit(point)?;
         let segment = self
+            .session
             .scene
             .table(shape.id)?
             .divider_segment(shape, divider)?;
@@ -1114,24 +999,29 @@ impl Engine {
 
     /// Resize events in a frame can be coalesced for standalone text; the drag is anchor-relative.
     pub fn is_text_resizing(&self) -> bool {
-        self.resizing
+        self.tools
+            .resizing
             .is_some_and(|drag| drag.original.kind == ShapeKind::Text)
     }
 
     /// Route content-driven table and standalone text resizing through the shared text measurement.
-    pub fn update_selection_with_table(&mut self, point: Point, measure: MeasureText) {
-        if let Some(drag) = &mut self.table_drag {
+    pub fn update_selection_with_table(
+        &mut self,
+        point: Point,
+        measure: impl Fn(&str, Option<f64>) -> (f64, f64) + Copy,
+    ) {
+        if let Some(drag) = &mut self.tools.table_drag {
             if !drag.needs_update(point) {
                 return;
             }
             // Capture the document once on motion and borrow its original
             // table tracks for every update, avoiding a duplicate table clone.
             let before = self
-                .history
+                .session
                 .selection_start
-                .get_or_insert_with(|| self.scene.clone());
+                .get_or_insert_with(|| self.session.scene.clone());
             if let Some(snapshot) = before.table(drag.original.id)
-                && drag.update(&mut self.scene, snapshot, point, measure)
+                && drag.update(&mut self.session.scene, snapshot, point, measure)
             {
                 // Only the selected table texture needs to change as tracks reflow.
                 self.transform_changed();
@@ -1156,14 +1046,18 @@ impl Engine {
         point: Point,
         measure: impl Fn(&str, Option<f64>, drawcraft_scene::style::TextFormat) -> (f64, f64),
     ) {
-        if let Some(drag) = self.resizing.filter(|d| d.original.kind == ShapeKind::Text) {
+        if let Some(drag) = self
+            .tools
+            .resizing
+            .filter(|d| d.original.kind == ShapeKind::Text)
+        {
             if !point.is_finite() {
                 return;
             }
-            let Some(text) = self.scene.text(drag.original.id) else {
+            let Some(text) = self.session.scene.text(drag.original.id) else {
                 return;
             };
-            let mut style = self.scene.style(drag.original.id);
+            let mut style = self.session.scene.style(drag.original.id);
             if let Some((bounds, size, wrapped)) =
                 drag.text_resize(point, text, style.text, measure)
                 && bounds.is_finite()
@@ -1175,19 +1069,22 @@ impl Engine {
             {
                 // Capture only the first real change, including the original
                 // font style and wrap policy. Every sample uses press-time size.
-                if self.history.selection_start.is_none() {
+                if self.session.selection_start.is_none() {
                     if bounds == drag.original.bounds
                         && size == drag.original_text_size.unwrap_or(style.text.size)
                         && wrapped == drag.original_text_wrap.unwrap_or(false)
                     {
                         return;
                     }
-                    self.history.selection_start = Some(self.scene.clone());
+                    self.session.selection_start = Some(self.session.scene.clone());
                 }
                 style.text.size = size;
-                let changed = self.scene.set_shape_bounds(drag.original.id, bounds);
-                let mode = self.scene.set_text_wrap(drag.original.id, wrapped);
-                let format_changed = self.scene.set_style(drag.original.id, style);
+                let changed = self
+                    .session
+                    .scene
+                    .set_shape_bounds(drag.original.id, bounds);
+                let mode = self.session.scene.set_text_wrap(drag.original.id, wrapped);
+                let format_changed = self.session.scene.set_style(drag.original.id, style);
                 if changed || mode || format_changed {
                     self.transform_changed();
                 }
@@ -1198,7 +1095,7 @@ impl Engine {
     /// Dispatch pointer movement to the active editing gesture without mixing move and resize.
     pub fn update_selection_drag(&mut self, point: Point) {
         // Vertex edits change the path; area shapes keep their existing dispatch.
-        if let Some(drag) = &mut self.vertex {
+        if let Some(drag) = &mut self.tools.vertex {
             // An endpoint back at its press position restores the exact saved
             // path and bindings, even when it was a valid frozen short segment.
             // A midpoint that has started inserting retains its existing behavior.
@@ -1211,7 +1108,7 @@ impl Engine {
                 && let Some(mut points) = drag.points(point)
             {
                 let id = drag.original.id;
-                let mut anchors = self.scene.attachments(id);
+                let mut anchors = self.session.scene.attachments(id);
                 // Dragging an arrow endpoint can attach, change target or detach it.
                 // Interior vertices and midpoint insertion preserve existing bindings.
                 if drag.original.kind == ShapeKind::Arrow
@@ -1220,8 +1117,9 @@ impl Engine {
                 {
                     let end = usize::from(index != 0);
                     let (snapped, anchor) = self
+                        .session
                         .scene
-                        .snap_anchor(points[index], self.selection_metrics.world_size(12.));
+                        .snap_anchor(points[index], self.tools.selection_metrics.world_size(12.));
                     points[index] = snapped;
                     anchors[end] = anchor;
                 }
@@ -1234,45 +1132,49 @@ impl Engine {
                 {
                     // Invalid paths and unstarted midpoint clicks never copy the scene.
                     // Capture bindings and geometry together before the first valid edit.
-                    if self.history.selection_start.is_none() {
-                        if points == drag.points && anchors == self.scene.attachments(id) {
+                    if self.session.selection_start.is_none() {
+                        if points == drag.points && anchors == self.session.scene.attachments(id) {
                             return;
                         }
-                        self.history.selection_start = Some(self.scene.clone());
+                        self.session.selection_start = Some(self.session.scene.clone());
                     }
-                    let changed = self.scene.set_polyline(id, &points)
-                        | self.scene.set_attachments(id, anchors);
+                    let changed = self.session.scene.set_polyline(id, &points)
+                        | self.session.scene.set_attachments(id, anchors);
                     if changed {
                         self.transform_changed();
                     }
                 }
             }
-        } else if let Some(drag) = self.rotating {
+        } else if let Some(drag) = self.tools.rotating {
             if let Some(angle) = drag.angle(point) {
                 // The first real rotation captures the entire before-state,
                 // including any attached connectors; a stationary click is free.
-                if self.history.selection_start.is_none() {
+                if self.session.selection_start.is_none() {
                     if angle == drag.original.angle {
                         return;
                     }
-                    self.history.selection_start = Some(self.scene.clone());
+                    self.session.selection_start = Some(self.session.scene.clone());
                 }
-                if self.scene.set_shape_angle(drag.original.id, angle) {
+                if self.session.scene.set_shape_angle(drag.original.id, angle) {
                     self.transform_changed();
                 }
             }
-        } else if let Some(drag) = self.resizing {
+        } else if let Some(drag) = self.tools.resizing {
             // Text width must use update_selection_with_table with a font measurement callback.
             if drag.original.kind != ShapeKind::Text && point.is_finite() {
                 let bounds = drag.bounds(point);
                 // Save history only when a real resize changes the bounds.
-                if self.history.selection_start.is_none() {
+                if self.session.selection_start.is_none() {
                     if bounds == drag.original.bounds {
                         return;
                     }
-                    self.history.selection_start = Some(self.scene.clone());
+                    self.session.selection_start = Some(self.session.scene.clone());
                 }
-                if self.scene.set_shape_bounds(drag.original.id, bounds) {
+                if self
+                    .session
+                    .scene
+                    .set_shape_bounds(drag.original.id, bounds)
+                {
                     self.transform_changed();
                 }
             }
@@ -1284,24 +1186,24 @@ impl Engine {
     /// Finish either a move or resize without affecting the selected object ID.
     pub fn finish_selection_drag(&mut self) {
         self.finish_move();
-        self.resizing = None;
-        self.table_drag = None;
+        self.tools.resizing = None;
+        self.tools.table_drag = None;
         // End the vertex drag on release, preserving the selected ID.
-        self.vertex = None;
+        self.tools.vertex = None;
         // End rotation on the same pointer release as the other transforms.
-        self.rotating = None;
+        self.tools.rotating = None;
     }
 
     /// Restore an exact saved vertex/table edit without reconstructing payloads.
     /// Local-only changes keep stationary textures; connected edits invalidate them.
     fn restore_transform_snapshot(&mut self) {
-        if let Some(before) = self.history.selection_start.take()
-            && self.scene != before
+        if let Some(before) = self.session.selection_start.take()
+            && self.session.scene != before
         {
-            let connected = before.has_connectors() || self.scene.has_connectors();
-            self.scene = before;
+            let connected = before.has_connectors() || self.session.scene.has_connectors();
+            self.session.scene = before;
             if connected {
-                self.revision = self.revision.wrapping_add(1);
+                self.session.revision = self.session.revision.wrapping_add(1);
             } else {
                 self.transform_changed();
             }
@@ -1310,7 +1212,7 @@ impl Engine {
 
     /// Restore the original bounds if the resize is canceled, just as with movement.
     pub fn cancel_selection_drag(&mut self) {
-        if self.vertex.take().is_some() || self.table_drag.take().is_some() {
+        if self.tools.vertex.take().is_some() || self.tools.table_drag.take().is_some() {
             // No-motion clicks have no snapshot, so cancellation cannot mutate the scene.
             self.restore_transform_snapshot();
             return;
@@ -1318,34 +1220,35 @@ impl Engine {
         // Text scaling changes style as well as geometry. The existing
         // transform snapshot restores both, including related connectors.
         if self.is_text_resizing() {
-            self.resizing = None;
+            self.tools.resizing = None;
             self.restore_transform_snapshot();
             return;
         }
         // An endpoint may now reference a different object, or a target transform may have
         // changed other paths. Restore all affected data atomically from the existing snapshot.
         if self
-            .history
+            .session
             .selection_start
             .as_ref()
-            .is_some_and(|before| before.has_connectors() || self.scene.has_connectors())
-            && let Some(before) = self.history.selection_start.take()
+            .is_some_and(|before| before.has_connectors() || self.session.scene.has_connectors())
+            && let Some(before) = self.session.selection_start.take()
         {
-            self.movement = None;
-            self.table_drag = None;
-            self.vertex = None;
-            self.rotating = None;
-            self.resizing = None;
-            if self.scene != before {
-                self.scene = before;
-                self.revision = self.revision.wrapping_add(1);
+            self.tools.movement = None;
+            self.tools.table_drag = None;
+            self.tools.vertex = None;
+            self.tools.rotating = None;
+            self.tools.resizing = None;
+            if self.session.scene != before {
+                self.session.scene = before;
+                self.session.revision = self.session.revision.wrapping_add(1);
             }
             return;
         }
         self.cancel_move();
         // Escape or lost focus restores the original angle as well as canceling geometry edits.
-        if let Some(drag) = self.rotating.take()
+        if let Some(drag) = self.tools.rotating.take()
             && self
+                .session
                 .scene
                 .set_shape_angle(drag.original.id, drag.original.angle)
         {
@@ -1353,8 +1256,9 @@ impl Engine {
             self.transform_changed();
         }
         // Text resize cancellation restored the complete snapshot above.
-        if let Some(drag) = self.resizing.take()
+        if let Some(drag) = self.tools.resizing.take()
             && self
+                .session
                 .scene
                 .set_shape_bounds(drag.original.id, drag.original.bounds)
         {
@@ -1558,20 +1462,20 @@ mod tests {
         let revision = engine.revision();
         let handle = transform::rotation_handle(shape.bounds);
         engine.begin_selection(handle);
-        assert!(engine.rotating.is_some());
+        assert!(engine.tools.rotating.is_some());
         assert!(
-            engine.history.selection_start.is_none(),
+            engine.session.selection_start.is_none(),
             "press must not snapshot"
         );
         engine.update_selection_drag(handle);
-        assert!(engine.history.selection_start.is_none());
+        assert!(engine.session.selection_start.is_none());
         engine.cancel_selection_drag();
         assert_eq!(engine.scene(), &before);
         assert_eq!(engine.revision(), revision);
         assert!(engine.can_redo());
         engine.begin_selection(handle);
         engine.update_selection_drag(Point::new(300., 150.));
-        assert!(engine.history.selection_start.is_some());
+        assert!(engine.session.selection_start.is_some());
         assert_ne!(engine.scene(), &before);
         engine.cancel_selection_drag();
         assert_eq!(engine.scene(), &before);
@@ -1598,7 +1502,7 @@ mod tests {
         let revision = engine.revision();
         let handle = transform::corner_handle(shape.bounds, transform::Corner::BottomRight);
         engine.begin_selection(handle);
-        assert!(engine.resizing.is_some());
+        assert!(engine.tools.resizing.is_some());
         engine.update_selection_drag(handle);
         assert_eq!(
             engine.scene(),
@@ -1606,11 +1510,11 @@ mod tests {
             "stationary click changed tiny shape"
         );
         assert_eq!(engine.revision(), revision);
-        assert!(engine.history.selection_start.is_none());
+        assert!(engine.session.selection_start.is_none());
         engine.finish_selection_drag();
         engine.begin_selection(handle);
         engine.update_selection_drag(Point::new(handle.x + 30., handle.y + 40.));
-        assert!(engine.history.selection_start.is_some());
+        assert!(engine.session.selection_start.is_some());
         assert_ne!(engine.scene(), &before);
         engine.update_selection_drag(handle);
         assert_eq!(
@@ -1637,19 +1541,19 @@ mod tests {
         let revision = engine.revision();
         let measure = |text: &str, _: Option<f64>| (text.len() as f64 * 10., 20.);
         engine.begin_selection(point);
-        assert!(engine.table_drag.is_some());
+        assert!(engine.tools.table_drag.is_some());
         assert!(
-            engine.history.selection_start.is_none(),
+            engine.session.selection_start.is_none(),
             "press copied scene"
         );
         engine.update_selection_with_table(point, measure);
-        assert!(engine.history.selection_start.is_none());
+        assert!(engine.session.selection_start.is_none());
         engine.cancel_selection_drag();
         assert_eq!(engine.scene(), &before);
         assert_eq!(engine.revision(), revision);
         engine.begin_selection(point);
         engine.update_selection_with_table(Point::new(210., 150.), measure);
-        assert!(engine.history.selection_start.is_some());
+        assert!(engine.session.selection_start.is_some());
         assert_ne!(engine.scene(), &before);
         engine.cancel_selection_drag();
         assert_eq!(engine.scene(), &before);
@@ -1697,9 +1601,9 @@ mod tests {
             transform::Corner::BottomRight,
         ));
         e.update_selection_drag(Point::new(120., 120.));
-        assert!(e.history.selection_start.is_some());
+        assert!(e.session.selection_start.is_some());
         e.cancel_move();
-        assert!(e.history.selection_start.is_some());
+        assert!(e.session.selection_start.is_some());
         e.cancel_selection_drag();
         assert_eq!(e.scene().shapes(), &[original]);
     }
@@ -2011,9 +1915,10 @@ mod stability_rotated_text_tests {
         let text = e
             .add_text("Text".into(), Rect::new(100., 100., 200., 140.))
             .unwrap();
-        e.scene
+        e.session
+            .scene
             .set_shape_angle(text.id, std::f64::consts::FRAC_PI_2);
-        let original = e.scene.shapes()[0];
+        let original = e.session.scene.shapes()[0];
         let anchor = |shape: Shape| {
             transform::rotate_point(shape.bounds.origin(), shape.bounds.center(), shape.angle)
         };
@@ -2023,7 +1928,7 @@ mod stability_rotated_text_tests {
             "A longer text".into(),
             Rect::new(100., 100., 300., 140.)
         ));
-        let edited = e.scene.shapes()[0];
+        let edited = e.session.scene.shapes()[0];
         assert!(
             anchor(edited).distance(before) < 1e-8,
             "{before:?} -> {:?}",
@@ -2031,9 +1936,9 @@ mod stability_rotated_text_tests {
         );
         assert_eq!(edited.angle, original.angle);
         assert!(e.undo());
-        assert_eq!(e.scene.shapes()[0], original);
+        assert_eq!(e.session.scene.shapes()[0], original);
         assert!(e.redo());
-        assert_eq!(e.scene.shapes()[0], edited);
+        assert_eq!(e.session.scene.shapes()[0], edited);
     }
 
     /// Formatting a rotated paragraph must not move its displayed top-left anchor.
@@ -2043,9 +1948,10 @@ mod stability_rotated_text_tests {
         let text = e
             .add_text("Text".into(), Rect::new(100., 100., 200., 140.))
             .unwrap();
-        e.scene
+        e.session
+            .scene
             .set_shape_angle(text.id, std::f64::consts::FRAC_PI_2);
-        let original = e.scene.shapes()[0];
+        let original = e.session.scene.shapes()[0];
         let anchor = |shape: Shape| {
             transform::rotate_point(shape.bounds.origin(), shape.bounds.center(), shape.angle)
         };
@@ -2059,10 +1965,10 @@ mod stability_rotated_text_tests {
         };
         let measure = |_: &str, _: Option<f64>, _: drawcraft_scene::style::TextFormat| (200., 80.);
         assert!(e.set_text_format(text.id, style, measure));
-        let after = anchor(e.scene.shapes()[0]);
+        let after = anchor(e.session.scene.shapes()[0]);
         assert!(before.distance(after) < 1e-8, "{before:?} -> {after:?}");
         assert!(e.undo());
-        assert_eq!(e.scene.shapes()[0], original);
+        assert_eq!(e.session.scene.shapes()[0], original);
     }
 }
 

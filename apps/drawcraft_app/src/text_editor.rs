@@ -366,15 +366,21 @@ impl TextEditor {
     pub(super) fn commit(self, engine: &mut Engine) {
         let bounds = self.measured_bounds();
         if let Some(original) = self.original {
-            engine.edit_text(original.id, self.content, bounds);
+            let _ = engine.execute_command(
+                drawcraft_engine::DocumentCommand::EditText {
+                    id: original.id,
+                    text: self.content,
+                    bounds,
+                },
+                &drawcraft_render::RenderTextMeasurer,
+            );
         } else {
             let _ = engine.execute_command(
                 drawcraft_engine::DocumentCommand::Text {
                     text: self.content,
                     bounds,
                 },
-                drawcraft_render::measure_text,
-                drawcraft_render::measure_styled_text,
+                &drawcraft_render::RenderTextMeasurer,
             );
         }
     }

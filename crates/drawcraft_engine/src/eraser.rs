@@ -10,34 +10,34 @@ impl Engine {
             return false;
         }
         self.cancel_selection_drag();
-        let Some(shape) = self.scene.shape_at(point) else {
+        let Some(shape) = self.session.scene.shape_at(point) else {
             return false;
         };
-        let before = self.scene.clone();
-        if !self.scene.remove_shape(shape.id) {
+        let before = self.session.scene.clone();
+        if !self.session.scene.remove_shape(shape.id) {
             return false;
         }
-        self.history.record(before, &self.scene);
+        self.session.record(before);
         // Direct deletion cannot leave a stale ID inside the temporary selection.
-        if self.multi_selected.contains(&shape.id) {
+        if self.tools.multi_selected.contains(&shape.id) {
             self.clear_multi_selection();
         }
-        if self.selected == Some(shape.id) {
-            self.selected = None;
+        if self.tools.selected == Some(shape.id) {
+            self.tools.selected = None;
         }
-        self.revision = self.revision.wrapping_add(1);
+        self.session.revision = self.session.revision.wrapping_add(1);
         true
     }
 
     /// Read the marked objects for visual fading without cloning scene content.
     pub fn erase_marks(&self) -> &HashSet<u64> {
-        &self.erase_marks
+        &self.tools.erase_marks
     }
 
     /// The document is unchanged until release. Reuse content pixels at the
     /// starting revision while visual marks advance the ordinary render revision.
     pub fn erase_preview_revision(&self) -> Option<u64> {
-        self.erase_start_revision
+        self.tools.erase_start_revision
     }
 
     /// Begin a reversible stroke: the object remains alive, but its visual opacity changes.
@@ -48,21 +48,21 @@ impl Engine {
         }
         self.cancel_shape();
         self.clear_selection();
-        self.erase_start_revision = Some(self.revision);
-        self.erase_anchor = Some(point);
+        self.tools.erase_start_revision = Some(self.session.revision);
+        self.tools.erase_anchor = Some(point);
         if self.mark_erase(point) {
-            self.revision = self.revision.wrapping_add(1);
+            self.session.revision = self.session.revision.wrapping_add(1);
         }
     }
 
     /// Fill gaps between mouse events without deleting objects until release.
     pub fn erase_to(&mut self, point: Point) {
-        if !point.is_finite() || self.erase_start_revision.is_none() {
+        if !point.is_finite() || self.tools.erase_start_revision.is_none() {
             return;
         }
-        let Some(start) = self.erase_anchor.replace(point) else {
+        let Some(start) = self.tools.erase_anchor.replace(point) else {
             if self.mark_erase(point) {
-                self.revision = self.revision.wrapping_add(1);
+                self.session.revision = self.session.revision.wrapping_add(1);
             }
             return;
         };
@@ -72,58 +72,58 @@ impl Engine {
         // World-space steps grew to 10 screen points at 500% zoom and
         // skipped narrow visible objects. Keep the original 2pt sample
         // spacing in screen coordinates, with the same bounded work budget.
-        let spacing = self.selection_metrics.world_size(2.);
+        let spacing = self.tools.selection_metrics.world_size(2.);
         let steps = (start.distance(point) / spacing).ceil().clamp(1., 4096.) as usize;
         let mut changed = false;
         for step in 1..=steps {
-            if self.erase_marks.len() == self.scene.shapes().len() {
+            if self.tools.erase_marks.len() == self.session.scene.shapes().len() {
                 break;
             }
             changed |= self.mark_erase(start.lerp(point, step as f64 / steps as f64));
         }
         // Only a newly marked object changes the raster layer.
         if changed {
-            self.revision = self.revision.wrapping_add(1);
+            self.session.revision = self.session.revision.wrapping_add(1);
         }
     }
 
     /// Read the previous accepted erase point so the desktop can reject a
     /// hidden sweep before the shared engine interpolates through a panel.
     pub fn erase_anchor(&self) -> Option<Point> {
-        self.erase_anchor
+        self.tools.erase_anchor
     }
 
     /// Avoid drawing a synthetic eraser path across floating controls.
     pub fn pause_erase(&mut self) {
-        self.erase_anchor = None;
+        self.tools.erase_anchor = None;
     }
 
     /// Release commits every marked object in one gesture.
     pub fn finish_erase(&mut self) {
-        self.erase_start_revision = None;
-        self.erase_anchor = None;
-        if self.erase_marks.is_empty() {
+        self.tools.erase_start_revision = None;
+        self.tools.erase_anchor = None;
+        if self.tools.erase_marks.is_empty() {
             return;
         }
         // A sweep is a single document action, even if it crosses many objects.
-        let before = self.scene.clone();
-        for id in self.erase_marks.drain() {
-            self.scene.remove_shape(id);
-            if self.selected == Some(id) {
-                self.selected = None;
+        let before = self.session.scene.clone();
+        for id in self.tools.erase_marks.drain() {
+            self.session.scene.remove_shape(id);
+            if self.tools.selected == Some(id) {
+                self.tools.selected = None;
             }
         }
-        self.history.record(before, &self.scene);
-        self.revision = self.revision.wrapping_add(1);
+        self.session.record(before);
+        self.session.revision = self.session.revision.wrapping_add(1);
     }
 
     /// Escape, tool change or loss of focus restores all faded objects.
     pub fn cancel_erase(&mut self) {
-        self.erase_start_revision = None;
-        self.erase_anchor = None;
-        if !self.erase_marks.is_empty() {
-            self.erase_marks.clear();
-            self.revision = self.revision.wrapping_add(1);
+        self.tools.erase_start_revision = None;
+        self.tools.erase_anchor = None;
+        if !self.tools.erase_marks.is_empty() {
+            self.tools.erase_marks.clear();
+            self.session.revision = self.session.revision.wrapping_add(1);
         }
     }
 
@@ -132,7 +132,7 @@ impl Engine {
         // Match the shared topmost hit test at the current camera zoom;
         // the previous default-world hit radius diverged from screen selection.
         self.shape_at(point)
-            .is_some_and(|shape| self.erase_marks.insert(shape.id))
+            .is_some_and(|shape| self.tools.erase_marks.insert(shape.id))
     }
 }
 

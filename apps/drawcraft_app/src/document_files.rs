@@ -2,6 +2,7 @@
 use drawcraft_scene::Scene;
 use eframe::egui;
 use std::{
+    cell::Cell,
     path::{Path, PathBuf},
     sync::mpsc::{self, Receiver, TryRecvError},
 };
@@ -37,6 +38,7 @@ pub(super) enum FileResult {
 pub(super) struct DocumentFiles {
     path: Option<PathBuf>,
     saved: Scene,
+    dirty_cache: Cell<Option<(drawcraft_engine::DocumentStamp, bool)>>,
     pending: Option<Receiver<Result<Option<FileResult>, String>>>,
     dialogs: super::native_dialogs::NativeDialogs,
 }
@@ -99,16 +101,31 @@ impl DocumentFiles {
     pub(super) fn new_document(&mut self) {
         self.path = None;
         self.saved = Scene::default();
+        self.dirty_cache.set(None);
     }
 
     /// Update the current filename only after a verified save or open.
     pub(super) fn saved(&mut self, path: PathBuf, scene: Scene) {
         self.path = Some(path);
         self.saved = scene;
+        self.dirty_cache.set(None);
     }
     /// A named drawing deserves its own window when another file arrives from the OS.
     pub(super) fn is_named(&self) -> bool {
         self.path.is_some()
+    }
+
+    /// An exact comparison is still required after each actual document change
+    /// (including undo). Repeated queries of the same state reuse its answer.
+    pub(super) fn dirty_at(&self, scene: &Scene, stamp: drawcraft_engine::DocumentStamp) -> bool {
+        if let Some((previous, dirty)) = self.dirty_cache.get()
+            && previous == stamp
+        {
+            return dirty;
+        }
+        let dirty = self.dirty(scene);
+        self.dirty_cache.set(Some((stamp, dirty)));
+        dirty
     }
 
     /// Compare with the saved scene, so undoing back to the saved state is clean.
@@ -276,6 +293,33 @@ mod tests {
         );
         assert_eq!(drawcraft_storage::load(&new).unwrap(), snapshot);
         assert_eq!(drawcraft_storage::load(&old).unwrap(), original);
+    }
+
+    #[test]
+    fn cached_dirty_state_tracks_nonvisual_groups_and_undo_to_saved() {
+        let mut files = DocumentFiles::default();
+        let mut engine = drawcraft_engine::Engine::default();
+        let bounds = Rect::new(1., 1., 10., 10.);
+        let a = engine.add_text("a".into(), bounds).unwrap();
+        let b = engine.add_text("b".into(), bounds).unwrap();
+        files.saved(PathBuf::from("test.drawcraft"), engine.scene().clone());
+        assert!(!files.dirty_at(engine.scene(), engine.document_stamp()));
+        let previous_render = engine.revision();
+        let previous_stamp = engine.document_stamp();
+        assert!(engine.group_objects(&[a.id, b.id]));
+        assert_eq!(engine.revision(), previous_render);
+        assert_ne!(engine.document_stamp(), previous_stamp);
+        assert!(files.dirty_at(engine.scene(), engine.document_stamp()));
+        assert!(files.dirty_at(engine.scene(), engine.document_stamp()));
+        assert!(engine.undo());
+        assert!(!files.dirty_at(engine.scene(), engine.document_stamp()));
+        assert!(engine.redo());
+        assert!(files.dirty_at(engine.scene(), engine.document_stamp()));
+        files.saved(PathBuf::from("test.drawcraft"), engine.scene().clone());
+        assert!(!files.dirty_at(engine.scene(), engine.document_stamp()));
+        engine.open_scene(Scene::default()).unwrap();
+        files.new_document();
+        assert!(!files.dirty_at(engine.scene(), engine.document_stamp()));
     }
 
     /// Dirty state follows content rather than selection or history changes.

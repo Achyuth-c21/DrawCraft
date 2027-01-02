@@ -17,6 +17,22 @@ pub use text_render::{
     measure_styled_text, measure_text, native_reflow_compatible, resolve_native_fallback_faces,
     resolve_text_face, text_reflow_lines, text_size,
 };
+/// The same text layout provider drives explicit document commands from
+/// both the native application and the CLI.
+pub struct RenderTextMeasurer;
+impl drawcraft_scene::TextMeasurer for RenderTextMeasurer {
+    fn measure_text(&self, text: &str, wrap: Option<f64>) -> (f64, f64) {
+        measure_text(text, wrap)
+    }
+    fn measure_styled_text(
+        &self,
+        text: &str,
+        wrap: Option<f64>,
+        style: drawcraft_scene::style::TextFormat,
+    ) -> (f64, f64) {
+        measure_styled_text(text, wrap, style)
+    }
+}
 // Draw line/arrow paths and their two endpoint handles in a focused module.
 mod segment_render;
 // True SVG output consumes the shared vector geometry and shaped glyph outlines.

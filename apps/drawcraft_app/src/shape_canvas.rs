@@ -403,11 +403,9 @@ impl ShapeCanvas {
             }
         };
         // UI controls and CLI style changes dispatch the same validated operation.
-        let _ = self.engine.execute_command(
-            command,
-            drawcraft_render::measure_text,
-            drawcraft_render::measure_styled_text,
-        );
+        let _ = self
+            .engine
+            .execute_command(command, &drawcraft_render::RenderTextMeasurer);
     }
 
     /// View state is independent of drawing commands and native storage.
@@ -625,8 +623,7 @@ impl ShapeCanvas {
         self.engine.cancel_shape();
         let _ = self.engine.execute_command(
             drawcraft_engine::DocumentCommand::Image { asset, bounds },
-            drawcraft_render::measure_text,
-            drawcraft_render::measure_styled_text,
+            &drawcraft_render::RenderTextMeasurer,
         );
     }
 
@@ -658,6 +655,10 @@ impl ShapeCanvas {
     /// Read the current document without ending an editor or pointer gesture.
     pub(super) fn document_scene(&self) -> &drawcraft_scene::Scene {
         self.engine.scene()
+    }
+
+    pub(super) fn document_stamp(&self) -> drawcraft_engine::DocumentStamp {
+        self.engine.document_stamp()
     }
 
     /// The live table editor already changes the scene; standalone text is a

@@ -411,11 +411,7 @@ fn apply(engine: &mut Engine, op: Edit) -> Result<Option<u64>, String> {
         }
     };
     Ok(engine
-        .execute_command(
-            command,
-            drawcraft_render::measure_text,
-            drawcraft_render::measure_styled_text,
-        )?
+        .execute_command(command, &drawcraft_render::RenderTextMeasurer)?
         .map(|shape| shape.id))
 }
 /// Load and validate exactly once for an entire edit sequence.
@@ -542,29 +538,33 @@ fn run(cli: Cli) -> Result<(), String> {
                     fs::File::open(script).map_err(|e| e.to_string())?,
                 ))
             };
-            // Collect IDs until the batch succeeds; failed scripts must not announce saved objects.
-            let mut ids = Vec::new();
-            let mut count = 0usize;
-            for (index, line) in input.lines().enumerate() {
-                let line = line.map_err(|e| e.to_string())?;
-                if line.trim().is_empty() || line.starts_with('#') {
-                    continue;
+            // The shared engine stages these commands and publishes a single
+            // validated transaction. Parsing and dependent style flags resolve
+            // against the staged scene, never against a partially saved file.
+            let (ids, count) = engine.transaction(|staged| -> Result<_, String> {
+                let mut ids = Vec::new();
+                let mut count = 0usize;
+                for (index, line) in input.lines().enumerate() {
+                    let line = line.map_err(|e| e.to_string())?;
+                    if line.trim().is_empty() || line.starts_with('#') {
+                        continue;
+                    }
+                    let op =
+                        EditLine::try_parse_from(std::iter::once("edit").chain(line.split('\t')))
+                            .map_err(|e| format!("Line {}: {e}", index + 1))?
+                            .operation;
+                    if let Some(id) =
+                        apply(staged, op).map_err(|e| format!("Line {}: {e}", index + 1))?
+                    {
+                        ids.push(id);
+                    }
+                    count += 1;
                 }
-                // No shell execution: each tab is one literal argument; whitespace within text is retained.
-                let op = EditLine::try_parse_from(std::iter::once("edit").chain(line.split('\t')))
-                    .map_err(|e| format!("Line {}: {e}", index + 1))?
-                    .operation;
-                if let Some(id) =
-                    apply(&mut engine, op).map_err(|e| format!("Line {}: {e}", index + 1))?
-                {
-                    ids.push(id);
+                if count == 0 {
+                    return Err("No edit commands".into());
                 }
-                count += 1;
-            }
-            // An empty script has no meaningful transaction to publish.
-            if count == 0 {
-                return Err("No edit commands".into());
-            }
+                Ok((ids, count))
+            })?;
             // Every command must succeed before replacing the existing file.
             drawcraft_storage::save(&path, engine.scene())?;
             // Saving is complete; release the lock independently of stdout.

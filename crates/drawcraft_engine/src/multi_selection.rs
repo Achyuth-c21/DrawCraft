@@ -31,64 +31,76 @@ pub(super) enum SelectionDrag {
 impl Engine {
     /// IDs in the temporary multi-selection, in scene stacking order.
     pub fn multi_selected(&self) -> &[u64] {
-        &self.multi_selected
+        &self.tools.multi_selected
     }
 
     /// Select every committed object in stacking order without editing history.
     /// A single object uses the ordinary single-object handles; groups stay intact.
     pub fn select_all(&mut self) {
         self.clear_selection();
-        self.multi_selected = self.scene.shapes().iter().map(|shape| shape.id).collect();
-        if self.multi_selected.len() == 1 {
-            self.selected = self.multi_selected.pop();
+        self.tools.multi_selected = self
+            .session
+            .scene
+            .shapes()
+            .iter()
+            .map(|shape| shape.id)
+            .collect();
+        if self.tools.multi_selected.len() == 1 {
+            self.tools.selected = self.tools.multi_selected.pop();
         }
     }
 
     /// The floating action is Ungroup only when the selection is exactly one persistent group.
     pub fn selection_is_group(&self) -> bool {
-        self.multi_selected
+        self.tools
+            .multi_selected
             .first()
-            .and_then(|id| self.scene.group_of(*id))
+            .and_then(|id| self.session.scene.group_of(*id))
             .is_some_and(|group| {
                 // Normal selection order matches stacking order. Valid external
                 // documents may store a different order; membership, not sequence,
                 // determines whether all selected members form exactly one group.
-                group == self.multi_selected
-                    || (group.len() == self.multi_selected.len() && {
+                group == self.tools.multi_selected
+                    || (group.len() == self.tools.multi_selected.len() && {
                         let members: std::collections::HashSet<_> = group.iter().collect();
-                        self.multi_selected.iter().all(|id| members.contains(id))
+                        self.tools
+                            .multi_selected
+                            .iter()
+                            .all(|id| members.contains(id))
                     })
             })
     }
 
     /// Group or ungroup the selected set as one document edit, keeping the set selected.
     pub fn toggle_group(&mut self) -> bool {
-        if self.multi_selected.len() < 2 {
+        if self.tools.multi_selected.len() < 2 {
             return false;
         }
         // Both toolbar and CLI invoke the same persistent group edit.
         if self.selection_is_group() {
-            self.ungroup_object(self.multi_selected[0])
+            self.ungroup_object(self.tools.multi_selected[0])
         } else {
-            self.group_objects(&self.multi_selected.clone())
+            self.group_objects(&self.tools.multi_selected.clone())
         }
     }
 
     /// Populate the same movement gesture for a temporary selection or persistent group.
     pub(super) fn start_collective_move(&mut self, point: Point) {
         // Index selected IDs once; pressing a large group must not scan its ID list for every shape.
-        let selected: std::collections::HashSet<_> = self.multi_selected.iter().copied().collect();
+        let selected: std::collections::HashSet<_> =
+            self.tools.multi_selected.iter().copied().collect();
         let originals = self
+            .session
             .scene
             .shapes()
             .iter()
             .filter(|shape| selected.contains(&shape.id))
             .copied()
             .collect();
-        self.movement = Some(SelectionDrag::Move {
+        self.tools.movement = Some(SelectionDrag::Move {
             anchor: point,
             originals,
-            start_revision: self.revision,
+            start_revision: self.session.revision,
         });
     }
 
@@ -100,7 +112,7 @@ impl Engine {
             handle,
             delta,
             ..
-        }) = &self.movement
+        }) = &self.tools.movement
         {
             return Some(transform::rotate_point(*handle, *center, *delta));
         }
@@ -109,6 +121,7 @@ impl Engine {
             bounds.center().x,
             bounds.y0
                 - self
+                    .tools
                     .selection_metrics
                     .world_size(transform::ROTATION_OFFSET),
         ))
@@ -121,6 +134,7 @@ impl Engine {
         };
         if handle.distance(point)
             > self
+                .tools
                 .selection_metrics
                 .world_size(transform::HANDLE_HIT_RADIUS)
         {
@@ -132,9 +146,11 @@ impl Engine {
         let center = bounds.center();
         let offset = point - center;
         // Use the same linear membership lookup for starting rotation.
-        let selected: std::collections::HashSet<_> = self.multi_selected.iter().copied().collect();
-        self.movement = Some(SelectionDrag::Rotate {
+        let selected: std::collections::HashSet<_> =
+            self.tools.multi_selected.iter().copied().collect();
+        self.tools.movement = Some(SelectionDrag::Rotate {
             originals: self
+                .session
                 .scene
                 .shapes()
                 .iter()
@@ -145,7 +161,7 @@ impl Engine {
             handle,
             bearing: offset.y.atan2(offset.x),
             delta: 0.,
-            start_revision: self.revision,
+            start_revision: self.session.revision,
         });
         true
     }
@@ -153,7 +169,7 @@ impl Engine {
     /// A collective rigid transform can reuse local object pixels at the press-time revision.
     /// The normal scene revision still changes for every geometry edit and history restore.
     pub fn collective_move_revision(&self) -> Option<u64> {
-        match &self.movement {
+        match &self.tools.movement {
             Some(SelectionDrag::Move {
                 originals,
                 start_revision,
@@ -166,7 +182,7 @@ impl Engine {
 
     /// Current selection rectangle while the pointer is held on empty canvas.
     pub fn marquee(&self) -> Option<Rect> {
-        match &self.movement {
+        match &self.tools.movement {
             Some(SelectionDrag::Marquee { anchor, pointer }) => {
                 Some(Rect::from_points(*anchor, *pointer))
             }
@@ -177,17 +193,20 @@ impl Engine {
     /// Ink-aware bounds by selected ID. Index membership once rather than
     /// scanning the whole selection for every member of a large drawing.
     fn multi_selection_member_boxes(&self) -> impl Iterator<Item = (u64, Rect)> + '_ {
-        let selected: std::collections::HashSet<_> = self.multi_selected.iter().copied().collect();
-        self.scene
+        let selected: std::collections::HashSet<_> =
+            self.tools.multi_selected.iter().copied().collect();
+        self.session
+            .scene
             .shapes()
             .iter()
             .filter(move |s| selected.contains(&s.id))
             .map(|s| {
                 (
                     s.id,
-                    self.selection_metrics
-                        .with_ink(s.kind, self.scene.style(s.id))
-                        .selection_bounds(world_bounds(&self.scene, *s)),
+                    self.tools
+                        .selection_metrics
+                        .with_ink(s.kind, self.session.scene.style(s.id))
+                        .selection_bounds(world_bounds(&self.session.scene, *s)),
                 )
             })
     }
@@ -199,6 +218,7 @@ impl Engine {
         // Build the membership lookup once from each existing group, avoiding
         // repeated linear group lookup when many groups are selected together.
         let unit_by_member: std::collections::HashMap<_, _> = self
+            .session
             .scene
             .group_memberships()
             .flat_map(|group| group.iter().map(move |&member| (member, group[0])))
@@ -224,42 +244,47 @@ impl Engine {
 
     /// Clear the multi-selection and report whether its chrome changed.
     pub(super) fn clear_multi_selection(&mut self) -> bool {
-        let changed = !self.multi_selected.is_empty();
-        self.multi_selected.clear();
+        let changed = !self.tools.multi_selected.is_empty();
+        self.tools.multi_selected.clear();
         changed
     }
 
     /// Release a marquee into the selected ID set; zero-area clicks only deselect.
     /// Only fully enclosed geometry qualifies; singleton results use the existing single-selection path.
     pub(super) fn complete_marquee(&mut self, rect: Rect) {
-        let minimum = self.selection_metrics.world_size(3.);
+        let minimum = self.tools.selection_metrics.world_size(3.);
         // The threshold distinguishes a click from deliberate pointer travel,
         // not the aspect ratio of the marquee. Requiring both axes to exceed
         // it rejected long narrow drags containing a straight line.
         if rect.width().max(rect.height()) < minimum {
             return;
         }
-        self.multi_selected = self
+        self.tools.multi_selected = self
+            .session
             .scene
             .shapes()
             .iter()
-            .filter(|shape| contains_rect(rect, world_bounds(&self.scene, **shape)))
+            .filter(|shape| contains_rect(rect, world_bounds(&self.session.scene, **shape)))
             .map(|shape| shape.id)
             .collect();
         // A marquee may not split a persistent group. Previously every selected
         // member re-scanned its entire group, with a linear search of enclosed IDs
         // for each peer: cubic work for a large fully enclosed group. Index the
         // enclosed IDs once and evaluate each persistent group exactly once.
-        let enclosed: std::collections::HashSet<_> = self.multi_selected.iter().copied().collect();
+        let enclosed: std::collections::HashSet<_> =
+            self.tools.multi_selected.iter().copied().collect();
         let rejected: std::collections::HashSet<_> = self
+            .session
             .scene
             .group_memberships()
             .filter(|group| !group.iter().all(|member| enclosed.contains(member)))
             .flat_map(|group| group.iter().copied())
             .collect();
-        self.multi_selected.retain(|id| !rejected.contains(id));
-        if self.multi_selected.len() == 1 {
-            self.selected = self.multi_selected.pop();
+        self.tools
+            .multi_selected
+            .retain(|id| !rejected.contains(id));
+        if self.tools.multi_selected.len() == 1 {
+            self.tools.selected = self.tools.multi_selected.pop();
         }
         // Marquee completion changes only the selected IDs; the overlay redraws
         // without re-rasterizing the saved content.
@@ -433,15 +458,15 @@ mod tests {
         let point = shape.bounds.center();
         engine.begin_selection(point);
         assert!(engine.selection_transform_active());
-        assert!(engine.history.selection_start.is_none());
+        assert!(engine.session.selection_start.is_none());
         engine.update_move(point);
-        assert!(engine.history.selection_start.is_none());
+        assert!(engine.session.selection_start.is_none());
         engine.finish_selection_drag();
         assert_eq!(engine.scene(), &before);
         assert!(engine.can_redo());
         engine.begin_selection(point);
         engine.update_move(Point::new(point.x + 20., point.y + 10.));
-        assert!(engine.history.selection_start.is_some());
+        assert!(engine.session.selection_start.is_some());
         engine.cancel_selection_drag();
         assert_eq!(engine.scene(), &before);
         assert!(engine.can_redo());
@@ -464,23 +489,23 @@ mod tests {
         engine.update_shape(Point::new(160., 80.));
         engine.finish_shape().unwrap();
         assert!(engine.undo());
-        let before = engine.scene.clone();
+        let before = engine.session.scene.clone();
         engine.begin_selection(Point::new(5., 5.));
-        assert!(engine.history.selection_start.is_none());
+        assert!(engine.session.selection_start.is_none());
         engine.update_move(Point::new(90., 90.));
         engine.escape_selection();
         assert!(engine.marquee().is_none());
-        assert_eq!(engine.scene, before);
+        assert_eq!(engine.session.scene, before);
         assert!(engine.can_redo());
 
         engine.begin_selection(Point::new(5., 5.));
         engine.update_move(Point::new(90., 90.));
         engine.finish_selection_drag();
         assert!(engine.selected().is_some());
-        assert_eq!(engine.scene, before);
+        assert_eq!(engine.session.scene, before);
         assert!(engine.can_redo());
         assert!(engine.redo());
-        assert_eq!(engine.scene.shapes().len(), 2);
+        assert_eq!(engine.session.scene.shapes().len(), 2);
     }
 
     /// Group membership persists across deselection and moving any member, and is independently undoable.
@@ -552,7 +577,7 @@ mod stability_group_tests {
         }
         let ids: Vec<_> = e.scene().shapes().iter().map(|s| s.id).collect();
         assert!(e.group_objects(&ids));
-        e.multi_selected = ids.iter().rev().copied().collect();
+        e.tools.multi_selected = ids.iter().rev().copied().collect();
         assert!(e.selection_is_group());
         assert!(e.toggle_group());
         assert!(e.scene().group_of(ids[0]).is_none());

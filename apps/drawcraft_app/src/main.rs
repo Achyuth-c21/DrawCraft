@@ -482,8 +482,10 @@ impl eframe::App for DrawCraft {
             && let Some(path) = self.desktop_open.take(ui.ctx())
         {
             // Opening a separate window must not finish native input in this one.
-            let dirty = self.files.dirty(self.shape_canvas.document_scene())
-                || self.shape_canvas.has_pending_text();
+            let dirty = self.files.dirty_at(
+                self.shape_canvas.document_scene(),
+                self.shape_canvas.document_stamp(),
+            ) || self.shape_canvas.has_pending_text();
             if self.files.is_named() || dirty {
                 if let Err(error) = desktop_open::new_window(&path) {
                     self.modal.show_notice(error);
@@ -1029,8 +1031,10 @@ impl DrawCraft {
             FileAction::New | FileAction::Open | FileAction::OpenPath(_) | FileAction::Close
         );
         if leaving
-            && (self.files.dirty(self.shape_canvas.document_scene())
-                || self.shape_canvas.has_pending_text())
+            && (self.files.dirty_at(
+                self.shape_canvas.document_scene(),
+                self.shape_canvas.document_stamp(),
+            ) || self.shape_canvas.has_pending_text())
         {
             self.modal = ModalState::Confirm(action);
         } else {

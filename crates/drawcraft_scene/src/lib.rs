@@ -31,6 +31,19 @@ use std::collections::{HashMap, HashSet};
 pub use style::ObjectStyle;
 use table::Table;
 
+/// Layout policy supplied by a frontend's renderer, independent of input and
+/// storage. Stateful providers can retain font/layout data; tests can inject
+/// deterministic metrics without a renderer dependency.
+pub trait TextMeasurer {
+    fn measure_text(&self, text: &str, wrap: Option<f64>) -> (f64, f64);
+    fn measure_styled_text(
+        &self,
+        text: &str,
+        wrap: Option<f64>,
+        style: style::TextFormat,
+    ) -> (f64, f64);
+}
+
 /// Finite corners alone do not guarantee finite dimensions or a usable center.
 /// Keep constructors, edits and native document validation on the same policy.
 fn valid_bounds(bounds: Rect) -> bool {

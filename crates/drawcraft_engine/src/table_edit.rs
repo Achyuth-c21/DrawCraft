@@ -3,7 +3,7 @@
 use crate::resize::ResizeDrag;
 use drawcraft_scene::{
     Point, Rect, Scene, Shape,
-    table::{Divider, MeasureText, Table},
+    table::{Divider, Table},
     transform::{self, Corner, Edge, ResizeTarget},
 };
 
@@ -45,7 +45,7 @@ impl TableDrag {
         scene: &mut Scene,
         snapshot: &Table,
         point: Point,
-        measure: MeasureText,
+        measure: impl Fn(&str, Option<f64>) -> (f64, f64) + Copy,
     ) -> bool {
         if !self.needs_update(point) {
             return false;

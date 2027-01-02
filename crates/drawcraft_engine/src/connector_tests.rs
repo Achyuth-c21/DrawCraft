@@ -189,11 +189,11 @@ fn detached_collapsed_arrow_can_be_recovered() {
     // Returning to the start is a no-op even if the saved path is shorter
     // than the minimum for a new manual segment.
     e.begin_selection(near);
-    assert!(e.history.selection_start.is_none());
+    assert!(e.session.selection_start.is_none());
     e.update_selection_drag(near);
-    assert!(e.history.selection_start.is_none());
+    assert!(e.session.selection_start.is_none());
     e.update_selection_drag(Point::new(anchor.x + 40., anchor.y + 30.));
-    assert!(e.history.selection_start.is_some());
+    assert!(e.session.selection_start.is_some());
     e.update_selection_drag(near);
     assert_eq!(
         e.scene(),
@@ -349,7 +349,7 @@ fn collective_rotation_preserves_geometry_connectors_and_history() {
         e.begin_selection(handle);
         assert!(e.selection_transform_active());
         e.update_selection_drag(handle);
-        assert!(e.history.selection_start.is_none());
+        assert!(e.session.selection_start.is_none());
         e.update_selection_drag(target);
         for shape in original.shapes().iter().filter(|s| !s.kind.is_segment()) {
             let rotated = e
