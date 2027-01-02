@@ -1,8 +1,193 @@
 //! Direct object-ID editing for headless callers. Scene geometry and history remain shared.
-use super::Engine;
-use drawcraft_scene::{Point, Rect, ShapeKind};
+use super::{Engine, ShapeDrag};
+use drawcraft_scene::{
+    ImageAsset, ObjectStyle, Point, Rect, Shape, ShapeKind, style::TextFormat, table::MeasureText,
+};
+
+/// Explicit document operations. No screen positions, widget state, file paths
+/// or fake pointer events. Layout measurements are supplied by the frontend;
+/// the engine defines geometry, validation and history for both clients.
+pub enum DocumentCommand {
+    Draw {
+        kind: ShapeKind,
+        start: Point,
+        end: Point,
+    },
+    Pen(Vec<Point>),
+    Text {
+        text: String,
+        bounds: Rect,
+    },
+    Image {
+        asset: ImageAsset,
+        bounds: Rect,
+    },
+    Table {
+        rows: usize,
+        columns: usize,
+        bounds: Rect,
+    },
+    Cell {
+        id: u64,
+        row: usize,
+        column: usize,
+        text: String,
+    },
+    TableDimensions {
+        id: u64,
+        rows: usize,
+        columns: usize,
+    },
+    Move {
+        id: u64,
+        dx: f64,
+        dy: f64,
+    },
+    Resize {
+        id: u64,
+        width: f64,
+        height: f64,
+    },
+    Style {
+        id: u64,
+        style: ObjectStyle,
+    },
+    Delete {
+        id: u64,
+    },
+    Group(Vec<u64>),
+    Ungroup {
+        id: u64,
+    },
+}
 
 impl Engine {
+    /// Return a created shape for insertion commands; all other operations
+    /// return no new object. Existing atomic history methods remain the sole
+    /// mutation paths, so GUI and CLI cannot diverge on style reflow or grouping.
+    pub fn execute_command(
+        &mut self,
+        command: DocumentCommand,
+        measure: MeasureText,
+        measure_styled: fn(&str, Option<f64>, TextFormat) -> (f64, f64),
+    ) -> Result<Option<Shape>, String> {
+        use DocumentCommand::*;
+        let require = |changed: bool, message: &str| {
+            if changed {
+                Ok(())
+            } else {
+                Err(message.to_owned())
+            }
+        };
+        let created = match command {
+            Draw { kind, start, end } => {
+                if !start.is_finite() || !end.is_finite() {
+                    return Err("Invalid drawing coordinates".into());
+                }
+                if !matches!(
+                    kind,
+                    ShapeKind::Rectangle
+                        | ShapeKind::Triangle
+                        | ShapeKind::Circle
+                        | ShapeKind::Line
+                        | ShapeKind::Arrow
+                ) {
+                    return Err("Invalid shape geometry".into());
+                }
+                self.cancel_selection_drag();
+                self.cancel_shape();
+                self.clear_selection();
+                Some(
+                    self.commit_shape(ShapeDrag { kind, start, end })
+                        .ok_or("Invalid shape geometry")?,
+                )
+            }
+            Pen(mut points) => {
+                if points.is_empty() || points.iter().any(|p| !p.is_finite()) {
+                    return Err("Invalid pen path".into());
+                }
+                // Identical consecutive samples are ignored by the GUI pen draft too.
+                points.dedup();
+                self.cancel_selection_drag();
+                self.cancel_shape();
+                self.clear_selection();
+                Some(self.commit_pen(points).ok_or("Invalid pen path")?)
+            }
+            Text { text, bounds } => Some(self.add_text(text, bounds).ok_or("Invalid text")?),
+            Image { asset, bounds } => Some(
+                self.add_image(asset, bounds)
+                    .ok_or("Invalid image geometry")?,
+            ),
+            Table {
+                rows,
+                columns,
+                bounds,
+            } => Some(
+                self.add_table(rows, columns, bounds)
+                    .ok_or("Invalid table dimensions")?,
+            ),
+            Cell {
+                id,
+                row,
+                column,
+                text,
+            } => {
+                require(
+                    self.edit_table_cell(id, row, column, text, measure),
+                    "Invalid table cell or unchanged text",
+                )?;
+                None
+            }
+            TableDimensions { id, rows, columns } => {
+                require(
+                    self.set_table_dimensions(id, rows, columns, measure),
+                    "Invalid table dimensions or unchanged table",
+                )?;
+                None
+            }
+            Move { id, dx, dy } => {
+                self.move_object(id, dx, dy)?;
+                None
+            }
+            Resize { id, width, height } => {
+                self.resize_object(id, width, height)?;
+                None
+            }
+            Style { id, style } => {
+                if !self.scene.shapes().iter().any(|s| s.id == id) {
+                    return Err("Unknown object ID".into());
+                }
+                require(style.valid(), "Invalid object style")?;
+                let previous = self.scene.style(id);
+                if style != previous {
+                    let changed = if style.text != previous.text {
+                        self.set_text_format(id, style, measure_styled)
+                    } else {
+                        self.set_object_style(id, style)
+                    };
+                    require(changed, "Could not apply style")?;
+                }
+                None
+            }
+            Delete { id } => {
+                require(self.delete_object(id), "Unknown object ID")?;
+                None
+            }
+            Group(ids) => {
+                require(
+                    self.group_objects(&ids),
+                    "Choose distinct existing objects and complete groups",
+                )?;
+                None
+            }
+            Ungroup { id } => {
+                require(self.ungroup_object(id), "Object is not grouped")?;
+                None
+            }
+        };
+        Ok(created)
+    }
+
     /// Move an object (or its complete persistent group) by a world-coordinate delta.
     pub fn move_object(&mut self, id: u64, dx: f64, dy: f64) -> Result<(), String> {
         self.cancel_selection_drag();
@@ -230,5 +415,185 @@ mod stacking_tests {
         assert!(engine.step_selection_stacking(false));
         assert_eq!(engine.scene, original);
         assert!(engine.scene.validate().is_ok());
+    }
+}
+
+#[cfg(test)]
+mod frontend_command_tests {
+    use super::*;
+    fn measure(text: &str, _wrap: Option<f64>) -> (f64, f64) {
+        (text.len().max(1) as f64 * 10., 20.)
+    }
+    fn measure_styled(text: &str, _wrap: Option<f64>, style: TextFormat) -> (f64, f64) {
+        (
+            text.len().max(1) as f64 * f64::from(style.size),
+            f64::from(style.size),
+        )
+    }
+
+    /// CLI commands and pointer releases must produce identical scene data,
+    /// including magnetic connectors, reverse paths, normalized pen points,
+    /// object IDs and undo snapshots. Neither backend replays the other's UI.
+    #[test]
+    fn direct_creation_matches_desktop_gestures_and_history() {
+        let mut direct = Engine::default();
+        let mut desktop = Engine::default();
+        for (kind, start, end) in [
+            (
+                ShapeKind::Rectangle,
+                Point::new(200., 200.),
+                Point::new(100., 100.),
+            ),
+            (
+                ShapeKind::Circle,
+                Point::new(300., 100.),
+                Point::new(380., 200.),
+            ),
+            (
+                ShapeKind::Arrow,
+                Point::new(200., 150.),
+                Point::new(300., 150.),
+            ),
+            (
+                ShapeKind::Line,
+                Point::new(350., 350.),
+                Point::new(250., 350.),
+            ),
+            (
+                ShapeKind::Triangle,
+                Point::new(450., 200.),
+                Point::new(530., 290.),
+            ),
+        ] {
+            desktop.begin_shape(kind, start);
+            desktop.update_shape(end);
+            let gui_shape = desktop.finish_shape().unwrap();
+            let cli_shape = direct
+                .execute_command(
+                    DocumentCommand::Draw { kind, start, end },
+                    measure,
+                    measure_styled,
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(gui_shape, cli_shape);
+            assert_eq!(desktop.scene(), direct.scene());
+        }
+        let points = vec![
+            Point::new(50., 250.),
+            Point::new(50., 250.),
+            Point::new(90., 290.),
+        ];
+        desktop.begin_shape(ShapeKind::Pen, points[0]);
+        for &point in &points[1..] {
+            desktop.update_shape(point);
+        }
+        desktop.finish_shape().unwrap();
+        direct
+            .execute_command(DocumentCommand::Pen(points), measure, measure_styled)
+            .unwrap();
+        assert_eq!(desktop.scene(), direct.scene());
+        assert!(direct.scene().validate().is_ok());
+        let original = direct.scene().clone();
+        for _ in 0..6 {
+            assert!(desktop.undo());
+            assert!(direct.undo());
+            assert_eq!(desktop.scene(), direct.scene());
+        }
+        assert!(direct.scene().shapes().is_empty());
+        for _ in 0..6 {
+            assert!(desktop.redo());
+            assert!(direct.redo());
+            assert_eq!(desktop.scene(), direct.scene());
+        }
+        assert_eq!(direct.scene(), &original);
+        assert!(
+            direct
+                .execute_command(
+                    DocumentCommand::Draw {
+                        kind: ShapeKind::Rectangle,
+                        start: Point::new(f64::NAN, 0.),
+                        end: Point::new(10., 10.)
+                    },
+                    measure,
+                    measure_styled
+                )
+                .is_err()
+        );
+        assert_eq!(direct.scene(), &original);
+    }
+
+    #[test]
+    fn shared_style_command_reflows_once_and_rejects_invalid_edits() {
+        let mut engine = Engine::default();
+        let shape = engine
+            .execute_command(
+                DocumentCommand::Text {
+                    text: "test".into(),
+                    bounds: Rect::new(10., 20., 90., 40.),
+                },
+                measure,
+                measure_styled,
+            )
+            .unwrap()
+            .unwrap();
+        let before = engine.scene().clone();
+        let mut style = engine.scene().style(shape.id);
+        style.text.size = 40.;
+        engine
+            .execute_command(
+                DocumentCommand::Style {
+                    id: shape.id,
+                    style,
+                },
+                measure,
+                measure_styled,
+            )
+            .unwrap();
+        assert_eq!(
+            engine
+                .scene()
+                .shapes()
+                .iter()
+                .find(|s| s.id == shape.id)
+                .unwrap()
+                .bounds
+                .width(),
+            160.
+        );
+        let formatted = engine.scene().clone();
+        engine
+            .execute_command(
+                DocumentCommand::Style {
+                    id: shape.id,
+                    style,
+                },
+                measure,
+                measure_styled,
+            )
+            .unwrap();
+        let mut invalid = style;
+        invalid.text.size = f32::NAN;
+        assert!(
+            engine
+                .execute_command(
+                    DocumentCommand::Style {
+                        id: shape.id,
+                        style: invalid
+                    },
+                    measure,
+                    measure_styled
+                )
+                .is_err()
+        );
+        assert_eq!(engine.scene(), &formatted);
+        assert!(engine.undo());
+        assert_eq!(
+            engine.scene(),
+            &before,
+            "no-op and rejected edits must not add history"
+        );
+        assert!(engine.redo());
+        assert_eq!(engine.scene(), &formatted);
     }
 }

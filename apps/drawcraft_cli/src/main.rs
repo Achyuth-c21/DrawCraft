@@ -1,6 +1,6 @@
 //! The headless DrawCraft frontend uses the same scene, engine, codec and exporter as the desktop.
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use drawcraft_engine::Engine;
+use drawcraft_engine::{DocumentCommand, Engine};
 use drawcraft_export::{Format, Options};
 use drawcraft_scene::{
     Point, Rect, Scene, ShapeKind,
@@ -271,28 +271,9 @@ fn point(input: &str) -> Result<Point, String> {
     }
     Ok(p)
 }
-/// Use the same shape gesture and completion rules as the desktop.
-fn draw(engine: &mut Engine, kind: ShapeKind, start: Point, end: Point) -> Result<u64, String> {
-    if !start.is_finite() || !end.is_finite() {
-        return Err("Invalid drawing coordinates".into());
-    }
-    // Replay the normal desktop gesture rather than duplicating shape construction.
-    engine.begin_shape(kind, start);
-    engine.update_shape(end);
-    engine
-        .finish_shape()
-        .map(|s| s.id)
-        .ok_or("Invalid shape geometry".into())
-}
-/// Convert an unsuccessful shared-engine operation into an explicit CLI error.
-fn require(changed: bool, error: &str) -> Result<(), String> {
-    if changed { Ok(()) } else { Err(error.into()) }
-}
-
-/// Return a stable new-object ID when the command creates something.
+/// Translate CLI syntax and external inputs to the shared document command.
 fn apply(engine: &mut Engine, op: Edit) -> Result<Option<u64>, String> {
-    // The CLI translates arguments; the engine remains responsible for the editable scene.
-    let result = match op {
+    let command = match op {
         Edit::Shape { kind, rect } => {
             let b = rect.rect()?;
             let kind = match kind {
@@ -300,112 +281,70 @@ fn apply(engine: &mut Engine, op: Edit) -> Result<Option<u64>, String> {
                 Area::Triangle => ShapeKind::Triangle,
                 Area::Circle => ShapeKind::Circle,
             };
-            // Use the approved bounds to drive the existing shape creation gesture.
-            Some(draw(engine, kind, b.origin(), Point::new(b.x1, b.y1))?)
+            DocumentCommand::Draw {
+                kind,
+                start: b.origin(),
+                end: Point::new(b.x1, b.y1),
+            }
         }
-        // Lines and arrows remain directed; the engine computes rotation and bounds.
-        Edit::Line { points } => Some(draw(
-            engine,
-            ShapeKind::Line,
-            Point::new(points.x1, points.y1),
-            Point::new(points.x2, points.y2),
-        )?),
-        Edit::Arrow { points } => Some(draw(
-            engine,
-            ShapeKind::Arrow,
-            Point::new(points.x1, points.y1),
-            Point::new(points.x2, points.y2),
-        )?),
-        // Validate all samples before starting a gesture, then use the normal pen pipeline.
-        Edit::Pen { points } => {
-            let points = points
+        Edit::Line { points } => DocumentCommand::Draw {
+            kind: ShapeKind::Line,
+            start: Point::new(points.x1, points.y1),
+            end: Point::new(points.x2, points.y2),
+        },
+        Edit::Arrow { points } => DocumentCommand::Draw {
+            kind: ShapeKind::Arrow,
+            start: Point::new(points.x1, points.y1),
+            end: Point::new(points.x2, points.y2),
+        },
+        Edit::Pen { points } => DocumentCommand::Pen(
+            points
                 .iter()
                 .map(|v| point(v))
-                .collect::<Result<Vec<_>, _>>()?;
-            let (start, rest) = points.split_first().ok_or("Supply at least one point")?;
-            engine.begin_shape(ShapeKind::Pen, *start);
-            for p in rest {
-                engine.update_shape(*p);
-            }
-            Some(engine.finish_shape().ok_or("Invalid pen path")?.id)
-        }
+                .collect::<Result<Vec<_>, _>>()?,
+        ),
         Edit::Text { x, y, text } => {
-            // The desktop and CLI measure the same editable LaTeX/text layout.
             let (w, h) = drawcraft_render::measure_styled_text(&text, None, Default::default());
-            Some(
-                engine
-                    .add_text(
-                        text,
-                        Rect::from_origin_size(Point::new(x, y), (w.max(2.), h.max(2.))),
-                    )
-                    .ok_or("Invalid text")?
-                    .id,
-            )
+            DocumentCommand::Text {
+                text,
+                bounds: Rect::from_origin_size(Point::new(x, y), (w.max(2.), h.max(2.))),
+            }
         }
-        // Reuse the shared image decoder and its natural dimensions to preserve editable assets.
         Edit::Image { path, x, y } => {
             let image = drawcraft_render::load_image(&path)?;
-            Some(
-                engine
-                    .add_image(
-                        image.asset,
-                        Rect::from_origin_size(
-                            Point::new(x, y),
-                            (image.logical_width, image.logical_height),
-                        ),
-                    )
-                    .ok_or("Invalid image geometry")?
-                    .id,
-            )
+            DocumentCommand::Image {
+                asset: image.asset,
+                bounds: Rect::from_origin_size(
+                    Point::new(x, y),
+                    (image.logical_width, image.logical_height),
+                ),
+            }
         }
-        // The table constructor enforces shared dimensions and track-layout rules.
         Edit::Table {
             rows,
             columns,
             rect,
-        } => Some(
-            engine
-                .add_table(rows, columns, rect.rect()?)
-                .ok_or("Invalid table dimensions")?
-                .id,
-        ),
-        // Apply cell changes through the table engine so row and column reflow remain consistent.
+        } => DocumentCommand::Table {
+            rows,
+            columns,
+            bounds: rect.rect()?,
+        },
         Edit::Cell {
             id,
             row,
             column,
             text,
-        } => {
-            require(
-                engine.edit_table_cell(id, row, column, text, drawcraft_render::measure_text),
-                "Invalid table cell or unchanged text",
-            )?;
-            None
-        }
-        // ID-based engine commands avoid pointer hit testing or accidentally selecting a neighbor.
-        Edit::Move { id, dx, dy } => {
-            engine.move_object(id, dx, dy)?;
-            None
-        }
-        Edit::Resize { id, width, height } => {
-            engine.resize_object(id, width, height)?;
-            None
-        }
-        Edit::Delete { id } => {
-            require(engine.delete_object(id), "Unknown object ID")?;
-            None
-        }
-        Edit::Group { ids } => {
-            require(
-                engine.group_objects(&ids),
-                "Choose distinct existing objects and complete groups",
-            )?;
-            None
-        }
-        Edit::Ungroup { id } => {
-            require(engine.ungroup_object(id), "Object is not grouped")?;
-            None
-        }
+        } => DocumentCommand::Cell {
+            id,
+            row,
+            column,
+            text,
+        },
+        Edit::Move { id, dx, dy } => DocumentCommand::Move { id, dx, dy },
+        Edit::Resize { id, width, height } => DocumentCommand::Resize { id, width, height },
+        Edit::Delete { id } => DocumentCommand::Delete { id },
+        Edit::Group { ids } => DocumentCommand::Group(ids),
+        Edit::Ungroup { id } => DocumentCommand::Ungroup { id },
         Edit::Style {
             id,
             stroke,
@@ -468,21 +407,16 @@ fn apply(engine: &mut Engine, op: Edit) -> Result<Option<u64>, String> {
                     FontChoice::PlaywriteEs => TextFamily::PlaywriteEs,
                 };
             }
-            // Validate the complete style before touching the scene; unchanged styles need no engine edit.
-            require(style.valid(), "Invalid object style")?;
-            if style != previous {
-                // A font change reflows text bounds; ordinary appearance changes need no reflow.
-                let changed = if style.text != previous.text {
-                    engine.set_text_format(id, style, drawcraft_render::measure_styled_text)
-                } else {
-                    engine.set_object_style(id, style)
-                };
-                require(changed, "Could not apply style")?;
-            }
-            None
+            DocumentCommand::Style { id, style }
         }
     };
-    Ok(result)
+    Ok(engine
+        .execute_command(
+            command,
+            drawcraft_render::measure_text,
+            drawcraft_render::measure_styled_text,
+        )?
+        .map(|shape| shape.id))
 }
 /// Load and validate exactly once for an entire edit sequence.
 fn open_engine(path: &Path) -> Result<Engine, String> {

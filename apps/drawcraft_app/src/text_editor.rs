@@ -368,7 +368,14 @@ impl TextEditor {
         if let Some(original) = self.original {
             engine.edit_text(original.id, self.content, bounds);
         } else {
-            engine.add_text(self.content, bounds);
+            let _ = engine.execute_command(
+                drawcraft_engine::DocumentCommand::Text {
+                    text: self.content,
+                    bounds,
+                },
+                drawcraft_render::measure_text,
+                drawcraft_render::measure_styled_text,
+            );
         }
     }
 }

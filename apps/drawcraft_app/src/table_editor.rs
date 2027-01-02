@@ -172,13 +172,18 @@ impl TableEditor {
         }
         // Reflow only on actual edits, not idle frames or cursor movement.
         if response.changed()
-            && engine.edit_table_cell(
-                self.id,
-                self.row,
-                self.col,
-                self.text.clone(),
-                drawcraft_render::measure_text,
-            )
+            && engine
+                .execute_command(
+                    drawcraft_engine::DocumentCommand::Cell {
+                        id: self.id,
+                        row: self.row,
+                        column: self.col,
+                        text: self.text.clone(),
+                    },
+                    drawcraft_render::measure_text,
+                    drawcraft_render::measure_styled_text,
+                )
+                .is_ok()
         {
             ui.ctx().request_repaint();
         }

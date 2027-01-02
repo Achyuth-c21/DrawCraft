@@ -25,6 +25,7 @@ mod multi_selection;
 mod library;
 // Direct object-ID operations share the scene and history with pointer gestures.
 mod commands;
+pub use commands::DocumentCommand;
 // Test connected arrows through the same gestures as the desktop.
 #[cfg(test)]
 mod connector_tests;
@@ -424,16 +425,16 @@ impl Engine {
 
     /// A release commits exactly one shape; a click without area does not.
     pub fn finish_shape(&mut self) -> Option<Shape> {
-        // Pen commits the complete stroke; keep it deselected so uninterrupted writing stays clear.
         if let Some(pen) = self.pen.take() {
-            let before = self.scene.clone();
-            let shape = self.scene.add_pen(pen.finish())?;
-            // Invalidate committed ink only after the scene accepted the stroke.
-            self.revision = self.revision.wrapping_add(1);
-            self.history.record(before, &self.scene);
-            return Some(shape);
+            return self.commit_pen(pen.finish());
         }
         let drag = self.drag.take()?;
+        self.commit_shape(drag)
+    }
+
+    /// Commit final geometry independently of a GUI pointer session. Both a
+    /// completed tool gesture and a headless creation command use this path.
+    fn commit_shape(&mut self, drag: ShapeDrag) -> Option<Shape> {
         // Reject incomplete gestures before copying the committed scene for undo.
         // The scene constructors remain authoritative for insertion and ID allocation.
         let (rectangle, before) = if drag.kind.is_segment() {
@@ -469,6 +470,16 @@ impl Engine {
         self.history.record(before, &self.scene);
         self.selected = Some(rectangle.id);
         Some(rectangle)
+    }
+
+    /// Preserve uninterrupted pen writing: one stroke, one history entry,
+    /// without selecting the new stroke. Direct pen commands use this too.
+    fn commit_pen(&mut self, points: Vec<Point>) -> Option<Shape> {
+        let before = self.scene.clone();
+        let shape = self.scene.add_pen(points)?;
+        self.revision = self.revision.wrapping_add(1);
+        self.history.record(before, &self.scene);
+        Some(shape)
     }
 
     /// Escape, a tool change, or loss of focus discards only the draft gesture.

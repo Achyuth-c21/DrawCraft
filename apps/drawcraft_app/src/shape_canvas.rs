@@ -395,20 +395,19 @@ impl ShapeCanvas {
 
     /// Property actions follow the same shared editing and history paths as gestures.
     pub(super) fn apply_property(&mut self, id: u64, action: super::properties::PropertyAction) {
-        match action {
-            super::properties::PropertyAction::Style(style) => {
-                if self.engine.scene().style(id).text != style.text {
-                    self.engine
-                        .set_text_format(id, style, drawcraft_render::measure_styled_text);
-                } else {
-                    self.engine.set_object_style(id, style);
-                }
+        use drawcraft_engine::DocumentCommand;
+        let command = match action {
+            super::properties::PropertyAction::Style(style) => DocumentCommand::Style { id, style },
+            super::properties::PropertyAction::Dimensions(rows, columns) => {
+                DocumentCommand::TableDimensions { id, rows, columns }
             }
-            super::properties::PropertyAction::Dimensions(rows, cols) => {
-                self.engine
-                    .set_table_dimensions(id, rows, cols, drawcraft_render::measure_text);
-            }
-        }
+        };
+        // UI controls and CLI style changes dispatch the same validated operation.
+        let _ = self.engine.execute_command(
+            command,
+            drawcraft_render::measure_text,
+            drawcraft_render::measure_styled_text,
+        );
     }
 
     /// View state is independent of drawing commands and native storage.
@@ -624,7 +623,11 @@ impl ShapeCanvas {
             editor.commit(&mut self.engine);
         }
         self.engine.cancel_shape();
-        self.engine.add_image(asset, bounds);
+        let _ = self.engine.execute_command(
+            drawcraft_engine::DocumentCommand::Image { asset, bounds },
+            drawcraft_render::measure_text,
+            drawcraft_render::measure_styled_text,
+        );
     }
 
     /// Export is available only for a selected object or selected set, not the entire document.
